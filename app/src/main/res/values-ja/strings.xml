@@ -121,6 +121,9 @@
     <string name="settings_row_token">SDKトークン</string>
     <string name="settings_action_change">変更</string>
     <string name="settings_chat_load_error">読み込みエラー</string>
+    <string name="settings_light_lux">照度: %1$.0f lux</string>
+    <string name="settings_light_waiting">照度: 測定中…</string>
+    <string name="settings_light_none">照度センサ: なし</string>
     <string name="settings_token_registered">登録済み</string>
     <string name="settings_token_unregistered">未登録</string>
     <string name="settings_pair_disconnected">未接続</string>

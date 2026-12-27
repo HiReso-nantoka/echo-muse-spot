@@ -24,6 +24,10 @@ import android.graphics.RectF
 import android.graphics.SurfaceTexture
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
@@ -332,6 +336,34 @@ class MainActivity : Activity() {
     private lateinit var setupHelpTitle: TextView
     private lateinit var setupHelp: TextView
 
+    private var luxLabel: TextView? = null
+    private var lightSensorManager: SensorManager? = null
+    private var lightSensor: Sensor? = null
+    private var smoothedLux: Float? = null
+    private var autoDimEnabled = false
+    private var autoDimPendingSinceMs: Long? = null
+    private val lightListener = object : SensorEventListener {
+        override fun onSensorChanged(event: SensorEvent) {
+            if (event.sensor.type != Sensor.TYPE_LIGHT || event.values.isEmpty()) return
+            val lux = event.values[0]
+            if (lux.isNaN() || lux < 0f) return
+            val prev = smoothedLux
+            val smoothed = if (prev == null) lux else prev * 0.7f + lux * 0.3f
+            smoothedLux = smoothed
+            updateLuxLabel()
+            val result = LightDimPolicy.decide(
+                autoDimEnabled, smoothed, SystemClock.elapsedRealtime(), autoDimPendingSinceMs,
+            )
+            autoDimPendingSinceMs = result.pendingSinceMs
+            if (result.dim != autoDimEnabled) {
+                autoDimEnabled = result.dim
+                if (::rootFrame.isInitialized) renderState(EchoMuseRuntime.state.value)
+            }
+        }
+
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+    }
+
     private lateinit var tokenStatus: TextView
     private lateinit var pairStatus: TextView
     private lateinit var profileStatus: TextView
@@ -407,6 +439,7 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         resumed = true
+        registerLightSensor()
         renderState(EchoMuseRuntime.state.value)
         applyImmersiveFullscreen()
         EchoMuseRuntime.refreshPermissions()
@@ -503,6 +536,7 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        unregisterLightSensor()
         EchoMuseRuntime.commandPermissions.openSettings = null
         resumed = false
         super.onPause()
@@ -550,6 +584,46 @@ class MainActivity : Activity() {
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         EchoMuseRuntime.refreshPermissions()
+    }
+
+    // Ambient light (TI OPT3001 via MTK alsps on rook). Round panel only, so
+    // the wide layout/behaviour is unchanged. Absent or unreadable sensor
+    // simply disables auto-dim and the settings readout says so.
+    private fun registerLightSensor() {
+        if (!isRound) return
+        try {
+            val manager = getSystemService(SensorManager::class.java) ?: return
+            val sensor = manager.getDefaultSensor(Sensor.TYPE_LIGHT)
+            lightSensorManager = manager
+            lightSensor = sensor
+            if (sensor == null) {
+                autoDimEnabled = false
+                updateLuxLabel()
+                return
+            }
+            manager.registerListener(lightListener, sensor, SensorManager.SENSOR_DELAY_NORMAL)
+        } catch (_: Exception) {
+            lightSensor = null
+            autoDimEnabled = false
+            updateLuxLabel()
+        }
+    }
+
+    private fun unregisterLightSensor() {
+        try {
+            lightSensorManager?.unregisterListener(lightListener)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun updateLuxLabel() {
+        val label = luxLabel ?: return
+        val text = when {
+            lightSensor == null && smoothedLux == null -> getString(R.string.settings_light_none)
+            smoothedLux == null -> getString(R.string.settings_light_waiting)
+            else -> getString(R.string.settings_light_lux, smoothedLux ?: 0f)
+        }
+        if (label.text.toString() != text) label.text = text
     }
 
     private fun buildLayout() {
@@ -1001,6 +1075,13 @@ class MainActivity : Activity() {
             overlay.visibility = View.GONE
             showTokenInputDialog()
         }
+        if (isRound) {
+            luxLabel = label(getString(R.string.settings_light_waiting), 16).apply {
+                setTextColor(0xFFB4C1DF.toInt())
+                maxLines = 1
+            }
+            place(luxLabel!!, 90, 378, 300, 28)
+        }
     }
 
     // Round panel: keep dialogs inside the circle instead of the default
@@ -1150,7 +1231,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private var lastAppliedDimBrightness: Boolean? = null
+    private var lastAppliedDimLevel: Int? = null
     private var lastRenderedStage: ScreenStage? = null
 
     private fun renderState(st: EchoMuseUiState) {
@@ -1167,12 +1248,25 @@ class MainActivity : Activity() {
                 lastLiveVideoH = 0
             }
         }
-        val applyLowBrightness = st.nightDimEnabled && stage != ScreenStage.CALL
-        dimScrimView.visibility = if (applyLowBrightness) View.VISIBLE else View.GONE
-        if (lastAppliedDimBrightness != applyLowBrightness) {
-            lastAppliedDimBrightness = applyLowBrightness
+        // Manual night mode always wins; ambient auto-dim is a milder level
+        // that only applies on standby and never toggles the manual state.
+        val manualDim = st.nightDimEnabled && stage != ScreenStage.CALL
+        val autoDim = !manualDim && autoDimEnabled && stage == ScreenStage.STANDBY
+        val applyLowBrightness = manualDim || autoDim
+        dimScrimView.visibility = if (manualDim) View.VISIBLE else View.GONE
+        val dimLevel = when {
+            manualDim -> 2
+            autoDim -> 1
+            else -> 0
+        }
+        if (lastAppliedDimLevel != dimLevel) {
+            lastAppliedDimLevel = dimLevel
             val lp = window.attributes
-            lp.screenBrightness = if (applyLowBrightness) 0.02f else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+            lp.screenBrightness = when (dimLevel) {
+                2 -> 0.02f
+                1 -> 0.15f
+                else -> WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+            }
             window.attributes = lp
         }
 
@@ -1438,6 +1532,7 @@ class MainActivity : Activity() {
             getString(R.string.settings_profile_unpaired)
         }
         profileSwitchButton.text = getString(R.string.settings_action_switch_profile, otherSlot)
+        updateLuxLabel()
         tokenStatus.text = if (st.hasSdkToken) getString(R.string.settings_token_registered) else getString(R.string.settings_token_unregistered)
         pairStatus.text = st.bleName + " • " + if (st.isPaired) st.linkStatusText else getString(R.string.settings_pair_disconnected)
     }
