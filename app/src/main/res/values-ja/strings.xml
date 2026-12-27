@@ -170,4 +170,17 @@
     <string name="setup_step3_start">スマートディスプレイを開始 ▶</string>
     <string name="setup_step3_help_title">使い方</string>
     <string name="setup_step3_help_body">・「Hey Muse」と話しかけるか、待機画面の「タップして話す」を押すとリアルタイム音声対話が始まります。\n・「さようなら」と言うか右下の「終了」を押すと待機時計に戻ります。</string>
+
+    <string name="settings_row_update">アップデート</string>
+    <string name="settings_action_check_update">確認</string>
+    <string name="settings_action_install_update">更新</string>
+    <string name="update_status_current">v%1$s</string>
+    <string name="update_status_available">v%1$s あり</string>
+    <string name="update_status_checking">確認中…</string>
+    <string name="update_status_downloading">取得中…</string>
+    <string name="update_status_latest">最新です</string>
+    <string name="update_status_failed">確認失敗</string>
+    <string name="update_status_verify_failed">検証失敗</string>
+    <string name="update_toast_available">設定から v%1$s に更新できます</string>
+    <string name="update_toast_allow_install">このアプリからのインストールを許可して、もう一度「更新」を押してください</string>
 </resources>

@@ -338,6 +338,10 @@ class MainActivity : Activity() {
     private lateinit var setupHelp: TextView
 
     private var luxLabel: TextView? = null
+    private var updateStatus: TextView? = null
+    private var updateButton: TextView? = null
+    private var pendingRelease: AppUpdater.Release? = null
+    private var updateBusy = false
     private var lightSensorManager: SensorManager? = null
     private var lightSensor: Sensor? = null
     private var smoothedLux: Float? = null
@@ -413,6 +417,12 @@ class MainActivity : Activity() {
             EchoMuseRuntime.state.collect { st ->
                 renderState(st)
             }
+        }
+        // Quiet update check shortly after launch; failures are silent and
+        // never block normal operation. Installing stays a manual action.
+        uiScope.launch {
+            delay(20_000L)
+            checkForUpdate(manual = false)
         }
         clockJob = uiScope.launch {
             while (isActive) {
@@ -802,7 +812,7 @@ class MainActivity : Activity() {
         }
         panel.place(portrait, r(496, 110), r(16, 112), r(448, 260), r(448, 260))
         val rim = View(context).apply { background = roundedBg(0x75FFFFFF, 214f) }
-        portrait.place(rim, r(10, 6), r(10, 6), r(428, 248), r(428, 248))
+        portrait.place(rim, r(10, 2), r(10, 2), r(428, 256), r(428, 256))
         standbyPrimaryCard = object : FrameLayout(context) {
             override fun dispatchTouchEvent(event: MotionEvent): Boolean {
                 if (event.actionMasked == MotionEvent.ACTION_DOWN &&
@@ -815,11 +825,11 @@ class MainActivity : Activity() {
             clipToOutline = true
             contentDescription = getString(R.string.cd_talk_with_muse)
         }
-        portrait.place(standbyPrimaryCard, r(14, 10), r(14, 10), r(420, 240), r(420, 240))
+        portrait.place(standbyPrimaryCard, r(14, 6), r(14, 6), r(420, 248), r(420, 248))
         standbyAvatarImage = ImageView(context).apply { scaleType = ImageView.ScaleType.FIT_CENTER }
-        standbyPrimaryCard.place(standbyAvatarImage, r(19, 12), r(38, 20), r(382, 216), r(382, 216))
+        standbyPrimaryCard.place(standbyAvatarImage, r(19, 4), r(38, 4), r(382, 240), r(382, 240))
         standbyAvatarVideo = avatarVideo()
-        standbyPrimaryCard.place(standbyAvatarVideo, r(19, 12), r(38, 20), r(382, 216), r(382, 216))
+        standbyPrimaryCard.place(standbyAvatarVideo, r(19, 4), r(38, 4), r(382, 240), r(382, 240))
         standbyPrimaryTitle = label("", r(23, 20), true).apply {
             setTextColor(ink)
             if (isRound) { maxLines = 3; ellipsize = TextUtils.TruncateAt.END }
@@ -894,16 +904,16 @@ class MainActivity : Activity() {
         }
         val videoBackdrop = View(context).apply { setBackgroundColor(Color.WHITE) }
         callBodyFrame.addView(videoBackdrop, MATCH_PARENT, MATCH_PARENT)
-        callBodyFrame.place(callLiveVideoView, r(35, 18), r(35, 18), r(350, 172), r(350, 172))
+        callBodyFrame.place(callLiveVideoView, r(35, 8), r(35, 8), r(350, 192), r(350, 192))
         callLiveVideoCover = View(context).apply { setBackgroundColor(Color.WHITE) }
         callBodyFrame.addView(callLiveVideoCover, MATCH_PARENT, MATCH_PARENT)
         callAvatarImage = ImageView(context).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
             setBackgroundColor(Color.WHITE)
         }
-        callBodyFrame.place(callAvatarImage, r(19, 10), r(38, 18), r(382, 188), r(382, 188))
+        callBodyFrame.place(callAvatarImage, r(19, 4), r(38, 4), r(382, 200), r(382, 200))
         callAvatarVideo = avatarVideo()
-        callBodyFrame.place(callAvatarVideo, r(19, 10), r(38, 18), r(382, 188), r(382, 188))
+        callBodyFrame.place(callAvatarVideo, r(19, 4), r(38, 4), r(382, 200), r(382, 200))
         stageVisualizer = StageVisualizerView(context).apply { background = orb }
         callBodyFrame.addView(stageVisualizer, MATCH_PARENT, MATCH_PARENT)
         callHeaderText = label("", r(23, 21), true).apply {
@@ -1004,6 +1014,97 @@ class MainActivity : Activity() {
         place(actions, r(40, 40), r(380, 332), r(880, 400), r(60, 52))
     }
 
+
+    private fun setUpdateStatus(text: String) {
+        updateStatus?.text = text
+    }
+
+    private fun onUpdateButton() {
+        if (updateBusy) return
+        val release = pendingRelease
+        if (release == null) {
+            uiScope.launch { checkForUpdate(manual = true) }
+        } else {
+            uiScope.launch { downloadAndInstall(release) }
+        }
+    }
+
+    private suspend fun checkForUpdate(manual: Boolean) {
+        if (updateBusy) return
+        updateBusy = true
+        if (manual) setUpdateStatus(getString(R.string.update_status_checking))
+        try {
+            val release = withContext(Dispatchers.IO) { AppUpdater.fetchLatestRelease() }
+            when {
+                release == null -> if (manual) {
+                    setUpdateStatus(getString(R.string.update_status_failed))
+                }
+                AppUpdater.isNewer(release.versionName, jp.nuits.echomuse.BuildConfig.VERSION_NAME) -> {
+                    pendingRelease = release
+                    setUpdateStatus(getString(R.string.update_status_available, release.versionName))
+                    updateButton?.text = getString(R.string.settings_action_install_update)
+                    if (!manual) {
+                        Toast.makeText(
+                            this,
+                            getString(R.string.update_toast_available, release.versionName),
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    }
+                }
+                else -> if (manual) setUpdateStatus(getString(R.string.update_status_latest))
+            }
+        } finally {
+            updateBusy = false
+        }
+    }
+
+    private suspend fun downloadAndInstall(release: AppUpdater.Release) {
+        if (updateBusy) return
+        // The system installer needs per-app consent on Android 8+.
+        if (!packageManager.canRequestPackageInstalls()) {
+            Toast.makeText(this, R.string.update_toast_allow_install, Toast.LENGTH_LONG).show()
+            runCatching {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:$packageName"),
+                    ),
+                )
+            }
+            return
+        }
+        updateBusy = true
+        setUpdateStatus(getString(R.string.update_status_downloading))
+        try {
+            val apk = File(File(cacheDir, "updates"), release.apkName)
+            val verified = withContext(Dispatchers.IO) {
+                // Require the published digest; no digest, no install.
+                val expected = release.sha256Url
+                    ?.let { AppUpdater.httpGetText(it) }
+                    ?.let { AppUpdater.parseSha256(it) }
+                    ?: return@withContext false
+                if (!AppUpdater.download(release.apkUrl, apk)) return@withContext false
+                if (AppUpdater.sha256Hex(apk) != expected) return@withContext false
+                AppUpdater.signatureMatches(this@MainActivity, apk)
+            }
+            if (!verified) {
+                apk.delete()
+                setUpdateStatus(getString(R.string.update_status_verify_failed))
+                return
+            }
+            val uri = UpdateFileProvider.uriFor(this, apk)
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            runCatching { startActivity(intent) }
+                .onFailure { setUpdateStatus(getString(R.string.update_status_failed)) }
+        } finally {
+            updateBusy = false
+        }
+    }
+
     private fun buildSettingsOverlay() = FrameLayout(this).apply {
         val overlay = this
         setBackgroundColor(0xFF11172E.toInt())
@@ -1011,14 +1112,14 @@ class MainActivity : Activity() {
         isClickable = true
         place(label(getString(R.string.settings_title), r(30, 26), true).apply {
             gravity = if (isRound) Gravity.CENTER else Gravity.START or Gravity.CENTER_VERTICAL
-        }, r(40, 90), r(28, 14), r(400, 300), r(54, 36))
-        place(roundButton(R.drawable.ic_close, getString(R.string.cd_close)) { overlay.visibility = View.GONE }, r(866, 344), r(28, 50), r(54, 44), r(54, 44))
+        }, r(40, 90), r(8, 14), r(400, 300), r(48, 36))
+        place(roundButton(R.drawable.ic_close, getString(R.string.cd_close)) { overlay.visibility = View.GONE }, r(866, 344), r(8, 50), r(54, 44), r(54, 44))
         fun row(title: String, y: Int): LinearLayout {
             val line = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
-            line.addView(label(title, r(22, 18)).apply { gravity = Gravity.CENTER_VERTICAL; if (isRound) { maxLines = 1; ellipsize = TextUtils.TruncateAt.END } }, LinearLayout.LayoutParams(0, r(56, 38), 1f))
-            // Round: 7 rows of 38px from y104 keep every row inside the circle.
-            val ry = if (isRound) 104 + (y - 78) * 38 / 56 else y
-            place(line, r(40, 58), ry, r(880, 364), r(56, 38))
+            line.addView(label(title, r(22, 17)).apply { gravity = Gravity.CENTER_VERTICAL; if (isRound) { maxLines = 1; ellipsize = TextUtils.TruncateAt.END } }, LinearLayout.LayoutParams(0, r(48, 34), 1f))
+            // 8 rows: round 34px rows from y96, wide 48px rows from y60.
+            val ry = if (isRound) 96 + (y - 78) * 34 / 56 else 60 + (y - 78) * 48 / 56
+            place(line, r(40, 58), ry, r(880, 364), r(48, 34))
             if (y > 78) place(View(context).apply { setBackgroundColor(0x21FFFFFF) }, r(40, 58), ry, r(880, 364), 1)
             return line
         }
@@ -1028,7 +1129,7 @@ class MainActivity : Activity() {
                 background = roundedBg(0x12FFFFFF, 24f, 0x2BFFFFFF, 1)
                 setOnClickListener { action() }
             }
-            addView(button, LinearLayout.LayoutParams(WRAP_CONTENT, r(44, 34)).apply { marginStart = r(14, 8) })
+            addView(button, LinearLayout.LayoutParams(WRAP_CONTENT, r(40, 30)).apply { marginStart = r(14, 8) })
             return button
         }
         val profile = row(getString(R.string.settings_row_profile), 78)
@@ -1056,7 +1157,7 @@ class MainActivity : Activity() {
             switchMinWidth = 70
             setOnClickListener { EchoMuseRuntime.setWakeWordEnabled(isChecked) }
         }
-        row(getString(R.string.settings_row_wake), 246).addView(wakeSwitch, r(80, 64), r(60, 38))
+        row(getString(R.string.settings_row_wake), 246).addView(wakeSwitch, r(80, 64), r(48, 34))
         val sensitivity = row(getString(R.string.settings_row_sensitivity), 302)
         sensitivityButtons = mapOf(
             WakeSensitivity.LOW to getString(R.string.settings_sensitivity_low),
@@ -1079,12 +1180,28 @@ class MainActivity : Activity() {
             overlay.visibility = View.GONE
             showTokenInputDialog()
         }
+        val update = row(getString(R.string.settings_row_update), 470)
+        updateStatus = label(
+            pendingRelease?.let { getString(R.string.update_status_available, it.versionName) }
+                ?: getString(R.string.update_status_current, jp.nuits.echomuse.BuildConfig.VERSION_NAME),
+            r(17, 15),
+        ).apply {
+            setTextColor(0xFFB4C1DF.toInt())
+            if (isRound) { maxWidth = 150; maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
+        }
+        update.addView(updateStatus)
+        updateButton = update.option(
+            getString(
+                if (pendingRelease != null) R.string.settings_action_install_update
+                else R.string.settings_action_check_update,
+            ),
+        ) { onUpdateButton() }
         if (isRound) {
-            luxLabel = label(getString(R.string.settings_light_waiting), 16).apply {
+            luxLabel = label(getString(R.string.settings_light_waiting), 15).apply {
                 setTextColor(0xFFB4C1DF.toInt())
                 maxLines = 1
             }
-            place(luxLabel!!, 90, 378, 300, 28)
+            place(luxLabel!!, 90, 374, 300, 26)
         }
     }
 

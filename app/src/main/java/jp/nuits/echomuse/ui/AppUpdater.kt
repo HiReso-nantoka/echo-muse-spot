@@ -1,0 +1,174 @@
+package jp.nuits.echomuse.ui
+
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.MessageDigest
+import org.json.JSONObject
+
+/**
+ * In-app update check against GitHub Releases.
+ *
+ * A release is expected to carry two assets: the APK and a `.sha256`
+ * file (either a bare hex digest or `sha256sum` output). The downloaded
+ * APK is only handed to the system installer after its SHA-256 matches
+ * the published digest and its signing certificate matches the running
+ * app, so a tampered or foreign APK is never installed.
+ */
+object AppUpdater {
+    // Change these if the distribution repository moves.
+    const val RELEASE_OWNER = "HiReso-nantoka"
+    const val RELEASE_REPO = "echo-muse-spot"
+
+    data class Release(
+        val versionName: String,
+        val apkName: String,
+        val apkUrl: String,
+        val sha256Url: String?,
+    )
+
+    fun latestReleaseUrl(owner: String = RELEASE_OWNER, repo: String = RELEASE_REPO): String =
+        "https://api.github.com/repos/$owner/$repo/releases/latest"
+
+    /** Parses a GitHub "latest release" JSON payload; null when unusable. */
+    fun parseLatestRelease(json: String): Release? {
+        val root = runCatching { JSONObject(json) }.getOrNull() ?: return null
+        val tag = root.optString("tag_name").trim()
+        if (tag.isEmpty()) return null
+        val assets = root.optJSONArray("assets") ?: return null
+        var apkName: String? = null
+        var apkUrl: String? = null
+        var shaUrl: String? = null
+        for (i in 0 until assets.length()) {
+            val asset = assets.optJSONObject(i) ?: continue
+            val name = asset.optString("name")
+            val url = asset.optString("browser_download_url")
+            if (url.isEmpty()) continue
+            when {
+                name.endsWith(".apk", ignoreCase = true) -> {
+                    apkName = name
+                    apkUrl = url
+                }
+                name.endsWith(".sha256", ignoreCase = true) -> shaUrl = url
+            }
+        }
+        val name = apkName ?: return null
+        val url = apkUrl ?: return null
+        return Release(tag.removePrefix("v"), name, url, shaUrl)
+    }
+
+    /** Numeric dotted-version comparison; suffixes after '-' are ignored. */
+    fun isNewer(candidate: String, current: String): Boolean {
+        fun parts(v: String): List<Int> =
+            v.trim().removePrefix("v").substringBefore('-')
+                .split('.').map { it.filter(Char::isDigit).toIntOrNull() ?: 0 }
+        val a = parts(candidate)
+        val b = parts(current)
+        for (i in 0 until maxOf(a.size, b.size)) {
+            val x = a.getOrElse(i) { 0 }
+            val y = b.getOrElse(i) { 0 }
+            if (x != y) return x > y
+        }
+        return false
+    }
+
+    /** Extracts the first 64-hex digest from sha256sum-style text. */
+    fun parseSha256(text: String): String? =
+        Regex("[0-9a-fA-F]{64}").find(text)?.value?.lowercase()
+
+    fun sha256Hex(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                digest.update(buffer, 0, read)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    fun fetchLatestRelease(): Release? {
+        val body = httpGetText(latestReleaseUrl()) ?: return null
+        return parseLatestRelease(body)
+    }
+
+    fun httpGetText(url: String): String? = runCatching {
+        val connection = open(url)
+        try {
+            if (connection.responseCode !in 200..299) return null
+            connection.inputStream.bufferedReader().use { it.readText() }
+        } finally {
+            connection.disconnect()
+        }
+    }.getOrNull()
+
+    /** Downloads [url] to [dest]; returns false on any failure. */
+    fun download(url: String, dest: File): Boolean = runCatching {
+        dest.parentFile?.mkdirs()
+        val connection = open(url)
+        try {
+            if (connection.responseCode !in 200..299) return false
+            connection.inputStream.use { input ->
+                dest.outputStream().use { output -> input.copyTo(output) }
+            }
+            dest.length() > 0
+        } finally {
+            connection.disconnect()
+        }
+    }.getOrDefault(false)
+
+    private fun open(url: String): HttpURLConnection =
+        (URL(url).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 15_000
+            readTimeout = 60_000
+            instanceFollowRedirects = true
+            setRequestProperty("User-Agent", "echo-muse-spot-updater")
+            setRequestProperty("Accept", "application/vnd.github+json")
+        }
+
+    /**
+     * True when the APK at [apk] is signed with the same certificate as
+     * the running app. Any doubt (unparseable APK, missing certs) is a no.
+     */
+    fun signatureMatches(context: Context, apk: File): Boolean {
+        val pm = context.packageManager
+        val flags = PackageManager.GET_SIGNING_CERTIFICATES
+        val archive = runCatching {
+            if (Build.VERSION.SDK_INT >= 33) {
+                pm.getPackageArchiveInfo(
+                    apk.absolutePath,
+                    PackageManager.PackageInfoFlags.of(flags.toLong()),
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getPackageArchiveInfo(apk.absolutePath, flags)
+            }
+        }.getOrNull() ?: return false
+        if (archive.packageName != context.packageName) return false
+        val current = runCatching {
+            if (Build.VERSION.SDK_INT >= 33) {
+                pm.getPackageInfo(
+                    context.packageName,
+                    PackageManager.PackageInfoFlags.of(flags.toLong()),
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getPackageInfo(context.packageName, flags)
+            }
+        }.getOrNull() ?: return false
+        val archiveCerts = archive.signingInfo?.apkContentsSigners
+            ?.map { sha256Hex(it.toByteArray()) }?.toSet().orEmpty()
+        val currentCerts = current.signingInfo?.apkContentsSigners
+            ?.map { sha256Hex(it.toByteArray()) }?.toSet().orEmpty()
+        return archiveCerts.isNotEmpty() && archiveCerts == currentCerts
+    }
+
+    private fun sha256Hex(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes)
+            .joinToString("") { "%02x".format(it) }
+}
