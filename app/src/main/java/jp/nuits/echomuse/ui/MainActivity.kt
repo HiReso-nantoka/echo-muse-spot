@@ -312,6 +312,7 @@ class MainActivity : Activity() {
     private lateinit var captionTextView: TextView
     private lateinit var jumpLatestBtn: TextView
     private lateinit var bargeInBtn: TextView
+    private lateinit var hangupBtn: TextView
     private lateinit var callName: TextView
     private lateinit var callMode: TextView
 
@@ -837,19 +838,19 @@ class MainActivity : Activity() {
     private fun buildCallLayout() = FrameLayout(this).apply {
         visibility = View.GONE
         setBackgroundColor(0xFF11172E.toInt())
-        callName = label("", r(24, 20), true).apply {
+        callName = label("", r(24, 22), true).apply {
             gravity = if (isRound) Gravity.CENTER else Gravity.CENTER_VERTICAL
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            icon(R.drawable.ic_wave, r(34, 28), mint)
+            icon(R.drawable.ic_wave, r(34, 26), mint)
         }
-        place(callName, r(484, 90), r(28, 12), r(236, 300), r(54, 34))
-        callMode = label("", 18).apply {
+        place(callName, r(484, 90), r(28, 20), r(236, 300), r(54, 32))
+        callMode = label("", r(18, 19)).apply {
             setTextColor(0xFFB4C1DF.toInt())
             gravity = if (isRound) Gravity.CENTER else Gravity.END or Gravity.CENTER_VERTICAL
             maxLines = 1
         }
-        place(callMode, r(724, 140), r(28, 44), r(196, 200), r(54, 24))
+        place(callMode, r(724, 140), r(28, 52), r(196, 200), r(54, 26))
         val orb = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
             gradientType = GradientDrawable.RADIAL_GRADIENT
@@ -861,7 +862,7 @@ class MainActivity : Activity() {
             outlineProvider = roundedOutline(210f)
             clipToOutline = true
         }
-        place(callBodyFrame, r(30, 120), r(30, 70), r(420, 240), r(420, 240))
+        place(callBodyFrame, r(30, 136), r(30, 82), r(420, 208), r(420, 208))
         callLiveVideoView = TextureView(context).apply {
             visibility = View.GONE
             surfaceTextureListener = object : TextureView.SurfaceTextureListener {
@@ -893,16 +894,16 @@ class MainActivity : Activity() {
         }
         val videoBackdrop = View(context).apply { setBackgroundColor(Color.WHITE) }
         callBodyFrame.addView(videoBackdrop, MATCH_PARENT, MATCH_PARENT)
-        callBodyFrame.place(callLiveVideoView, r(35, 20), r(35, 20), r(350, 200), r(350, 200))
+        callBodyFrame.place(callLiveVideoView, r(35, 18), r(35, 18), r(350, 172), r(350, 172))
         callLiveVideoCover = View(context).apply { setBackgroundColor(Color.WHITE) }
         callBodyFrame.addView(callLiveVideoCover, MATCH_PARENT, MATCH_PARENT)
         callAvatarImage = ImageView(context).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
             setBackgroundColor(Color.WHITE)
         }
-        callBodyFrame.place(callAvatarImage, r(19, 12), r(38, 20), r(382, 216), r(382, 216))
+        callBodyFrame.place(callAvatarImage, r(19, 10), r(38, 18), r(382, 188), r(382, 188))
         callAvatarVideo = avatarVideo()
-        callBodyFrame.place(callAvatarVideo, r(19, 12), r(38, 20), r(382, 216), r(382, 216))
+        callBodyFrame.place(callAvatarVideo, r(19, 10), r(38, 18), r(382, 188), r(382, 188))
         stageVisualizer = StageVisualizerView(context).apply { background = orb }
         callBodyFrame.addView(stageVisualizer, MATCH_PARENT, MATCH_PARENT)
         callHeaderText = label("", r(23, 21), true).apply {
@@ -910,10 +911,10 @@ class MainActivity : Activity() {
             if (isRound) { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
             setTextColor(mint)
         }
-        place(callHeaderText, r(484, 70), r(88, 314), r(436, 340), r(58, 32))
+        place(callHeaderText, r(484, 70), r(88, 294), r(436, 340), r(58, 30))
         captionScrollView = ScrollView(context).apply {
             // Round: side padding keeps caption line ends inside the circle.
-            if (isRound) setPadding(14, 4, 14, 4) else setPadding(0, 6, 0, 6)
+            if (isRound) setPadding(18, 2, 18, 2) else setPadding(0, 6, 0, 6)
             isVerticalScrollBarEnabled = true
             setOnTouchListener { _, ev ->
                 if (ev.action == MotionEvent.ACTION_MOVE || ev.action == MotionEvent.ACTION_DOWN) {
@@ -924,13 +925,13 @@ class MainActivity : Activity() {
                 false
             }
             captionTextView = TextView(context).apply {
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isRound) 17f else 24f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isRound) 16f else 24f)
                 setLineSpacing(dp(6).toFloat(), 1.15f)
                 setTextColor(0xFFFFFFFF.toInt())
             }
             addView(captionTextView, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         }
-        place(captionScrollView, r(484, 85), r(146, 346), r(436, 310), r(220, 38))
+        place(captionScrollView, r(484, 75), r(146, 324), r(436, 330), r(220, 54))
         jumpLatestBtn = TextView(context).apply {
             text = getString(R.string.call_jump_latest)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
@@ -947,23 +948,26 @@ class MainActivity : Activity() {
                 captionScrollView.post { captionScrollView.fullScroll(View.FOCUS_DOWN) }
             }
         }
-        place(jumpLatestBtn, r(739, 302), r(308, 312), r(176, 104), r(54, 34))
+        place(jumpLatestBtn, r(739, 302), r(308, 290), r(176, 104), r(54, 32))
         bargeInBtn = label(getString(R.string.call_barge_in), r(22, 19), true).apply {
             setTextColor(ink)
+            maxLines = 1
             background = roundedBg(mint, 32f)
             setOnClickListener {
                 if (EchoMuseRuntime.state.value.callPhase == CallPhase.SPEAKING) EchoMuseRuntime.bargeInCall()
             }
         }
-        place(bargeInBtn, r(484, 102), r(382, 388), r(190, 130), r(64, 46))
-        val hangup = label(getString(R.string.call_hangup), r(23, 20), true).apply {
+        place(bargeInBtn, r(484, 100), r(382, 386), r(190, 132), r(64, 48))
+        hangupBtn = label(getString(R.string.call_hangup), r(23, 20), true).apply {
             background = roundedBg(0xFFFA686D.toInt(), 32f)
             setTextColor(0xFF240D14.toInt())
-            icon(R.drawable.ic_phone, 26, 0xFF240D14.toInt())
-            setPadding(30, 0, 30, 0)
+            maxLines = 1
+            icon(R.drawable.ic_phone, r(26, 22), 0xFF240D14.toInt())
+            // Round: wide side padding left no room for icon + text in 132px and wrapped.
+            if (isRound) setPadding(12, 0, 12, 0) else setPadding(30, 0, 30, 0)
             setOnClickListener { EchoMuseRuntime.hangupCall() }
         }
-        place(hangup, r(766, 248), r(382, 388), r(154, 130), r(64, 46))
+        place(hangupBtn, r(766, 248), r(382, 386), r(154, 132), r(64, 48))
     }
 
     private fun buildSetupLayout() = FrameLayout(this).apply {
@@ -1431,6 +1435,15 @@ class MainActivity : Activity() {
             if (!userScrolledUp) captionScrollView.post { captionScrollView.fullScroll(View.FOCUS_DOWN) }
         }
         bargeInBtn.visibility = if (st.callPhase == CallPhase.SPEAKING) View.VISIBLE else View.GONE
+        if (isRound) {
+            // Center hangup when it is the only button; pair it right of barge-in while speaking.
+            val lp = hangupBtn.layoutParams as FrameLayout.LayoutParams
+            val x = if (st.callPhase == CallPhase.SPEAKING) 248 else 174
+            if (lp.leftMargin != x) {
+                lp.leftMargin = x
+                hangupBtn.layoutParams = lp
+            }
+        }
     }
 
     private fun renderSetup(st: EchoMuseUiState) {
