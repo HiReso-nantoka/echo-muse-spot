@@ -970,6 +970,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             }
             var track: AndroidPcm24kTrack? = null
             var voiceLinkStop: CompletableDeferred<Unit>? = null
+            var silenceExtenderJob: Job? = null
             val callStartMs = SystemClock.elapsedRealtime()
             try {
                 val ownerKey = pairing.pairingId
@@ -1137,7 +1138,11 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                         Log.i(TAG, "Silence countdown: $seconds")
                     }
                 }
-                val events = CallCoordinator(_state, { isCallGenActive(callGen) }, silenceTimer) {
+                // Double the SDK silence timeout (7/15/30s -> 14/30/60s); see SilenceTimeoutExtender.
+                val silenceExtender = SilenceTimeoutExtender(silenceTimer)
+                silenceExtender.adjust()
+                silenceExtenderJob = launch { silenceExtender.run { isCallGenActive(callGen) } }
+                val events = CallCoordinator(_state, { isCallGenActive(callGen) }, silenceExtender) {
                     preRollBuffer.muteUntil(SystemClock.elapsedRealtime() + READY_CHIME_MUTE_MS)
                     EarconPlayer.playReadyChime()
                 }
@@ -1154,6 +1159,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                         screen = true,
                         halfDuplex = true,
                         silenceTimer = silenceTimer,
+                        idleTimeoutSec = SilenceTimeoutExtender.IDLE_TIMEOUT_SEC,
                         overallTimeoutSec = 300.0,
                         onRemoteCleanupFailed = cleanupFailure(session),
                         onEvent = events::onVoice,
@@ -1179,6 +1185,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                             threadId = destination,
                             halfDuplex = true,
                             silenceTimer = silenceTimer,
+                            idleTimeoutSec = SilenceTimeoutExtender.IDLE_TIMEOUT_SEC,
                             overallTimeoutSec = 300.0,
                             onRemoteCleanupFailed = cleanupFailure(session),
                             onEvent = events::onVideo,
@@ -1271,6 +1278,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                         currentVideoCall = null
                     }
                 }
+                silenceExtenderJob?.cancel()
                 voiceLinkStop?.complete(Unit)
                 try {
                     track?.close()

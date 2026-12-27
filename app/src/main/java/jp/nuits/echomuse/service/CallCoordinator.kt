@@ -2,14 +2,13 @@ package jp.nuits.echomuse.service
 
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
-import jp.nuits.muse.protocol.CallSilenceTimer
 import jp.nuits.muse.protocol.VoiceCallEvent
 import jp.nuits.muse.rtc.VideoCallEvent
 
 internal class CallCoordinator(
     private val _state: MutableStateFlow<EchoMuseUiState>,
     private val active: () -> Boolean,
-    private val silenceTimer: CallSilenceTimer,
+    private val silenceTimer: SilenceTimeoutExtender,
     private val playReady: () -> Unit,
 ) {
     private val transcript = CallTranscript()
