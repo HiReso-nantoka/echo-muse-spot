@@ -87,6 +87,8 @@
     <string name="standby_action_tap_to_talk">Tap to talk</string>
     <string name="standby_mic_off">Mic OFF</string>
     <string name="standby_long_press_wifi">\nLong-press for Wi-Fi settings</string>
+    <string name="standby_profile_hint">Account %1$s. Long-press to switch to %2$s</string>
+    <string name="cd_standby_profile">Account %1$s. Long-press to switch to %2$s</string>
 
     <string name="call_jump_latest">↓ Latest</string>
     <string name="call_barge_in">Interrupt</string>

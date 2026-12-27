@@ -277,6 +277,7 @@ class MainActivity : Activity() {
     private lateinit var dateTextView: TextView
     private lateinit var pinnedNoticeView: TextView
     private lateinit var standbyNightBtn: TextView
+    private lateinit var standbyProfileBtn: TextView
     private lateinit var standbyPrimaryCard: FrameLayout
     private lateinit var standbyAvatarImage: ImageView
     private lateinit var standbyAvatarVideo: TextureView
@@ -660,6 +661,23 @@ class MainActivity : Activity() {
             settingsOverlay.visibility = View.VISIBLE
         }
         panel.place(gear, r(424, 414), r(28, 216), r(54, 48), r(54, 48))
+        // Account slot pill under the gear: shows the active slot (A/B).
+        // Long-press switches accounts (tap only hints), so a stray touch on
+        // the standby screen never drops the current link.
+        standbyProfileBtn = label("", r(19, 18), true).apply {
+            background = roundedBg(0x12FFFFFF, 24f, 0x2BFFFFFF, 1)
+            maxLines = 1
+            setOnClickListener {
+                val st = EchoMuseRuntime.state.value
+                val other = if (st.activeProfile == "B") "A" else "B"
+                Toast.makeText(context, getString(R.string.standby_profile_hint, st.activeProfile, other), Toast.LENGTH_SHORT).show()
+            }
+            setOnLongClickListener {
+                EchoMuseRuntime.switchProfile()
+                true
+            }
+        }
+        panel.place(standbyProfileBtn, r(412, 396), r(90, 276), r(66, 66), r(48, 48))
         val clock = FrameLayout(context).apply {
             clockTextView = label("", r(144, 52)).apply {
                 typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
@@ -710,7 +728,7 @@ class MainActivity : Activity() {
             setOnClickListener { standbyPrimaryCard.performClick() }
         }
         panel.place(talk, r(40, 90), r(372, 392), r(438, 300), r(74, 54))
-        walk = StandbyMotion(panel, lake, shade, portrait, clock, talk, listOf(gear, standbyNightBtn, brand))
+        walk = StandbyMotion(panel, lake, shade, portrait, clock, talk, listOf(gear, standbyNightBtn, standbyProfileBtn, brand))
     }
 
     private fun buildCallLayout() = FrameLayout(this).apply {
@@ -1185,6 +1203,10 @@ class MainActivity : Activity() {
             standbyNightBtn.contentDescription = if (st.nightDimEnabled) getString(R.string.cd_normal_brightness) else getString(R.string.cd_night_mode)
         }
         pinnedNoticeView.text = st.pinnedNotice.ifEmpty { if (!st.linkConnected) st.linkStatusText else "" }
+        val otherSlot = if (st.activeProfile == "B") "A" else "B"
+        val profileLabel = st.activeProfile + " ⇄"
+        if (standbyProfileBtn.text != profileLabel) standbyProfileBtn.text = profileLabel
+        standbyProfileBtn.contentDescription = getString(R.string.cd_standby_profile, st.activeProfile, otherSlot)
         val hasAvatar = st.errorSeverity == ErrorSeverity.NONE && st.avatarAssets.hasAnyMedia
         standbyPrimaryTitle.visibility = if (hasAvatar) View.GONE else View.VISIBLE
         if (hasAvatar) {
