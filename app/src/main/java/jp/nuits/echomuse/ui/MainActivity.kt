@@ -656,9 +656,9 @@ class MainActivity : Activity() {
         addView(panel, MATCH_PARENT, MATCH_PARENT)
         val brand = LinearLayout(context).apply {
             gravity = Gravity.CENTER_VERTICAL
-            chatLabel = label(getString(R.string.app_name), 24, true).apply {
-                icon(R.drawable.ic_wave, 34, mint)
-                gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            chatLabel = label(getString(R.string.app_name), r(24, 16), true).apply {
+                icon(R.drawable.ic_wave, r(34, 22), mint)
+                gravity = if (isRound) Gravity.CENTER else Gravity.START or Gravity.CENTER_VERTICAL
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
             }
@@ -666,20 +666,21 @@ class MainActivity : Activity() {
             micState = label("", 17, true).apply { setPadding(12, 0, 0, 0) }
             addView(micState)
         }
-        panel.place(brand, r(40, 90), r(28, 14), r(310, 300), r(54, 40))
+        panel.place(brand, r(40, 130), r(28, 6), r(310, 220), r(54, 28))
         standbyNightBtn = roundButton(R.drawable.ic_moon, getString(R.string.cd_night_mode)) { EchoMuseRuntime.toggleNightDim() }
-        panel.place(standbyNightBtn, r(356, 18), r(28, 216), r(54, 48), r(54, 48))
+        panel.place(standbyNightBtn, r(356, 30), r(28, 216), r(54, 48), r(54, 48))
         val gear = roundButton(R.drawable.ic_gear, getString(R.string.cd_settings)) {
             walk.stop()
             renderSettings(EchoMuseRuntime.state.value)
             settingsOverlay.visibility = View.VISIBLE
         }
-        panel.place(gear, r(424, 414), r(28, 216), r(54, 48), r(54, 48))
+        panel.place(gear, r(424, 402), r(28, 216), r(54, 48), r(54, 48))
         // Account slot pill under the gear: shows the active slot (A/B).
         // Long-press switches accounts (tap only hints), so a stray touch on
         // the standby screen never drops the current link.
         standbyProfileBtn = label("", r(19, 18), true).apply {
-            background = roundedBg(0x12FFFFFF, 24f, 0x2BFFFFFF, 1)
+            background = roundedBg(if (isRound) 0x660A1536 else 0x12FFFFFF, 24f, 0x66FFFFFF, 1)
+            gravity = Gravity.CENTER
             maxLines = 1
             setOnClickListener {
                 val st = EchoMuseRuntime.state.value
@@ -691,20 +692,20 @@ class MainActivity : Activity() {
                 true
             }
         }
-        panel.place(standbyProfileBtn, r(412, 396), r(90, 276), r(66, 66), r(48, 48))
+        panel.place(standbyProfileBtn, r(412, 388), r(90, 276), r(66, 64), r(48, 44))
         val clock = FrameLayout(context).apply {
-            clockTextView = label("", r(144, 52)).apply {
+            clockTextView = label("", r(144, 44)).apply {
                 typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
                 letterSpacing = -0.04f
                 gravity = if (isRound) Gravity.CENTER else Gravity.START or Gravity.CENTER_VERTICAL
             }
-            place(clockTextView, 0, 0, r(420, 260), r(170, 60))
-            dateTextView = label("", r(26, 20)).apply { gravity = if (isRound) Gravity.CENTER else Gravity.START or Gravity.CENTER_VERTICAL }
-            place(dateTextView, r(9, 0), r(157, 58), r(410, 260), r(42, 28))
+            place(clockTextView, 0, 0, r(420, 260), r(170, 52))
+            dateTextView = label("", r(26, 18)).apply { gravity = if (isRound) Gravity.CENTER else Gravity.START or Gravity.CENTER_VERTICAL }
+            place(dateTextView, r(9, 0), r(157, 50), r(410, 260), r(42, 26))
             pinnedNoticeView = label("", r(17, 16)).apply { gravity = if (isRound) Gravity.CENTER else Gravity.START or Gravity.CENTER_VERTICAL; if (isRound) { maxLines = 1; ellipsize = TextUtils.TruncateAt.END } }
             place(pinnedNoticeView, r(9, -55), r(200, 322), r(426, 370), r(56, 28))
         }
-        panel.place(clock, r(35, 110), r(105, 30), r(440, 260), r(256, 360))
+        panel.place(clock, r(35, 110), r(105, 34), r(440, 260), r(256, 360))
         clock.pivotY = 105f
         clock.pivotX = 172f
         val portrait = FrameLayout(context).apply {
@@ -1196,7 +1197,7 @@ class MainActivity : Activity() {
         }
         if (talk.text != action) {
             talk.text = action
-            val inset = if (blocked || st.errorSeverity != ErrorSeverity.NONE) 16 else 96
+            val inset = if (blocked || st.errorSeverity != ErrorSeverity.NONE) 16 else if (isRound) 24 else 96
             talk.setPadding(inset, 0, inset, 0)
             talk.background = roundedBg(if (blocked) 0x20FFFFFF else mint, 37f)
             talk.setTextColor(if (blocked) Color.WHITE else ink)
