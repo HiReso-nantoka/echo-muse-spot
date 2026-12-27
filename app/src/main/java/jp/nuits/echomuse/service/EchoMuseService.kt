@@ -148,6 +148,9 @@ data class EchoMuseUiState(
     val errorMessage: String = "",
     val setupOverrideStep: Int? = null,
     val postHangupGuardUntilElapsedMs: Long = 0L,
+    // Two-account profiles: "A" (legacy musegadget dir) or "B" (musegadget-b dir).
+    val activeProfile: String = "A",
+    val otherProfileUsername: String = "",
 ) {
     internal fun observeVm(owner: String, vmId: String, suspended: Boolean): EchoMuseUiState {
         if (!isPaired || pairedOwnerKey != owner || linkConnected) return this
@@ -210,6 +213,27 @@ object EchoMuseRuntime {
 
     private var store: GadgetStateStore? = null
     private var storeDir: File? = null
+    @Volatile
+    private var activeProfileSlot: String = "A"
+
+    // Profile A keeps the original directory so existing pairing/token carry over
+    // untouched. Profile B is a fully separate GadgetStateStore directory, so it
+    // gets its own identity, SDK token, pairing, avatar cache and chat targets.
+    private fun profileDir(ctx: Context, slot: String): File =
+        File(ctx.filesDir, if (slot == "B") "musegadget-b" else "musegadget")
+
+    private fun readActiveProfileSlot(ctx: Context): String = try {
+        if (File(ctx.filesDir, "active-profile.txt").readText().trim() == "B") "B" else "A"
+    } catch (_: Exception) {
+        "A"
+    }
+
+    private fun otherProfileUsername(ctx: Context, slot: String): String = try {
+        val other = if (slot == "B") "A" else "B"
+        GadgetStateStore(profileDir(ctx, other)).loadPairing()?.username ?: ""
+    } catch (_: Exception) {
+        ""
+    }
     private val soundPlayerLock = Any()
     private val soundInterruptions = AtomicLong()
     private val commandSlots = CommandSlots()
@@ -386,12 +410,19 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         synchronized(this) {
             if (appContext == null) {
                 appContext = ctx
-                val dir = File(ctx.filesDir, "musegadget")
+                activeProfileSlot = readActiveProfileSlot(ctx)
+                val dir = profileDir(ctx, activeProfileSlot)
                 storeDir = dir
                 store = GadgetStateStore(dir)
             }
         }
         refreshStateFromDisk()
+        _state.update {
+            it.copy(
+                activeProfile = activeProfileSlot,
+                otherProfileUsername = otherProfileUsername(ctx, activeProfileSlot),
+            )
+        }
         ensureBackgroundLoops()
     }
 
@@ -489,6 +520,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             val effectiveName = if (sameOwner) prev.museName else "Muse"
             prev.copy(
                 initialized = true,
+                activeProfile = activeProfileSlot,
                 hasMicPermission = hasMic,
                 bleName = ident.bleName,
                 nodeId = ident.nodeId,
@@ -758,6 +790,47 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
     fun reconnectNow() {
         _state.update { it.copy(errorSeverity = ErrorSeverity.NONE, errorMessage = "") }
         restartLinkLoop()
+    }
+
+    /**
+     * Switch between the two account profiles (A/B). Each profile is a separate
+     * GadgetStateStore directory, so both pairings stay saved ("logged in") and
+     * switching only swaps which store is active, then reconnects.
+     */
+    fun switchProfile() {
+        val ctx = appContext ?: return
+        if (isCallActive) hangupCall("profile_switched")
+        stopBlePairing()
+        val nextSlot: String
+        synchronized(this) {
+            nextSlot = if (activeProfileSlot == "B") "A" else "B"
+            try {
+                File(ctx.filesDir, "active-profile.txt").writeText(nextSlot)
+            } catch (_: Exception) {
+            }
+            activeProfileSlot = nextSlot
+            val dir = profileDir(ctx, nextSlot)
+            storeDir = dir
+            store = GadgetStateStore(dir)
+        }
+        val newOwnerKey = store?.loadPairing()?.pairingId ?: ""
+        evictStaleOwnerResources(newOwnerKey)
+        activeControlLink.set(null)
+        _state.update {
+            it.copy(
+                activeProfile = nextSlot,
+                otherProfileUsername = otherProfileUsername(ctx, nextSlot),
+                setupOverrideStep = null,
+                linkConnected = false,
+                errorSeverity = ErrorSeverity.NONE,
+                errorMessage = "",
+            )
+        }
+        refreshStateFromDisk()
+        // Cancels the old link loop/session (its ownerGuard captured the old store)
+        // and starts a fresh loop against the newly active profile.
+        restartLinkLoop(forOwnerKey = newOwnerKey, clearVmCache = true)
+        triggerAvatarSync()
     }
 
     fun applyUiPreview(mode: String) {
@@ -1798,7 +1871,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             closeSoundPlayer()
             linkStopDeferred?.complete(Unit)
             activeControlLink.set(null)
-            val baseDir = storeDir ?: appContext?.let { File(it.filesDir, "musegadget") }
+            val baseDir = storeDir ?: appContext?.let { profileDir(it, activeProfileSlot) }
             if (st != null) {
                 synchronized(pendingEndCallsLock) { prunePendingEndCallsLocked() }
                 if (baseDir != null) {
@@ -1837,6 +1910,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
 
     private suspend fun rotateDeviceTokenWithStatus(pairing: SavedPairing): Pair<Boolean, Int?> {
         val st = store ?: return false to null
+        if (st.loadPairing()?.pairingId != pairing.pairingId) return false to null
         val result = st.refresh(pairing)
         if (result.first || result.second == 401) links.clearPrewarmedVoiceLink(clearVmCache = true)
         if (result.second == 401 && st.loadPairing() == null) {
