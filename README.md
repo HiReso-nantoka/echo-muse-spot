@@ -6,6 +6,8 @@ Echo Muse is an Android smart display app that runs Meta's [muse-gadget-sdk](htt
 
 This project is about the joy of building something yourself and making it your own, so no prebuilt APKs are distributed. Once you have built the app from source on your own computer and installed it, you can use the prompts in the [Dev Notes](https://echo-muse.dev/en/notes) or your own customizations to add features by installing over the existing app with the same signing key, without losing your pairing data.
 
+> **Echo Spot (rook) fork note:** This private fork adapts echo-muse to the first-generation Echo Spot (`rook`, 480x480 round display). Start with [docs/echo-spot-rook.md](docs/echo-spot-rook.md) for the current status, verified hardware behavior, and the BLE/HCI blocker. The upstream Echo Show 5 setup below is retained as reference; do not follow it blindly for Spot hardware.
+
 ## Repository layout
 
 This repository is for developing the Android app. The website (echo-muse.dev) and the Dev Notes articles are managed in a separate repository.

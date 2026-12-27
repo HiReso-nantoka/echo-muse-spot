@@ -9,6 +9,26 @@ but BLE pairing cannot complete** because the Bluetooth stack on this ROM
 repeatedly aborts with HCI command timeouts. Details below. Opinions and
 fixes welcome — see the issue draft at the bottom.
 
+## Quick status
+
+| Area | Status | Notes |
+| --- | --- | --- |
+| Round 480x480 UI | Verified on hardware | Standby, setup, and pairing screens fit inside the circle. |
+| Two-account switching | Implemented, end-to-end untested | Pairing is blocked by the BLE issue below. |
+| Standby account pill | Implemented | Tap shows a hint; long-press switches account. |
+| Microphone | Works | Recorder captures real audio; volume is a bit low. |
+| Classic Bluetooth | Works | Phone pairing succeeded. |
+| BLE pairing | Blocked | Advertising never becomes discoverable; `hci_timeout_abort` repeats. |
+| Camera | Not available on v0.3 | ROM publishes zero cameras. |
+
+## How to read this document
+
+- **Changes in this fork** lists the three separable changes and their commit hashes.
+- **Device preparation notes** records ROM-level prerequisites and hardware observations.
+- **Blocker: BLE advertising / HCI timeout** is the current stopping point and the evidence for it.
+- **Verified on hardware** separates real-device confirmation from implementation-only work.
+- **Issue draft** is a copy-ready summary for asking upstream or ROM maintainers.
+
 ## Changes in this fork
 
 Each change is a separate commit so it can be cherry-picked independently:
