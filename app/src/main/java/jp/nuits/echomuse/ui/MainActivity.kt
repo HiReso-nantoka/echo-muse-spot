@@ -79,6 +79,7 @@ import jp.nuits.muse.protocol.AvatarAssets
 import jp.nuits.muse.protocol.GadgetStateStore
 import jp.nuits.muse.wakeword.WakeSensitivity
 import java.time.LocalDateTime
+import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.math.PI
@@ -1124,7 +1125,11 @@ class MainActivity : Activity() {
 
     private fun updateClockText() {
         if (!::clockTextView.isInitialized) return
-        val now = LocalDateTime.now()
+        // This fork already forces ja-JP (see attachBaseContext), and rook
+        // LineageOS may keep the device timezone at UTC, which made the
+        // standby clock show UTC (e.g. 15:34 at 00:34 JST). Pin the clock
+        // to Asia/Tokyo so it is correct regardless of the device setting.
+        val now = LocalDateTime.now(ZoneId.of("Asia/Tokyo"))
         val timeText = TIME_FMT.format(now)
         val dateText = DateTimeFormatter.ofPattern(getString(R.string.standby_date_pattern), Locale.getDefault()).format(now)
         if (clockTextView.text.toString() != timeText) {
