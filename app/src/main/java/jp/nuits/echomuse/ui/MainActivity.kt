@@ -317,6 +317,8 @@ class MainActivity : Activity() {
 
     private lateinit var tokenStatus: TextView
     private lateinit var pairStatus: TextView
+    private lateinit var profileStatus: TextView
+    private lateinit var profileSwitchButton: TextView
     private lateinit var wakeSwitch: android.widget.Switch
     private lateinit var chatButton: TextView
     private lateinit var chatLabel: TextView
@@ -885,10 +887,10 @@ class MainActivity : Activity() {
         place(roundButton(R.drawable.ic_close, getString(R.string.cd_close)) { overlay.visibility = View.GONE }, r(866, 372), r(28, 64), r(54, 48), r(54, 48))
         fun row(title: String, y: Int): LinearLayout {
             val line = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
-            line.addView(label(title, r(22, 19)).apply { gravity = Gravity.CENTER_VERTICAL; if (isRound) { maxLines = 1; ellipsize = TextUtils.TruncateAt.END } }, LinearLayout.LayoutParams(0, r(62, 52), 1f))
-            val ry = if (isRound) 92 + (y - 82) * 56 / 64 else y
-            place(line, r(40, 45), ry, r(880, 390), r(64, 54))
-            if (y > 82) place(View(context).apply { setBackgroundColor(0x21FFFFFF) }, r(40, 45), ry, r(880, 390), 1)
+            line.addView(label(title, r(22, 19)).apply { gravity = Gravity.CENTER_VERTICAL; if (isRound) { maxLines = 1; ellipsize = TextUtils.TruncateAt.END } }, LinearLayout.LayoutParams(0, r(56, 48), 1f))
+            val ry = if (isRound) 88 + (y - 78) * 48 / 56 else y
+            place(line, r(40, 45), ry, r(880, 390), r(56, 48))
+            if (y > 78) place(View(context).apply { setBackgroundColor(0x21FFFFFF) }, r(40, 45), ry, r(880, 390), 1)
             return line
         }
         fun LinearLayout.option(name: String, action: () -> Unit): TextView {
@@ -897,15 +899,22 @@ class MainActivity : Activity() {
                 background = roundedBg(0x12FFFFFF, 24f, 0x2BFFFFFF, 1)
                 setOnClickListener { action() }
             }
-            addView(button, LinearLayout.LayoutParams(WRAP_CONTENT, r(48, 44)).apply { marginStart = r(14, 8) })
+            addView(button, LinearLayout.LayoutParams(WRAP_CONTENT, r(44, 40)).apply { marginStart = r(14, 8) })
             return button
         }
-        chatButton = row(getString(R.string.settings_row_chat), 82).option("") { showChatPicker() }.apply {
+        val profile = row(getString(R.string.settings_row_profile), 78)
+        profileStatus = label("", r(17, 15)).apply { setTextColor(0xFFB4C1DF.toInt()); if (isRound) { maxWidth = 150; maxLines = 1; ellipsize = TextUtils.TruncateAt.END } }
+        profile.addView(profileStatus)
+        profileSwitchButton = profile.option("") {
+            overlay.visibility = View.GONE
+            EchoMuseRuntime.switchProfile()
+        }
+        chatButton = row(getString(R.string.settings_row_chat), 134).option("") { showChatPicker() }.apply {
             maxWidth = r(590, 200)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
-        val modes = row(getString(R.string.settings_row_call_mode), 146)
+        val modes = row(getString(R.string.settings_row_call_mode), 190)
         modeButtons = listOf(getString(R.string.settings_mode_voice), getString(R.string.settings_mode_video)).mapIndexed { index, name ->
             modes.option(name) {
                 if (EchoMuseRuntime.state.value.videoCallEnabled != (index == 1)) EchoMuseRuntime.toggleVideoCallMode()
@@ -918,8 +927,8 @@ class MainActivity : Activity() {
             switchMinWidth = 70
             setOnClickListener { EchoMuseRuntime.setWakeWordEnabled(isChecked) }
         }
-        row(getString(R.string.settings_row_wake), 210).addView(wakeSwitch, 80, 60)
-        val sensitivity = row(getString(R.string.settings_row_sensitivity), 274)
+        row(getString(R.string.settings_row_wake), 246).addView(wakeSwitch, 80, 60)
+        val sensitivity = row(getString(R.string.settings_row_sensitivity), 302)
         sensitivityButtons = mapOf(
             WakeSensitivity.LOW to getString(R.string.settings_sensitivity_low),
             WakeSensitivity.DEFAULT to getString(R.string.settings_sensitivity_default),
@@ -927,14 +936,14 @@ class MainActivity : Activity() {
         ).mapValues { (level, name) ->
             sensitivity.option(name) { EchoMuseRuntime.setWakeSensitivity(level) }
         }
-        val pairing = row(getString(R.string.settings_row_pairing), 338)
+        val pairing = row(getString(R.string.settings_row_pairing), 358)
         pairStatus = label("", r(17, 15)).apply { setTextColor(0xFFB4C1DF.toInt()); if (isRound) { maxWidth = 140; maxLines = 1; ellipsize = TextUtils.TruncateAt.END } }
         pairing.addView(pairStatus)
         pairing.option(getString(R.string.settings_action_repair)) {
             overlay.visibility = View.GONE
             EchoMuseRuntime.openSetupStep(2)
         }
-        val token = row(getString(R.string.settings_row_token), 402)
+        val token = row(getString(R.string.settings_row_token), 414)
         tokenStatus = label("", r(17, 15)).apply { setTextColor(0xFFB4C1DF.toInt()); if (isRound) { maxWidth = 140; maxLines = 1; ellipsize = TextUtils.TruncateAt.END } }
         token.addView(tokenStatus)
         token.option(getString(R.string.settings_action_change)) {
@@ -1356,6 +1365,13 @@ class MainActivity : Activity() {
         wakeSwitch.isChecked = st.wakeWordEnabled
         sensitivityButtons.forEach { (level, button) -> button.selectOption(level == st.wakeSensitivity) }
         modeButtons.forEachIndexed { i, button -> button.selectOption((i == 1) == st.videoCallEnabled) }
+        val otherSlot = if (st.activeProfile == "B") "A" else "B"
+        profileStatus.text = st.activeProfile + " • " + if (st.isPaired) {
+            st.pairedUsername.ifEmpty { st.museName }
+        } else {
+            getString(R.string.settings_profile_unpaired)
+        }
+        profileSwitchButton.text = getString(R.string.settings_action_switch_profile, otherSlot)
         tokenStatus.text = if (st.hasSdkToken) getString(R.string.settings_token_registered) else getString(R.string.settings_token_unregistered)
         pairStatus.text = st.bleName + " • " + if (st.isPaired) st.linkStatusText else getString(R.string.settings_pair_disconnected)
     }

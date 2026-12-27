@@ -103,6 +103,9 @@
     <string name="call_prompt_speak">Go ahead, I\'m listening.</string>
 
     <string name="settings_title">Settings</string>
+    <string name="settings_row_profile">Account</string>
+    <string name="settings_action_switch_profile">Switch to %1$s</string>
+    <string name="settings_profile_unpaired">Not paired</string>
     <string name="settings_row_chat">Chat destination</string>
     <string name="settings_row_call_mode">Call mode</string>
     <string name="settings_mode_voice">Voice</string>
