@@ -11,3 +11,8 @@ local.properties
 /.playwright-cli/
 /tools/interop/.venv/
 __pycache__/
+private/
+*.keystore
+*.jks
+*.apk
+.kotlin/

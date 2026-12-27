@@ -4,10 +4,10 @@ This fork adapts echo-muse (originally for Echo Show 5, 960x480 landscape)
 to the first-generation Echo Spot (`rook`, 480x480 round display) running
 LineageOS 18.1 v0.3 (`lineage-18.1-20251108-UNOFFICIAL-rook`).
 
-Status as of 2026-12-27: **the round UI renders correctly on real hardware,
-but BLE pairing cannot complete** because the Bluetooth stack on this ROM
-repeatedly aborts with HCI command timeouts. Details below. Opinions and
-fixes welcome — see the issue draft at the bottom.
+Status as of 2026-12-28: **working on real hardware, including BLE
+pairing.** The Bluetooth HCI timeouts that originally blocked pairing
+were fixed with a one-byte patch to `libbt-vendor.so` (see below).
+Pairing succeeded for two accounts, and voice calls run on the device.
 
 ## Changes in this fork
 
@@ -35,6 +35,16 @@ Each change is a separate commit so it can be cherry-picked independently:
 3. **Standby account switch pill** (`a14ae3f`)
    - Small "A ⇄" / "B ⇄" pill under the settings gear on the standby
      screen. Tap shows a hint toast; long-press switches account.
+4. **Japanese glyph forms** (`d17068a`) — locale forced to ja-JP so
+   unified kanji render with Japanese glyph forms.
+5. **Call silence timeout doubled** (`c898eed`) — 7/15/30s becomes
+   14/30/60s (start / after speech / after a question).
+6. **Standby clock and ambient light** (`79e8da2`, `4c7ef3a`) — clock
+   pinned to Asia/Tokyo regardless of device timezone; lux readout in
+   settings and standby auto-dim in sustained darkness.
+7. **In-app updates** — settings row checks this repository's GitHub
+   Releases, verifies SHA-256 and the signing certificate, then opens
+   the system installer.
 
 ## Device preparation notes (rook / LineageOS v0.3)
 
@@ -55,81 +65,46 @@ Each change is a separate commit so it can be cherry-picked independently:
 - Time zone may come up as UTC; set `Asia/Tokyo` (or your zone) via
   `adb shell settings put global time_zone <zone>`.
 
-## Blocker: BLE advertising / HCI timeout
+## Bluetooth HCI timeout — root cause and fix
 
-Pairing flow: SDK token registration over ADB succeeds, the app opens the
-pairing window and shows "Starting BLE advertising...", but the gadget
-never appears in the phone app's Add Device scan.
+Originally, BLE pairing never became discoverable: the Bluetooth
+process repeatedly aborted with `hci_timeout_abort` (HCI command
+response timeout), including before pairing started. The cause is the
+BCM43569 UART sleep mode: the ROM's `vnd_rook.txt` does not set
+`LPM_SLEEP_MODE`, so `libbt-vendor.so` is built with sleep mode enabled,
+and the controller stops responding over UART. A runtime
+`bt_vendor.conf` cannot change this (this libbt build accepts no LPM
+keys there).
 
-Observed on device:
+Fix: one-byte patch in `/vendor/lib/libbt-vendor.so`. The
+`bt_lpm_param_t lpm_param` initial value in `.data` starts with
+`sleep_mode = 01`; changing that byte to `00` makes the Write Sleep
+Mode vendor command (`0xFC27`) disable UART sleep. On the v0.3 build
+the byte is at file offset `0x38d8`; verify against your own build
+(the 12-byte sequence `01 01 01 01 01 01 01 00 00 00 00 00` referenced
+by `hw_lpm_enable`) before patching.
 
-- `dumpsys bluetooth_manager`: `enabled: true`, adapter name set to the
-  gadget name, but **0 BLE apps registered** and empty
-  `mAdvertisingServiceUuids`.
-- GATT server registration and service addition succeed (status=0).
-  About 7 seconds later the Bluetooth process aborts:
-  `hci_timeout_abort` in `libbluetooth.so` (HCI command response timeout),
-  then GattService/AdapterService disconnect and restart. This repeats.
-- The same HCI timeouts occur even before pairing is started, so
-  advertising is not the only trigger. This matches the ROM's known
-  issue: "Bluetooth works inconsistently. The stack can randomly crash
-  due to the controller no longer responding to commands at random
-  intervals." (BCM43569 over UART; patchram / UART sleep suspected.)
-- No Bluetooth runtime overlay (RRO) is present; GattService / A2dpSink /
-  Avrcp services exist and are enabled by default. This rules out the
-  Show-family A2DP-sink-overlay crash-loop pattern on this unit.
-- App permissions are granted. `svc bluetooth disable` from shell fails
-  with a BLUETOOTH_ADMIN permission error, so a plain BT toggle test via
-  ADB has not actually been performed yet.
-- Related report on the same ROM: amazon-oss/releases issue #31
-  (LE scan error 3, advertise error 4, "Bluetooth GATT is null").
-  Current device trees add `bluetooth_le.xml`, unreleased; whether that
-  also fixes GATT startup / HCI timeouts is unknown.
+Applying it:
 
-Next candidates:
+- Temporary: bind-mount the patched library over
+  `/vendor/lib/libbt-vendor.so`, then restart the Bluetooth HAL process
+  (a BT off/on toggle alone does not reload the library). The mount
+  disappears on reboot.
+- Permanent: back up the original library, `adb remount`, replace the
+  real file with the patched one (mode 644, vendor SELinux context),
+  then reboot and confirm pairing still works.
 
-1. Disable unused profiles (A2DP sink etc.) and see if HCI timeouts stop.
-2. `bt_stack.conf` / vendor Bluetooth configuration review.
-3. Advertising parameter changes (legacy advertising, TX power) — likely
-   ineffective while the controller itself stops responding.
-4. Wait for / test a newer rook build with the current device tree.
-5. TECHO5 (Alpine + BlueZ) is known-stable for Bluetooth on this
-   hardware, but that is an OS switch, not an app fix.
+With the patch in place, new `hci_timeout` crashes stopped, the gadget
+became discoverable, and pairing completed. The
+`android.hardware.bluetooth_le.xml` retrofit above is still required
+on v0.3.
 
 ## Verified on hardware
 
-- Round layout fits inside the circle on standby, setup, and pairing
-  screens (photos taken 2026-12-27).
-- Token registration via `scripts/set-sdk-token.ps1 -OpenPairing` works.
-- Account switching UI is implemented but untested end-to-end because
-  pairing itself is blocked by the Bluetooth issue above.
-
----
-
-## Issue draft (for opinions)
-
-Title: Echo Spot (rook) round UI + two-account switching; BLE pairing
-blocked by HCI timeouts on LineageOS v0.3
-
-Body:
-
-We adapted echo-muse to the first-generation Echo Spot (rook, 480x480
-round) on LineageOS 18.1 v0.3. Three independent commits: round layout,
-two-account profile switching (A/B credential stores), and a standby
-account-switch pill. The round UI renders correctly on real hardware.
-
-Blocker: BLE pairing never becomes discoverable. After retrofitting the
-missing `bluetooth_le` feature declaration, GATT server registration
-succeeds, but `dumpsys bluetooth_manager` shows 0 BLE apps registered and
-the Bluetooth process aborts with `hci_timeout_abort` (HCI command
-timeout) roughly every few minutes, including before pairing starts.
-Classic Bluetooth pairing and microphone work. No Bluetooth RRO is
-present; profile services are enabled by default.
-
-Questions:
-- Has anyone got BLE advertising working on rook v0.3, or is a newer
-  build required?
-- Any known workaround for the BCM43569 HCI timeouts (profile disabling,
-  bt_stack.conf, UART sleep settings)?
-- Interest in upstreaming the round layout / account switching as
-  separate PRs?
+- Round layout on standby, call, setup, and settings screens.
+- BLE pairing for two accounts (A/B profile switching) after the
+  Bluetooth patch; voice calls with captions on the round display.
+- Token registration via `scripts/set-sdk-token.ps1 -OpenPairing`.
+- Not yet verified: ambient-light auto-dim behavior, in-app update
+  install flow, and Bluetooth patch persistence across reboot
+  (permanent file replacement planned).

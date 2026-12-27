@@ -2,9 +2,37 @@
 
 [Echo Muse](https://echo-muse.dev/en/) · [Dev Notes & AI Prompts](https://echo-muse.dev/en/notes) · [RSS](https://echo-muse.dev/en/rss.xml) · [Updates (JSON, without prompts)](https://echo-muse.dev/en/updates.json)
 
+> **Unofficial fork for Echo Spot (rook).** This repository is an
+> unofficial fork of [nuitsjp/echo-muse](https://github.com/nuitsjp/echo-muse)
+> (Echo Show 5) adapted for the first-generation Amazon Echo Spot
+> (`rook`, 480x480 round display) running LineageOS 18.1. It is not
+> affiliated with the upstream project, Meta, or Amazon. See
+> [docs/echo-spot-rook.md](docs/echo-spot-rook.md) for device preparation
+> notes (including the Bluetooth UART-sleep one-byte patch that BLE
+> pairing on this ROM requires).
+>
+> Fork changes relative to upstream:
+>
+> - Round 480x480 layout for standby, call, setup, and settings screens
+>   (the 960x480 landscape layout is unchanged)
+> - Two-account profile switching (A/B credential stores; long-press the
+>   standby pill to switch)
+> - Longer call silence timeout (about 2x upstream defaults)
+> - Japanese locale forced for correct kanji glyph forms
+> - Standby clock pinned to Asia/Tokyo; ambient-light readout and
+>   standby auto-dim on the round panel
+> - In-app update check against this repository's GitHub Releases
+>   (SHA-256 and signing-certificate verification before install)
+>
+> Prebuilt APKs for this fork are distributed via this repository's
+> GitHub Releases. An APK can only update an existing install when it is
+> signed with the same key; check the SHA-256 published with each
+> release. Upstream credit: echo-muse by Atsushi Nakamura (MIT, see
+> [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
+
 Echo Muse is an Android smart display app that runs Meta's [muse-gadget-sdk](https://github.com/meta/muse-gadget-sdk) protocol and the "Hey Muse" wake-word engine natively on the Amazon Echo Show 5 (2nd generation / `C76N8S` / codename `cronos`, LineageOS 18.1). It provides Alexa-style hands-free voice conversations with live captions and the official avatar.
 
-This project is about the joy of building something yourself and making it your own, so no prebuilt APKs are distributed. Once you have built the app from source on your own computer and installed it, you can use the prompts in the [Dev Notes](https://echo-muse.dev/en/notes) or your own customizations to add features by installing over the existing app with the same signing key, without losing your pairing data.
+Upstream distributes no prebuilt APKs; this fork publishes its own builds on GitHub Releases (see the fork note above). Once you have built the app from source on your own computer and installed it, you can use the prompts in the [Dev Notes](https://echo-muse.dev/en/notes) or your own customizations to add features by installing over the existing app with the same signing key, without losing your pairing data.
 
 ## Repository layout
 
