@@ -7,7 +7,9 @@ import android.app.AlertDialog
 import android.app.KeyguardManager
 import android.content.ActivityNotFoundException
 import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -334,6 +336,18 @@ class MainActivity : Activity() {
     companion object {
         private val TIME_FMT = DateTimeFormatter.ofPattern("HH:mm")
         private const val REQ_PERMISSIONS = 2001
+    }
+
+    override fun attachBaseContext(newBase: Context) {
+        // Force ja-JP so Han-unified kanji use Japanese glyph forms instead of
+        // Chinese variants when the device locale is not Japanese (e.g. rook
+        // LineageOS defaulting to en-US). Also selects values-ja strings.
+        val locale = Locale.JAPAN
+        Locale.setDefault(locale)
+        val config = Configuration(newBase.resources.configuration)
+        config.setLocale(locale)
+        config.setLocales(android.os.LocaleList(locale))
+        super.attachBaseContext(newBase.createConfigurationContext(config))
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
