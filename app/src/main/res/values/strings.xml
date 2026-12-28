@@ -122,9 +122,9 @@
     <string name="settings_row_token">SDK token</string>
     <string name="settings_action_change">Change</string>
     <string name="settings_chat_load_error">Load error</string>
-    <string name="settings_light_lux">Light: %1$.0f lux</string>
-    <string name="settings_light_waiting">Light: measuring…</string>
-    <string name="settings_light_none">Light sensor: none</string>
+    <string name="settings_light_lux">%1$.0f lux</string>
+    <string name="settings_light_waiting">Measuring…</string>
+    <string name="settings_light_none">None</string>
     <string name="settings_token_registered">Registered</string>
     <string name="settings_token_unregistered">Not registered</string>
     <string name="settings_pair_disconnected">Disconnected</string>
@@ -201,6 +201,7 @@
     <string name="weather_hint">Swipe to go back</string>
     <string name="settings_row_language">Language</string>
     <string name="standby_date_pattern_wide">EEE, MMM d</string>
+    <string name="settings_row_light">Light sensor</string>
     <string name="settings_row_weather">Weather place</string>
     <string name="weather_city_hint">City name (e.g. Tsukuba)</string>
     <string name="weather_lat_hint">Latitude (optional)</string>

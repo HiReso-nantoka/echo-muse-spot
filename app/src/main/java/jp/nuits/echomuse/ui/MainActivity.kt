@@ -277,6 +277,49 @@ class StageVisualizerView(context: android.content.Context) : View(context) {
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics)
 }
 
+
+/**
+ * Curved scrollbar hugging the right rim of the round panel, like the
+ * stock Echo settings. Draws a faint arc track and a mint thumb whose
+ * length/position mirror the scroll viewport; purely an indicator
+ * (touch goes to the ScrollView underneath).
+ */
+class ArcScrollbarView(context: Context) : View(context) {
+    var scrollFraction: Float = 0f
+        set(value) { field = value.coerceIn(0f, 1f); invalidate() }
+    var viewportFraction: Float = 1f
+        set(value) { field = value.coerceIn(0.05f, 1f); invalidate() }
+
+    private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 7f
+        strokeCap = Paint.Cap.ROUND
+        color = 0x33FFFFFF
+    }
+    private val thumbPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 7f
+        strokeCap = Paint.Cap.ROUND
+        color = 0xCC9AF4E3.toInt()
+    }
+    private val arcRect = RectF()
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val cx = width / 2f
+        val cy = height / 2f
+        val radius = minOf(width, height) / 2f - 13f
+        arcRect.set(cx - radius, cy - radius, cx + radius, cy + radius)
+        // Right rim: -58..58 degrees around the 3 o'clock direction.
+        val start = -58f
+        val sweep = 116f
+        canvas.drawArc(arcRect, start, sweep, false, trackPaint)
+        val thumbSweep = maxOf(18f, sweep * viewportFraction)
+        val thumbStart = start + (sweep - thumbSweep) * scrollFraction
+        canvas.drawArc(arcRect, thumbStart, thumbSweep, false, thumbPaint)
+    }
+}
+
 class MainActivity : Activity() {
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var clockJob: Job? = null
@@ -1240,33 +1283,94 @@ class MainActivity : Activity() {
             gravity = if (isRound) Gravity.CENTER else Gravity.START or Gravity.CENTER_VERTICAL
         }, r(40, 90), r(8, 14), r(400, 300), r(48, 36))
         place(roundButton(R.drawable.ic_close, getString(R.string.cd_close)) { overlay.visibility = View.GONE }, r(866, 344), r(8, 50), r(54, 44), r(54, 44))
-        fun row(title: String, y: Int): LinearLayout {
-            val line = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
-            line.addView(label(title, r(22, 17)).apply { gravity = Gravity.CENTER_VERTICAL; if (isRound) { maxLines = 1; ellipsize = TextUtils.TruncateAt.END } }, LinearLayout.LayoutParams(0, r(48, 31), 1f))
-            // Rows: round 31px rows from y92, wide 48px rows from y60.
-            val ry = if (isRound) 92 + (y - 78) * 31 / 56 else 60 + (y - 78) * 48 / 56
-            place(line, r(40, 58), ry, r(880, 364), r(48, 31))
-            if (y > 78) place(View(context).apply { setBackgroundColor(0x21FFFFFF) }, r(40, 58), ry, r(880, 364), 1)
-            return line
+
+        // Round panel: the settings list scrolls (stock-Echo style) with a
+        // curved scrollbar on the right rim, so rows can stay tall enough
+        // to tap without hitting neighbours. Wide panel keeps fixed rows.
+        val scrollContent: LinearLayout? = if (isRound) {
+            val content = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                // Side inset keeps rows inside the circle chord; the large
+                // bottom padding lets the last rows scroll up to mid-screen
+                // instead of sitting clipped at the bottom rim.
+                setPadding(36, 6, 36, 118)
+            }
+            val scroll = ScrollView(context).apply {
+                isVerticalScrollBarEnabled = false
+                overScrollMode = View.OVER_SCROLL_NEVER
+                isFillViewport = true
+                addView(content, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            }
+            val arcBar = ArcScrollbarView(context).apply { isClickable = false }
+            fun syncArc() {
+                val range = (content.height - scroll.height).coerceAtLeast(0)
+                arcBar.scrollFraction = if (range == 0) 0f else scroll.scrollY.toFloat() / range
+                arcBar.viewportFraction =
+                    if (content.height == 0) 1f else scroll.height.toFloat() / content.height
+            }
+            scroll.setOnScrollChangeListener { _, _, _, _, _ -> syncArc() }
+            scroll.viewTreeObserver.addOnGlobalLayoutListener { syncArc() }
+            place(scroll, 36, 96, 408, 344)
+            place(arcBar, 0, 0, 480, 480)
+            content
+        } else null
+
+        var roundRowCount = 0
+        // Returns the horizontal controls container for the row. On the
+        // round panel, `stacked` puts the title on its own line above the
+        // controls so long option sets never squeeze the title.
+        fun row(title: String, y: Int, stacked: Boolean = false): LinearLayout {
+            val controls = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
+            if (isRound) {
+                val content = scrollContent!!
+                if (roundRowCount++ > 0) {
+                    content.addView(View(context).apply { setBackgroundColor(0x21FFFFFF) },
+                        LinearLayout.LayoutParams(MATCH_PARENT, 1))
+                }
+                if (stacked) {
+                    val outer = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+                    outer.addView(label(title, 19, true).apply {
+                        gravity = Gravity.CENTER_VERTICAL
+                        maxLines = 1; ellipsize = TextUtils.TruncateAt.END
+                    }, LinearLayout.LayoutParams(MATCH_PARENT, 34))
+                    outer.addView(controls, LinearLayout.LayoutParams(MATCH_PARENT, 52))
+                    content.addView(outer, LinearLayout.LayoutParams(MATCH_PARENT, 86))
+                } else {
+                    controls.addView(label(title, 19).apply {
+                        gravity = Gravity.CENTER_VERTICAL
+                        maxLines = 1; ellipsize = TextUtils.TruncateAt.END
+                    }, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
+                    content.addView(controls, LinearLayout.LayoutParams(MATCH_PARENT, 56))
+                }
+            } else {
+                controls.addView(label(title, 22).apply { gravity = Gravity.CENTER_VERTICAL },
+                    LinearLayout.LayoutParams(0, 48, 1f))
+                val ry = 60 + (y - 78) * 48 / 56
+                place(controls, 40, ry, 880, 48)
+                if (y > 78) place(View(context).apply { setBackgroundColor(0x21FFFFFF) }, 40, ry, 880, 1)
+            }
+            return controls
         }
         fun LinearLayout.option(name: String, action: () -> Unit): TextView {
             val button = label(name, r(19, 17), true).apply {
-                setPadding(r(24, 14), 0, r(24, 14), 0)
+                setPadding(r(24, 16), 0, r(24, 16), 0)
                 background = roundedBg(0x12FFFFFF, 24f, 0x2BFFFFFF, 1)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
                 setOnClickListener { action() }
             }
-            addView(button, LinearLayout.LayoutParams(WRAP_CONTENT, r(40, 30)).apply { marginStart = r(14, 8) })
+            addView(button, LinearLayout.LayoutParams(WRAP_CONTENT, r(40, 44)).apply { marginStart = r(14, 8) })
             return button
         }
         val profile = row(getString(R.string.settings_row_profile), 78)
-        profileStatus = label("", r(17, 15)).apply { setTextColor(0xFFB4C1DF.toInt()); if (isRound) { maxWidth = 150; maxLines = 1; ellipsize = TextUtils.TruncateAt.END } }
+        profileStatus = label("", r(17, 15)).apply { setTextColor(0xFFB4C1DF.toInt()); if (isRound) { maxWidth = 110; maxLines = 1; ellipsize = TextUtils.TruncateAt.END } }
         profile.addView(profileStatus)
         profileSwitchButton = profile.option("") {
             overlay.visibility = View.GONE
             EchoMuseRuntime.switchProfile()
         }
         chatButton = row(getString(R.string.settings_row_chat), 134).option("") { showChatPicker() }.apply {
-            maxWidth = r(590, 180)
+            maxWidth = r(590, 170)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
@@ -1283,8 +1387,8 @@ class MainActivity : Activity() {
             switchMinWidth = 70
             setOnClickListener { EchoMuseRuntime.setWakeWordEnabled(isChecked) }
         }
-        row(getString(R.string.settings_row_wake), 246).addView(wakeSwitch, r(80, 64), r(48, 34))
-        val sensitivity = row(getString(R.string.settings_row_sensitivity), 302)
+        row(getString(R.string.settings_row_wake), 246, stacked = true).addView(wakeSwitch, r(80, 72), r(48, 44))
+        val sensitivity = row(getString(R.string.settings_row_sensitivity), 302, stacked = true)
         sensitivityButtons = mapOf(
             WakeSensitivity.LOW to getString(R.string.settings_sensitivity_low),
             WakeSensitivity.DEFAULT to getString(R.string.settings_sensitivity_default),
@@ -1292,30 +1396,30 @@ class MainActivity : Activity() {
         ).mapValues { (level, name) ->
             sensitivity.option(name) { EchoMuseRuntime.setWakeSensitivity(level) }
         }
-        val pairing = row(getString(R.string.settings_row_pairing), 358)
-        pairStatus = label("", r(17, 15)).apply { setTextColor(0xFFB4C1DF.toInt()); if (isRound) { maxWidth = 104; maxLines = 1; ellipsize = TextUtils.TruncateAt.END } }
-        pairing.addView(pairStatus)
+        val pairing = row(getString(R.string.settings_row_pairing), 358, stacked = true)
+        pairStatus = label("", r(17, 16)).apply { setTextColor(0xFFB4C1DF.toInt()); if (isRound) { maxLines = 1; ellipsize = TextUtils.TruncateAt.END } }
+        pairing.addView(pairStatus, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
         pairing.option(getString(R.string.settings_action_repair)) {
             overlay.visibility = View.GONE
             EchoMuseRuntime.openSetupStep(2)
         }
         val token = row(getString(R.string.settings_row_token), 414)
-        tokenStatus = label("", r(17, 15)).apply { setTextColor(0xFFB4C1DF.toInt()); if (isRound) { maxWidth = 104; maxLines = 1; ellipsize = TextUtils.TruncateAt.END } }
+        tokenStatus = label("", r(17, 15)).apply { setTextColor(0xFFB4C1DF.toInt()); if (isRound) { maxWidth = 84; maxLines = 1; ellipsize = TextUtils.TruncateAt.END } }
         token.addView(tokenStatus)
         token.option(getString(R.string.settings_action_change)) {
             overlay.visibility = View.GONE
             showTokenInputDialog()
         }
-        val update = row(getString(R.string.settings_row_update), 470)
+        val update = row(getString(R.string.settings_row_update), 470, stacked = true)
         updateStatus = label(
             pendingRelease?.let { getString(R.string.update_status_available, it.versionName) }
                 ?: getString(R.string.update_status_current, jp.nuits.echomuse.BuildConfig.VERSION_NAME),
-            r(17, 15),
+            r(17, 16),
         ).apply {
             setTextColor(0xFFB4C1DF.toInt())
-            if (isRound) { maxWidth = 92; maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
+            if (isRound) { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
         }
-        update.addView(updateStatus)
+        update.addView(updateStatus, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
         updateChannelButton = update.option(updateChannelLabel()) { toggleUpdateChannel() }
         updateButton = update.option(
             getString(
@@ -1334,30 +1438,43 @@ class MainActivity : Activity() {
             }
         }
         if (isRound) {
-            luxLabel = label(getString(R.string.settings_light_waiting), 15).apply {
+            val weather = row(getString(R.string.settings_row_weather), 582)
+            weather.option(getString(R.string.settings_action_change)) { showWeatherSettingsDialog() }
+            // Ambient-light readout as its own scroll row.
+            val light = row(getString(R.string.settings_row_light), 638)
+            luxLabel = label(getString(R.string.settings_light_waiting), 16).apply {
                 setTextColor(0xFFB4C1DF.toInt())
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
             }
-            place(luxLabel!!, 70, 372, 190, 22)
-            place(label(getString(R.string.settings_row_weather), 15, true).apply {
-                background = roundedBg(0x12FFFFFF, 24f, 0x2BFFFFFF, 1)
-                setOnClickListener { showWeatherSettingsDialog() }
-            }, 272, 368, 138, 30)
+            light.addView(luxLabel)
         } else {
             row(getString(R.string.settings_row_weather), 582)
                 .option(getString(R.string.settings_action_change)) { showWeatherSettingsDialog() }
         }
-        // Boot-to-standby setup: one tappable status line under the rows
-        // (round: below the lux readout, inside the circle chord).
-        bootButton = label("", r(16, 14), true).apply {
+        // Boot-to-standby setup: tappable status line (round: last scroll
+        // row; wide: under the fixed rows).
+        bootButton = label("", r(16, 16), true).apply {
             setTextColor(0xFFB4C1DF.toInt())
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
+            if (isRound) {
+                gravity = Gravity.CENTER
+                background = roundedBg(0x12FFFFFF, 24f, 0x2BFFFFFF, 1)
+                setPadding(16, 0, 16, 0)
+            }
             setOnClickListener { showBootSetupDialog() }
         }
-        if (isRound) place(bootButton!!, 90, 396, 300, 24)
-        else place(bootButton!!, 40, 448, 880, 28)
+        if (isRound) {
+            val content = scrollContent!!
+            content.addView(View(context).apply { setBackgroundColor(0x21FFFFFF) },
+                LinearLayout.LayoutParams(MATCH_PARENT, 1))
+            content.addView(bootButton!!, LinearLayout.LayoutParams(MATCH_PARENT, 52).apply {
+                topMargin = 10
+            })
+        } else {
+            place(bootButton!!, 40, 448, 880, 28)
+        }
         updateBootButton()
     }
 

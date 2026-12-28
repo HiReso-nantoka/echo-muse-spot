@@ -121,9 +121,9 @@
     <string name="settings_row_token">SDKトークン</string>
     <string name="settings_action_change">変更</string>
     <string name="settings_chat_load_error">読み込みエラー</string>
-    <string name="settings_light_lux">照度: %1$.0f lux</string>
-    <string name="settings_light_waiting">照度: 測定中…</string>
-    <string name="settings_light_none">照度センサ: なし</string>
+    <string name="settings_light_lux">%1$.0f lux</string>
+    <string name="settings_light_waiting">測定中…</string>
+    <string name="settings_light_none">なし</string>
     <string name="settings_token_registered">登録済み</string>
     <string name="settings_token_unregistered">未登録</string>
     <string name="settings_pair_disconnected">未接続</string>
@@ -200,6 +200,7 @@
     <string name="weather_hint">スワイプで戻る</string>
     <string name="settings_row_language">言語</string>
     <string name="standby_date_pattern_wide">M月d日　EEEE</string>
+    <string name="settings_row_light">照度センサ</string>
     <string name="settings_row_weather">天気の場所</string>
     <string name="weather_city_hint">市区町村名（例：つくば市）</string>
     <string name="weather_lat_hint">緯度（任意）</string>
