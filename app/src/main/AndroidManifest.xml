@@ -57,9 +57,12 @@
             </intent-filter>
         </activity>
 
+        <!-- Literal authority: manual aapt2 builds do not substitute
+             ${applicationId} (only Gradle manifest merging does), which
+             broke online-update installs in v0.2.3..v0.2.4-beta.2. -->
         <provider
             android:name=".ui.UpdateFileProvider"
-            android:authorities="${applicationId}.fileprovider"
+            android:authorities="jp.nuits.echomuse.fileprovider"
             android:exported="false"
             android:grantUriPermissions="true">
         </provider>

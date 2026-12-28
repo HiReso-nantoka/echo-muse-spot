@@ -49,3 +49,18 @@ Notes:
   `zipalign -c -v 4` and `apksigner verify` on the signed result.
   Signing after alignment does not break alignment; never re-zip or
   re-align after signing.
+
+- Manifest placeholders: hand builds run aapt2 directly, so Gradle
+  manifest-merger placeholders such as `${applicationId}` are NOT
+  substituted and end up literally in the binary manifest. The update
+  provider authority was `${applicationId}.fileprovider` in
+  v0.2.3..v0.2.4-beta.2, so PackageInstaller reported "No content
+  provider found" and online updates could not install. Keep manifest
+  values literal, and after packaging verify with
+  `aapt2 dump xmltree <apk> --file AndroidManifest.xml` that the
+  provider authority is `jp.nuits.echomuse.fileprovider` and no
+  `${...}` placeholder remains anywhere. Note the provider is the
+  app's own `UpdateFileProvider` (no AndroidX FileProvider dependency);
+  the class was present in every manual build — only the authority
+  string was wrong. Devices on a broken build need one adb/manual
+  install of a fixed build before online updates work again.
