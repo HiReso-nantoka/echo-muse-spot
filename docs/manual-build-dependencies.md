@@ -39,3 +39,13 @@ Notes:
   compare the class set against the previous known-good APK.
 - Obfuscation is unnecessary (source is public); sign with the same
   preserved key so the update installs in place.
+- Packaging: `resources.arsc` and native `.so` libraries must be stored
+  uncompressed (STORED) in the zip. Targeting Android R+ (API 30+)
+  rejects a deflated `resources.arsc` at install time with
+  `Failure [-124: ... resources.arsc ... stored uncompressed and aligned
+  on a 4-byte boundary]` — this bit the first v0.2.2 manual repack.
+  Always run `zipalign -p -f 4` on the unsigned APK before signing
+  (`-p` page-aligns stored `.so` files), then confirm with
+  `zipalign -c -v 4` and `apksigner verify` on the signed result.
+  Signing after alignment does not break alignment; never re-zip or
+  re-align after signing.
