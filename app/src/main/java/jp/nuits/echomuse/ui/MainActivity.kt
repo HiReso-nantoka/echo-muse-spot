@@ -767,13 +767,13 @@ class MainActivity : Activity() {
         }
         panel.place(brand, r(40, 130), r(28, 6), r(310, 220), r(54, 28))
         standbyNightBtn = roundButton(R.drawable.ic_moon, getString(R.string.cd_night_mode)) { EchoMuseRuntime.toggleNightDim() }
-        panel.place(standbyNightBtn, r(356, 30), r(28, 216), r(54, 48), r(54, 48))
+        panel.place(standbyNightBtn, r(356, 42), r(28, 216), r(54, 48), r(54, 48))
         val gear = roundButton(R.drawable.ic_gear, getString(R.string.cd_settings)) {
             walk.stop()
             renderSettings(EchoMuseRuntime.state.value)
             settingsOverlay.visibility = View.VISIBLE
         }
-        panel.place(gear, r(424, 402), r(28, 216), r(54, 48), r(54, 48))
+        panel.place(gear, r(424, 390), r(28, 216), r(54, 48), r(54, 48))
         // Account slot pill under the gear: shows the active slot (A/B).
         // Long-press switches accounts (tap only hints), so a stray touch on
         // the standby screen never drops the current link.

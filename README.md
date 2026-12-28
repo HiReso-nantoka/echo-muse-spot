@@ -1,4 +1,4 @@
-# echo-muse
+# Echo Muse for Echo Spot
 
 [Echo Muse](https://echo-muse.dev/en/) · [Dev Notes & AI Prompts](https://echo-muse.dev/en/notes) · [RSS](https://echo-muse.dev/en/rss.xml) · [Updates (JSON, without prompts)](https://echo-muse.dev/en/updates.json)
 
