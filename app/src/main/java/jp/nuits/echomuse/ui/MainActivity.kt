@@ -58,6 +58,8 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import jp.nuits.echomuse.service.BootLaunch
+import jp.nuits.echomuse.service.BootLaunchStatus
 import jp.nuits.echomuse.service.ChatAction
 import jp.nuits.echomuse.service.ChatTargets
 import jp.nuits.muse.protocol.CommandFailure
@@ -289,6 +291,11 @@ class MainActivity : Activity() {
     private lateinit var callContainer: FrameLayout
     private lateinit var setupContainer: FrameLayout
     private lateinit var settingsOverlay: FrameLayout
+    private lateinit var weatherPanel: FrameLayout
+    private var swipeDownX = 0f
+    private var swipeDownY = 0f
+    private var swipeTracking = false
+    private var swipeConsumed = false
 
     private lateinit var micState: TextView
     private lateinit var talk: TextView
@@ -340,6 +347,7 @@ class MainActivity : Activity() {
     private var luxLabel: TextView? = null
     private var updateStatus: TextView? = null
     private var updateButton: TextView? = null
+    private var bootButton: TextView? = null
     private var pendingRelease: AppUpdater.Release? = null
     private var updateBusy = false
     private var lightSensorManager: SensorManager? = null
@@ -451,6 +459,7 @@ class MainActivity : Activity() {
         super.onResume()
         resumed = true
         registerLightSensor()
+        updateBootButton()
         renderState(EchoMuseRuntime.state.value)
         applyImmersiveFullscreen()
         EchoMuseRuntime.refreshPermissions()
@@ -643,6 +652,7 @@ class MainActivity : Activity() {
         }
 
         standbyContainer = buildStandbyLayout()
+        weatherPanel = buildWeatherLayout()
         callContainer = buildCallLayout()
         setupContainer = buildSetupLayout()
         suspendedPanel = buildSuspendedLayout()
@@ -656,6 +666,7 @@ class MainActivity : Activity() {
         }
 
         rootFrame.addView(standbyContainer, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        rootFrame.addView(weatherPanel, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         rootFrame.addView(callContainer, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         rootFrame.addView(setupContainer, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         rootFrame.addView(suspendedPanel, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
@@ -709,11 +720,67 @@ class MainActivity : Activity() {
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
         if (event.actionMasked == MotionEvent.ACTION_DOWN) walk.touch(true)
+        // Standby pages: a horizontal swipe toggles the weather page.
+        // Once movement is clearly horizontal we consume the gesture so
+        // the tap-to-talk click underneath never fires; a plain tap
+        // (below the threshold) passes through untouched.
+        val swipeable = ::standbyContainer.isInitialized && standbyContainer.isShown &&
+            settingsOverlay.visibility != View.VISIBLE
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                swipeTracking = swipeable
+                swipeConsumed = false
+                swipeDownX = event.x
+                swipeDownY = event.y
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (swipeTracking && !swipeConsumed) {
+                    val dx = event.x - swipeDownX
+                    val dy = event.y - swipeDownY
+                    if (kotlin.math.abs(dx) > 90f && kotlin.math.abs(dx) > 2f * kotlin.math.abs(dy)) {
+                        swipeConsumed = true
+                    }
+                }
+                if (swipeConsumed) return true
+            }
+            MotionEvent.ACTION_UP -> {
+                if (swipeConsumed) {
+                    swipeTracking = false
+                    swipeConsumed = false
+                    walk.touch(false)
+                    weatherPanel.visibility =
+                        if (weatherPanel.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+                    return true
+                }
+                swipeTracking = false
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                swipeTracking = false
+                swipeConsumed = false
+            }
+        }
         val handled = super.dispatchTouchEvent(event)
         if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
             walk.touch(false)
         }
         return handled
+    }
+
+    // Second standby page (swipe). Placeholder until a location source is
+    // chosen; see docs/weather-page.md. Round coordinates keep text inside
+    // the circle chord; landscape uses the wide panel.
+    private fun buildWeatherLayout() = FrameLayout(this).apply {
+        visibility = View.GONE
+        setBackgroundColor(0xFF11172E.toInt())
+        isClickable = true
+        place(label(getString(R.string.weather_title), r(40, 32), true),
+            r(80, 90), r(60, 70), r(800, 300), r(60, 48))
+        place(label(getString(R.string.weather_placeholder), r(26, 20)).apply {
+            setTextColor(0xFFB4C1DF.toInt())
+        }, r(80, 70), r(170, 170), r(800, 340), r(120, 110))
+        place(label(getString(R.string.weather_hint), r(20, 16)).apply {
+            setTextColor(0xFFB4C1DF.toInt())
+        }, r(80, 110), r(400, 392), r(800, 260), r(40, 32))
     }
 
     private fun buildSuspendedLayout() = FrameLayout(this).apply {
@@ -765,15 +832,15 @@ class MainActivity : Activity() {
             micState = label("", 17, true).apply { setPadding(12, 0, 0, 0) }
             addView(micState)
         }
-        panel.place(brand, r(40, 130), r(28, 6), r(310, 220), r(54, 28))
+        panel.place(brand, r(40, 150), r(28, 12), r(310, 180), r(54, 26))
         standbyNightBtn = roundButton(R.drawable.ic_moon, getString(R.string.cd_night_mode)) { EchoMuseRuntime.toggleNightDim() }
-        panel.place(standbyNightBtn, r(356, 42), r(28, 216), r(54, 48), r(54, 48))
+        panel.place(standbyNightBtn, r(356, 54), r(28, 216), r(54, 48), r(54, 48))
         val gear = roundButton(R.drawable.ic_gear, getString(R.string.cd_settings)) {
             walk.stop()
             renderSettings(EchoMuseRuntime.state.value)
             settingsOverlay.visibility = View.VISIBLE
         }
-        panel.place(gear, r(424, 390), r(28, 216), r(54, 48), r(54, 48))
+        panel.place(gear, r(424, 378), r(28, 216), r(54, 48), r(54, 48))
         // Account slot pill under the gear: shows the active slot (A/B).
         // Long-press switches accounts (tap only hints), so a stray touch on
         // the standby screen never drops the current link.
@@ -791,7 +858,7 @@ class MainActivity : Activity() {
                 true
             }
         }
-        panel.place(standbyProfileBtn, r(412, 388), r(90, 276), r(66, 64), r(48, 44))
+        panel.place(standbyProfileBtn, r(412, 380), r(90, 276), r(66, 64), r(48, 44))
         val clock = FrameLayout(context).apply {
             clockTextView = label("", r(144, 44)).apply {
                 typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
@@ -802,7 +869,7 @@ class MainActivity : Activity() {
             dateTextView = label("", r(26, 18)).apply { gravity = if (isRound) Gravity.CENTER else Gravity.START or Gravity.CENTER_VERTICAL }
             place(dateTextView, r(9, 0), r(157, 50), r(410, 260), r(42, 26))
             pinnedNoticeView = label("", r(17, 16)).apply { gravity = if (isRound) Gravity.CENTER else Gravity.START or Gravity.CENTER_VERTICAL; if (isRound) { maxLines = 1; ellipsize = TextUtils.TruncateAt.END } }
-            place(pinnedNoticeView, r(9, -55), r(200, 322), r(426, 370), r(56, 28))
+            place(pinnedNoticeView, r(9, -55), r(200, 330), r(426, 370), r(56, 24))
         }
         panel.place(clock, r(35, 110), r(105, 34), r(440, 260), r(256, 360))
         clock.pivotY = 105f
@@ -810,9 +877,9 @@ class MainActivity : Activity() {
         val portrait = FrameLayout(context).apply {
             background = roundedBg(0x17FFFFFF, 224f)
         }
-        panel.place(portrait, r(496, 110), r(16, 112), r(448, 260), r(448, 260))
+        panel.place(portrait, r(496, 114), r(16, 110), r(448, 252), r(448, 252))
         val rim = View(context).apply { background = roundedBg(0x75FFFFFF, 214f) }
-        portrait.place(rim, r(10, 2), r(10, 2), r(428, 256), r(428, 256))
+        portrait.place(rim, r(10, 2), r(10, 2), r(428, 248), r(428, 248))
         standbyPrimaryCard = object : FrameLayout(context) {
             override fun dispatchTouchEvent(event: MotionEvent): Boolean {
                 if (event.actionMasked == MotionEvent.ACTION_DOWN &&
@@ -825,11 +892,11 @@ class MainActivity : Activity() {
             clipToOutline = true
             contentDescription = getString(R.string.cd_talk_with_muse)
         }
-        portrait.place(standbyPrimaryCard, r(14, 6), r(14, 6), r(420, 248), r(420, 248))
+        portrait.place(standbyPrimaryCard, r(14, 6), r(14, 6), r(420, 240), r(420, 240))
         standbyAvatarImage = ImageView(context).apply { scaleType = ImageView.ScaleType.FIT_CENTER }
-        standbyPrimaryCard.place(standbyAvatarImage, r(19, 4), r(38, 4), r(382, 240), r(382, 240))
+        standbyPrimaryCard.place(standbyAvatarImage, r(19, 4), r(38, 4), r(382, 232), r(382, 232))
         standbyAvatarVideo = avatarVideo()
-        standbyPrimaryCard.place(standbyAvatarVideo, r(19, 4), r(38, 4), r(382, 240), r(382, 240))
+        standbyPrimaryCard.place(standbyAvatarVideo, r(19, 4), r(38, 4), r(382, 232), r(382, 232))
         standbyPrimaryTitle = label("", r(23, 20), true).apply {
             setTextColor(ink)
             if (isRound) { maxLines = 3; ellipsize = TextUtils.TruncateAt.END }
@@ -841,7 +908,7 @@ class MainActivity : Activity() {
             maxLines = 1
             setOnClickListener { standbyPrimaryCard.performClick() }
         }
-        panel.place(talk, r(40, 90), r(372, 392), r(438, 300), r(74, 54))
+        panel.place(talk, r(40, 115), r(372, 390), r(438, 250), r(74, 44))
         walk = StandbyMotion(panel, lake, shade, portrait, clock, talk, listOf(gear, standbyNightBtn, standbyProfileBtn, brand))
     }
 
@@ -1201,8 +1268,19 @@ class MainActivity : Activity() {
                 setTextColor(0xFFB4C1DF.toInt())
                 maxLines = 1
             }
-            place(luxLabel!!, 90, 374, 300, 26)
+            place(luxLabel!!, 90, 366, 300, 24)
         }
+        // Boot-to-standby setup: one tappable status line under the rows
+        // (round: below the lux readout, inside the circle chord).
+        bootButton = label("", r(16, 14), true).apply {
+            setTextColor(0xFFB4C1DF.toInt())
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setOnClickListener { showBootSetupDialog() }
+        }
+        if (isRound) place(bootButton!!, 90, 392, 300, 26)
+        else place(bootButton!!, 40, 448, 880, 28)
+        updateBootButton()
     }
 
     // Round panel: keep dialogs inside the circle instead of the default
@@ -1407,6 +1485,7 @@ class MainActivity : Activity() {
         val showSuspended = stage == ScreenStage.STANDBY && st.suspendedVmId != null
         suspendedPanel.visibility = if (showSuspended) View.VISIBLE else View.GONE
         standbyContainer.visibility = if (stage == ScreenStage.STANDBY && !showSuspended) View.VISIBLE else View.GONE
+        if (stage != ScreenStage.STANDBY || showSuspended) weatherPanel.visibility = View.GONE
         callContainer.visibility = if (stage == ScreenStage.CALL) View.VISIBLE else View.GONE
         setupContainer.visibility = if (stage == ScreenStage.SETUP) View.VISIBLE else View.GONE
 
@@ -1637,6 +1716,46 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun updateBootButton() {
+        val button = bootButton ?: return
+        button.text = getString(
+            when (BootLaunch.status(this)) {
+                BootLaunchStatus.HOME -> R.string.settings_boot_home
+                BootLaunchStatus.OVERLAY -> R.string.settings_boot_overlay
+                BootLaunchStatus.UNCONFIGURED -> R.string.settings_boot_unconfigured
+            }
+        )
+    }
+
+    private fun showBootSetupDialog() {
+        AlertDialog.Builder(this)
+            .setTitle(R.string.settings_boot_dialog_title)
+            .setMessage(R.string.settings_boot_dialog_body)
+            .setPositiveButton(R.string.settings_boot_action_home) { _, _ ->
+                openSettingsIntent(Intent(Settings.ACTION_HOME_SETTINGS))
+            }
+            .setNegativeButton(R.string.settings_boot_action_overlay) { _, _ ->
+                openSettingsIntent(
+                    Intent(
+                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:$packageName"),
+                    )
+                )
+            }
+            .setNeutralButton(android.R.string.cancel, null)
+            .showChatDialog()
+    }
+
+    private fun openSettingsIntent(intent: Intent) {
+        try {
+            startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            runCatching { startActivity(Intent(Settings.ACTION_SETTINGS)) }
+        } catch (_: SecurityException) {
+            runCatching { startActivity(Intent(Settings.ACTION_SETTINGS)) }
+        }
+    }
+
     private fun renderSettings(st: EchoMuseUiState) {
         fun TextView.selectOption(selected: Boolean) {
             if (tag == selected) return
@@ -1663,6 +1782,7 @@ class MainActivity : Activity() {
         }
         profileSwitchButton.text = getString(R.string.settings_action_switch_profile, otherSlot)
         updateLuxLabel()
+        updateBootButton()
         tokenStatus.text = if (st.hasSdkToken) getString(R.string.settings_token_registered) else getString(R.string.settings_token_unregistered)
         pairStatus.text = st.bleName + " • " + if (st.isPaired) st.linkStatusText else getString(R.string.settings_pair_disconnected)
     }

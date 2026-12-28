@@ -2223,14 +2223,64 @@ class AdminCommandReceiver : BroadcastReceiver() {
 
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
-        if (intent?.action == Intent.ACTION_BOOT_COMPLETED) {
-            EchoMuseService.start(context)
-            try {
-                context.startActivity(
-                    Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                )
-            } catch (_: Exception) {
-            }
+        if (intent?.action != Intent.ACTION_BOOT_COMPLETED) return
+        EchoMuseService.start(context)
+        val plan = BootLaunch.plan(context)
+        // Exempt when default home / overlay is granted; silently dropped
+        // by Android 10+ background-launch restrictions otherwise, which
+        // is why the fallback below exists. See BootLaunch.
+        try {
+            context.startActivity(
+                Intent(context, MainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            )
+        } catch (_: Exception) {
         }
+        if (plan == BootLaunchPlan.DIRECT_WITH_FULLSCREEN_FALLBACK) {
+            postBootFallbackNotification(context)
+        }
+    }
+
+    private fun postBootFallbackNotification(context: Context) {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.createNotificationChannel(
+            NotificationChannel(
+                BOOT_CHANNEL_ID,
+                context.getString(R.string.notif_boot_channel_name),
+                NotificationManager.IMPORTANCE_HIGH,
+            ).apply { setShowBadge(false) }
+        )
+        val pi = PendingIntent.getActivity(
+            context,
+            1,
+            Intent(context, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        // Full-screen intent: launches standby directly while the device
+        // is locked/asleep; while unlocked it degrades to a heads-up the
+        // user taps. It cannot silently foreground the UI on an unlocked
+        // device, so Settings guides the user to grant home/overlay.
+        val notification = Notification.Builder(context, BOOT_CHANNEL_ID)
+            .setContentTitle(context.getString(R.string.notif_boot_title))
+            .setContentText(context.getString(R.string.notif_boot_text))
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setContentIntent(pi)
+            .setFullScreenIntent(pi, true)
+            .setCategory(Notification.CATEGORY_ALARM)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setAutoCancel(true)
+            .setTimeoutAfter(120_000L)
+            .build()
+        try {
+            nm.notify(BOOT_NOTIFICATION_ID, notification)
+        } catch (_: SecurityException) {
+            // POST_NOTIFICATIONS denied on newer Android; service still runs.
+        }
+    }
+
+    private companion object {
+        const val BOOT_CHANNEL_ID = "echomuse_boot"
+        const val BOOT_NOTIFICATION_ID = 1002
     }
 }

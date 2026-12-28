@@ -183,4 +183,17 @@
     <string name="update_status_verify_failed">検証失敗</string>
     <string name="update_toast_available">設定から v%1$s に更新できます</string>
     <string name="update_toast_allow_install">このアプリからのインストールを許可して、もう一度「更新」を押してください</string>
+    <string name="notif_boot_channel_name">Echo Muse 起動</string>
+    <string name="notif_boot_title">Echo Muse</string>
+    <string name="notif_boot_text">タップして待受画面を開く</string>
+    <string name="settings_boot_home">起動画面: 既定のホームアプリ</string>
+    <string name="settings_boot_overlay">起動画面: 重ねて表示を許可済み</string>
+    <string name="settings_boot_unconfigured">起動画面: 未設定（タップで設定）</string>
+    <string name="settings_boot_dialog_title">再起動後に待受画面を出す</string>
+    <string name="settings_boot_dialog_body">Androidは起動直後にアプリが画面を開くのを止めます。どちらか選んでください。\n\n・既定のホームアプリ（専用画面におすすめ）: 起動すると待受になり、ホームでも戻れます。\n・他のアプリの上に重ねて表示を許可: ランチャーを変えずに起動後の待受を開けます。</string>
+    <string name="settings_boot_action_home">既定のホームアプリ</string>
+    <string name="settings_boot_action_overlay">重ねて表示を許可</string>
+    <string name="weather_title">天気予報</string>
+    <string name="weather_placeholder">場所がまだ設定されていません。\n場所を選ぶとここに天気が出ます。</string>
+    <string name="weather_hint">スワイプで戻る</string>
 </resources>

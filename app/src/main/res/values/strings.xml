@@ -184,4 +184,17 @@
     <string name="update_status_verify_failed">Verification failed</string>
     <string name="update_toast_available">Update v%1$s is available in Settings</string>
     <string name="update_toast_allow_install">Allow installs from this app, then tap Update again</string>
+    <string name="notif_boot_channel_name">Echo Muse Boot</string>
+    <string name="notif_boot_title">Echo Muse</string>
+    <string name="notif_boot_text">Tap to open the standby screen</string>
+    <string name="settings_boot_home">Boot screen: default home app</string>
+    <string name="settings_boot_overlay">Boot screen: overlay allowed</string>
+    <string name="settings_boot_unconfigured">Boot screen: not set (tap to set up)</string>
+    <string name="settings_boot_dialog_title">Show standby after reboot</string>
+    <string name="settings_boot_dialog_body">Android blocks apps from opening their screen right after boot. Pick one:\n\n• Default home app (recommended for a dedicated display): boot lands on standby and Home returns here.\n• Allow drawing over other apps: standby opens after boot without replacing the launcher.</string>
+    <string name="settings_boot_action_home">Default home app</string>
+    <string name="settings_boot_action_overlay">Allow overlay</string>
+    <string name="weather_title">Weather</string>
+    <string name="weather_placeholder">Location is not set yet.\nWeather will appear here once a place is chosen.</string>
+    <string name="weather_hint">Swipe to go back</string>
 </resources>
