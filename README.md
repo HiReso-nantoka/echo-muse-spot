@@ -22,6 +22,8 @@
 > - In-app update check against this repository's GitHub Releases
 >   (SHA-256 and signing-certificate verification before install)
 >
+> Current fork release: 0.2.1 (based on upstream 0.1.0).
+>
 > Prebuilt APKs for this fork are distributed via this repository's
 > GitHub Releases. An APK can only update an existing install when it is
 > signed with the same key; check the SHA-256 published with each
