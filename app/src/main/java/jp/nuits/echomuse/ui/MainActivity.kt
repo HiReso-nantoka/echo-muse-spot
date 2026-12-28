@@ -302,6 +302,7 @@ class MainActivity : Activity() {
     private lateinit var walk: StandbyMotion
     private lateinit var clockTextView: TextView
     private lateinit var dateTextView: TextView
+    private var weekdayTextView: TextView? = null
     private lateinit var pinnedNoticeView: TextView
     private lateinit var standbyNightBtn: TextView
     private lateinit var standbyProfileBtn: TextView
@@ -398,10 +399,13 @@ class MainActivity : Activity() {
     }
 
     override fun attachBaseContext(newBase: Context) {
-        // Force ja-JP so Han-unified kanji use Japanese glyph forms instead of
-        // Chinese variants when the device locale is not Japanese (e.g. rook
-        // LineageOS defaulting to en-US). Also selects values-ja strings.
-        val locale = Locale.JAPAN
+        // Language is user-selectable in settings (persisted); Japanese is
+        // the default and forces ja-JP so Han-unified kanji use Japanese
+        // glyph forms instead of Chinese variants when the device locale
+        // is not Japanese (e.g. rook LineageOS defaulting to en-US).
+        val lang = newBase.getSharedPreferences("ui", Context.MODE_PRIVATE)
+            .getString("language", "ja")
+        val locale = if (lang == "en") Locale.US else Locale.JAPAN
         Locale.setDefault(locale)
         val config = Configuration(newBase.resources.configuration)
         config.setLocale(locale)
@@ -832,9 +836,9 @@ class MainActivity : Activity() {
             micState = label("", 17, true).apply { setPadding(12, 0, 0, 0) }
             addView(micState)
         }
-        panel.place(brand, r(40, 150), r(28, 12), r(310, 180), r(54, 26))
+        panel.place(brand, r(40, 150), r(28, 4), r(310, 180), r(54, 24))
         standbyNightBtn = roundButton(R.drawable.ic_moon, getString(R.string.cd_night_mode)) { EchoMuseRuntime.toggleNightDim() }
-        panel.place(standbyNightBtn, r(356, 54), r(28, 216), r(54, 48), r(54, 48))
+        panel.place(standbyNightBtn, r(356, 40), r(28, 290), r(54, 48), r(54, 48))
         val gear = roundButton(R.drawable.ic_gear, getString(R.string.cd_settings)) {
             walk.stop()
             renderSettings(EchoMuseRuntime.state.value)
@@ -860,24 +864,27 @@ class MainActivity : Activity() {
         }
         panel.place(standbyProfileBtn, r(412, 380), r(90, 276), r(66, 64), r(48, 44))
         val clock = FrameLayout(context).apply {
-            clockTextView = label("", r(144, 44)).apply {
+            clockTextView = label("", r(144, 68)).apply {
                 typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
                 letterSpacing = -0.04f
                 gravity = if (isRound) Gravity.CENTER else Gravity.START or Gravity.CENTER_VERTICAL
             }
-            place(clockTextView, 0, 0, r(420, 260), r(170, 52))
-            dateTextView = label("", r(26, 18)).apply { gravity = if (isRound) Gravity.CENTER else Gravity.START or Gravity.CENTER_VERTICAL }
-            place(dateTextView, r(9, 0), r(157, 50), r(410, 260), r(42, 26))
+            place(clockTextView, r(0, 70), r(0, 26), r(420, 340), r(170, 80))
+            dateTextView = label("", r(26, 16)).apply {
+                gravity = if (isRound) Gravity.CENTER else Gravity.START or Gravity.CENTER_VERTICAL
+                if (isRound) { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
+            }
+            place(dateTextView, r(9, 362), r(157, 152), r(410, 104), r(42, 24))
             pinnedNoticeView = label("", r(17, 16)).apply { gravity = if (isRound) Gravity.CENTER else Gravity.START or Gravity.CENTER_VERTICAL; if (isRound) { maxLines = 1; ellipsize = TextUtils.TruncateAt.END } }
-            place(pinnedNoticeView, r(9, -55), r(200, 330), r(426, 370), r(56, 24))
+            place(pinnedNoticeView, r(9, 90), r(200, 366), r(426, 300), r(56, 20))
         }
-        panel.place(clock, r(35, 110), r(105, 34), r(440, 260), r(256, 360))
+        panel.place(clock, r(35, 0), r(105, 0), r(440, 480), r(256, 480))
         clock.pivotY = 105f
         clock.pivotX = 172f
         val portrait = FrameLayout(context).apply {
             background = roundedBg(0x17FFFFFF, 224f)
         }
-        panel.place(portrait, r(496, 114), r(16, 110), r(448, 252), r(448, 252))
+        panel.place(portrait, r(496, 114), r(16, 118), r(448, 252), r(448, 252))
         val rim = View(context).apply { background = roundedBg(0x75FFFFFF, 214f) }
         portrait.place(rim, r(10, 2), r(10, 2), r(428, 248), r(428, 248))
         standbyPrimaryCard = object : FrameLayout(context) {
@@ -893,16 +900,32 @@ class MainActivity : Activity() {
             contentDescription = getString(R.string.cd_talk_with_muse)
         }
         portrait.place(standbyPrimaryCard, r(14, 6), r(14, 6), r(420, 240), r(420, 240))
-        standbyAvatarImage = ImageView(context).apply { scaleType = ImageView.ScaleType.FIT_CENTER }
-        standbyPrimaryCard.place(standbyAvatarImage, r(19, 4), r(38, 4), r(382, 232), r(382, 232))
+        standbyAvatarImage = avatarImage()
+        standbyPrimaryCard.place(standbyAvatarImage, r(19, 0), r(38, 0), r(382, 240), r(382, 240))
         standbyAvatarVideo = avatarVideo()
-        standbyPrimaryCard.place(standbyAvatarVideo, r(19, 4), r(38, 4), r(382, 232), r(382, 232))
+        standbyPrimaryCard.place(standbyAvatarVideo, r(19, 0), r(38, 0), r(382, 240), r(382, 240))
         standbyPrimaryTitle = label("", r(23, 20), true).apply {
             setTextColor(ink)
             if (isRound) { maxLines = 3; ellipsize = TextUtils.TruncateAt.END }
             setPadding(r(44, 30), 0, r(44, 30), 0)
         }
         standbyPrimaryCard.addView(standbyPrimaryTitle, MATCH_PARENT, MATCH_PARENT)
+        if (isRound) {
+            weekdayTextView = label("", 16).apply {
+                setTextColor(0xFFB4C1DF.toInt())
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            panel.place(weekdayTextView!!, 10, 230, 96, 26)
+            // Weather placeholder in the left margin until a location
+            // source is chosen (docs/weather-page.md); swipe page has the
+            // full placeholder. No location is hardcoded.
+            val weatherIcon = label("☀\n--°", 20).apply {
+                setTextColor(0xFFB4C1DF.toInt())
+                alpha = 0.85f
+            }
+            panel.place(weatherIcon, 28, 146, 64, 64)
+        }
         talk = label("", r(25, 22), true).apply {
             setTextColor(ink)
             maxLines = 1
@@ -974,10 +997,7 @@ class MainActivity : Activity() {
         callBodyFrame.place(callLiveVideoView, r(35, 8), r(35, 8), r(350, 192), r(350, 192))
         callLiveVideoCover = View(context).apply { setBackgroundColor(Color.WHITE) }
         callBodyFrame.addView(callLiveVideoCover, MATCH_PARENT, MATCH_PARENT)
-        callAvatarImage = ImageView(context).apply {
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            setBackgroundColor(Color.WHITE)
-        }
+        callAvatarImage = avatarImage().apply { setBackgroundColor(Color.WHITE) }
         callBodyFrame.place(callAvatarImage, r(19, 4), r(38, 4), r(382, 200), r(382, 200))
         callAvatarVideo = avatarVideo()
         callBodyFrame.place(callAvatarVideo, r(19, 4), r(38, 4), r(382, 200), r(382, 200))
@@ -1183,10 +1203,10 @@ class MainActivity : Activity() {
         place(roundButton(R.drawable.ic_close, getString(R.string.cd_close)) { overlay.visibility = View.GONE }, r(866, 344), r(8, 50), r(54, 44), r(54, 44))
         fun row(title: String, y: Int): LinearLayout {
             val line = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
-            line.addView(label(title, r(22, 17)).apply { gravity = Gravity.CENTER_VERTICAL; if (isRound) { maxLines = 1; ellipsize = TextUtils.TruncateAt.END } }, LinearLayout.LayoutParams(0, r(48, 34), 1f))
-            // 8 rows: round 34px rows from y96, wide 48px rows from y60.
-            val ry = if (isRound) 96 + (y - 78) * 34 / 56 else 60 + (y - 78) * 48 / 56
-            place(line, r(40, 58), ry, r(880, 364), r(48, 34))
+            line.addView(label(title, r(22, 17)).apply { gravity = Gravity.CENTER_VERTICAL; if (isRound) { maxLines = 1; ellipsize = TextUtils.TruncateAt.END } }, LinearLayout.LayoutParams(0, r(48, 31), 1f))
+            // Rows: round 31px rows from y92, wide 48px rows from y60.
+            val ry = if (isRound) 92 + (y - 78) * 31 / 56 else 60 + (y - 78) * 48 / 56
+            place(line, r(40, 58), ry, r(880, 364), r(48, 31))
             if (y > 78) place(View(context).apply { setBackgroundColor(0x21FFFFFF) }, r(40, 58), ry, r(880, 364), 1)
             return line
         }
@@ -1263,12 +1283,22 @@ class MainActivity : Activity() {
                 else R.string.settings_action_check_update,
             ),
         ) { onUpdateButton() }
+        val language = row(getString(R.string.settings_row_language), 526)
+        listOf("ja" to "日本語", "en" to "English").forEach { (code, name) ->
+            language.option(name) {
+                val prefs = getSharedPreferences("ui", Context.MODE_PRIVATE)
+                if (prefs.getString("language", "ja") != code) {
+                    prefs.edit().putString("language", code).apply()
+                    recreate()
+                }
+            }
+        }
         if (isRound) {
             luxLabel = label(getString(R.string.settings_light_waiting), 15).apply {
                 setTextColor(0xFFB4C1DF.toInt())
                 maxLines = 1
             }
-            place(luxLabel!!, 90, 366, 300, 24)
+            place(luxLabel!!, 90, 372, 300, 22)
         }
         // Boot-to-standby setup: one tappable status line under the rows
         // (round: below the lux readout, inside the circle chord).
@@ -1278,7 +1308,7 @@ class MainActivity : Activity() {
             ellipsize = TextUtils.TruncateAt.END
             setOnClickListener { showBootSetupDialog() }
         }
-        if (isRound) place(bootButton!!, 90, 392, 300, 26)
+        if (isRound) place(bootButton!!, 90, 396, 300, 24)
         else place(bootButton!!, 40, 448, 880, 28)
         updateBootButton()
     }
@@ -1411,12 +1441,16 @@ class MainActivity : Activity() {
         // to Asia/Tokyo so it is correct regardless of the device setting.
         val now = LocalDateTime.now(ZoneId.of("Asia/Tokyo"))
         val timeText = TIME_FMT.format(now)
-        val dateText = DateTimeFormatter.ofPattern(getString(R.string.standby_date_pattern), Locale.getDefault()).format(now)
+        val dateText = DateTimeFormatter.ofPattern(getString(if (isRound) R.string.standby_date_pattern else R.string.standby_date_pattern_wide), Locale.getDefault()).format(now)
         if (clockTextView.text.toString() != timeText) {
             clockTextView.text = timeText
         }
         if (dateTextView.text.toString() != dateText) {
             dateTextView.text = dateText
+        }
+        weekdayTextView?.let { view ->
+            val weekday = DateTimeFormatter.ofPattern("EEEE", Locale.getDefault()).format(now)
+            if (view.text.toString() != weekday) view.text = weekday
         }
     }
 
@@ -1550,6 +1584,7 @@ class MainActivity : Activity() {
         if (hasAvatar) {
             if (loadedStillBitmap != null) {
                 standbyAvatarImage.setImageBitmap(loadedStillBitmap)
+                applyAvatarImageMatrix(standbyAvatarImage)
                 standbyAvatarImage.visibility = View.VISIBLE
             } else {
                 standbyAvatarImage.visibility = View.GONE
@@ -1617,7 +1652,10 @@ class MainActivity : Activity() {
         }
         showClip(callAvatarVideo, clip, assets)
         val still = !live && loadedStillBitmap != null
-        if (still) callAvatarImage.setImageBitmap(loadedStillBitmap)
+        if (still) {
+            callAvatarImage.setImageBitmap(loadedStillBitmap)
+            applyAvatarImageMatrix(callAvatarImage)
+        }
         callAvatarImage.visibility = if (still) View.VISIBLE else View.GONE
         val visualize = !live && !still && clip == null
         stageVisualizer.visibility = if (visualize) View.VISIBLE else View.GONE
@@ -1818,7 +1856,7 @@ class MainActivity : Activity() {
             }
 
             override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
-                if (view === clipTarget) clipPlayer?.let { applyAspectFitMatrix(view, it.videoWidth, it.videoHeight) }
+                if (view === clipTarget) clipPlayer?.let { applyAspectFitMatrix(view, it.videoWidth, it.videoHeight, avatarZoom = true) }
             }
 
             override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
@@ -1852,7 +1890,7 @@ class MainActivity : Activity() {
             player.setVolume(0f, 0f)
             player.isLooping = true
             player.setOnVideoSizeChangedListener { mp, w, h ->
-                if (mp === clipPlayer) applyAspectFitMatrix(view, w, h)
+                if (mp === clipPlayer) applyAspectFitMatrix(view, w, h, avatarZoom = true)
             }
             player.setOnPreparedListener { if (it === clipPlayer) it.start() }
             player.setOnErrorListener { mp, _, _ ->
@@ -1874,7 +1912,29 @@ class MainActivity : Activity() {
         player?.release()
     }
 
-    private fun applyAspectFitMatrix(view: TextureView, videoW: Int, videoH: Int) {
+    // Round panel: center-crop the avatar tighter (see AvatarCrop) so the
+    // figure fills the card at an exact integer downscale. Wide panel keeps
+    // the original fit-center framing.
+    private fun avatarImage() = ImageView(this).apply {
+        scaleType = if (isRound) ImageView.ScaleType.MATRIX else ImageView.ScaleType.FIT_CENTER
+        if (isRound) addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> applyAvatarImageMatrix(this) }
+    }
+
+    private fun applyAvatarImageMatrix(view: ImageView) {
+        if (!isRound) return
+        val bitmap = loadedStillBitmap ?: return
+        val viewport = minOf(view.width, view.height)
+        val framing = AvatarCrop.framing(bitmap.width, bitmap.height, viewport) ?: return
+        val m = Matrix()
+        m.setScale(framing.scale, framing.scale)
+        m.postTranslate(
+            (view.width - bitmap.width * framing.scale) / 2f,
+            (view.height - bitmap.height * framing.scale) / 2f,
+        )
+        view.imageMatrix = m
+    }
+
+    private fun applyAspectFitMatrix(view: TextureView, videoW: Int, videoH: Int, avatarZoom: Boolean = false) {
         val vw = view.width.toFloat()
         val vh = view.height.toFloat()
         if (vw <= 0f || vh <= 0f || videoW <= 0 || videoH <= 0) return
@@ -1889,8 +1949,13 @@ class MainActivity : Activity() {
             scaleX = videoAspect / viewAspect
             scaleY = 1f
         }
+        var zoom = 1f
+        if (avatarZoom && isRound) {
+            val framing = AvatarCrop.framing(videoW, videoH, minOf(view.width, view.height))
+            if (framing != null) zoom = minOf(videoW, videoH) / framing.cropSide
+        }
         val m = Matrix()
-        m.setScale(scaleX, scaleY, vw / 2f, vh / 2f)
+        m.setScale(scaleX * zoom, scaleY * zoom, vw / 2f, vh / 2f)
         view.setTransform(m)
     }
 

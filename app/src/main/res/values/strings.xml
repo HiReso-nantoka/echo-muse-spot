@@ -65,7 +65,7 @@
     <string name="error_input_overflow">Recording buffer limit exceeded while waiting for call connection</string>
     <string name="preview_transcript">Good morning. It\'s sunny today with a high of 14°C. You have a design review scheduled at 10:00 AM. Are there any notes or items you\'d like to prepare?</string>
 
-    <string name="standby_date_pattern">EEE, MMM d</string>
+    <string name="standby_date_pattern">MMM d</string>
     <string name="cd_settings">Settings</string>
     <string name="cd_night_mode">Night mode</string>
     <string name="cd_normal_brightness">Normal brightness</string>
@@ -197,4 +197,6 @@
     <string name="weather_title">Weather</string>
     <string name="weather_placeholder">Location is not set yet.\nWeather will appear here once a place is chosen.</string>
     <string name="weather_hint">Swipe to go back</string>
+    <string name="settings_row_language">Language</string>
+    <string name="standby_date_pattern_wide">EEE, MMM d</string>
 </resources>
