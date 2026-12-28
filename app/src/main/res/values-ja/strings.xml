@@ -200,4 +200,11 @@
     <string name="weather_hint">スワイプで戻る</string>
     <string name="settings_row_language">言語</string>
     <string name="standby_date_pattern_wide">M月d日　EEEE</string>
+    <string name="settings_row_weather">天気の場所</string>
+    <string name="weather_city_hint">市区町村名（例：つくば市）</string>
+    <string name="weather_lat_hint">緯度（任意）</string>
+    <string name="weather_lon_hint">経度（任意）</string>
+    <string name="weather_ssids_hint">自宅Wi-FiのSSID、カンマ区切り（任意）</string>
+    <string name="weather_settings_note">この端末の中だけに保存されます。自宅SSIDを設定すると、そのWi-Fiにつながっている間だけ天気が表示されます。</string>
+    <string name="weather_range">最高 %1$d° / 最低 %2$d°</string>
 </resources>

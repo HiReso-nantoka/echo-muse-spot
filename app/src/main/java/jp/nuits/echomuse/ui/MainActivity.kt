@@ -303,6 +303,8 @@ class MainActivity : Activity() {
     private lateinit var clockTextView: TextView
     private lateinit var dateTextView: TextView
     private var weekdayTextView: TextView? = null
+    private var weatherIconView: TextView? = null
+    private var weatherDetailView: TextView? = null
     private lateinit var pinnedNoticeView: TextView
     private lateinit var standbyNightBtn: TextView
     private lateinit var standbyProfileBtn: TextView
@@ -780,9 +782,10 @@ class MainActivity : Activity() {
         isClickable = true
         place(label(getString(R.string.weather_title), r(40, 32), true),
             r(80, 90), r(60, 70), r(800, 300), r(60, 48))
-        place(label(getString(R.string.weather_placeholder), r(26, 20)).apply {
+        weatherDetailView = label(getString(R.string.weather_placeholder), r(26, 20)).apply {
             setTextColor(0xFFB4C1DF.toInt())
-        }, r(80, 70), r(170, 170), r(800, 340), r(120, 110))
+        }
+        place(weatherDetailView!!, r(80, 70), r(170, 170), r(800, 340), r(120, 110))
         place(label(getString(R.string.weather_hint), r(20, 16)).apply {
             setTextColor(0xFFB4C1DF.toInt())
         }, r(80, 110), r(400, 392), r(800, 260), r(40, 32))
@@ -927,11 +930,11 @@ class MainActivity : Activity() {
             // source is chosen (docs/weather-page.md); swipe page has the
             // full placeholder. No location is hardcoded, and the icon is
             // neutral so it does not show a sun at night.
-            val weatherIcon = label("☁\n--°", 20).apply {
+            weatherIconView = label("☁\n--°", 20).apply {
                 setTextColor(0xFFB4C1DF.toInt())
                 alpha = 0.85f
             }
-            panel.place(weatherIcon, 34, 150, 72, 60)
+            panel.place(weatherIconView!!, 34, 150, 72, 60)
         }
         talk = label("", r(25, 22), true).apply {
             setTextColor(ink)
@@ -1334,8 +1337,16 @@ class MainActivity : Activity() {
             luxLabel = label(getString(R.string.settings_light_waiting), 15).apply {
                 setTextColor(0xFFB4C1DF.toInt())
                 maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
             }
-            place(luxLabel!!, 90, 372, 300, 22)
+            place(luxLabel!!, 70, 372, 190, 22)
+            place(label(getString(R.string.settings_row_weather), 15, true).apply {
+                background = roundedBg(0x12FFFFFF, 24f, 0x2BFFFFFF, 1)
+                setOnClickListener { showWeatherSettingsDialog() }
+            }, 272, 368, 138, 30)
+        } else {
+            row(getString(R.string.settings_row_weather), 582)
+                .option(getString(R.string.settings_action_change)) { showWeatherSettingsDialog() }
         }
         // Boot-to-standby setup: one tappable status line under the rows
         // (round: below the lux readout, inside the circle chord).
@@ -1489,6 +1500,68 @@ class MainActivity : Activity() {
             val weekday = DateTimeFormatter.ofPattern("EEEE", Locale.getDefault()).format(now)
             if (view.text.toString() != weekday) view.text = weekday
         }
+        if (now.minute != lastWeatherMinute) {
+            lastWeatherMinute = now.minute
+            refreshWeather()
+        }
+    }
+
+    private var lastWeatherMinute = -1
+
+    private fun refreshWeather() {
+        if (!Weather.isConfigured(this)) return
+        uiScope.launch {
+            val now = withContext(Dispatchers.IO) {
+                if (Weather.atHome(this@MainActivity)) {
+                    Weather.fetch(this@MainActivity, Locale.getDefault().language)
+                } else null
+            }
+            if (now != null && !now.tempC.isNaN()) {
+                weatherIconView?.text = "${now.icon}\n${now.tempC.toInt()}°"
+                val range = if (now.todayMaxC != null && now.todayMinC != null) {
+                    "\n" + getString(R.string.weather_range, now.todayMaxC.toInt(), now.todayMinC.toInt())
+                } else ""
+                weatherDetailView?.text =
+                    "${now.icon} ${now.tempC.toInt()}°C$range" +
+                        if (now.place.isNotEmpty()) "\n${now.place}" else ""
+            }
+        }
+    }
+
+    private fun showWeatherSettingsDialog() {
+        val p = Weather.prefs(this)
+        fun field(hintRes: Int, value: String?, numeric: Boolean = false) = EditText(this).apply {
+            hint = getString(hintRes)
+            setText(value ?: "")
+            if (numeric) inputType = InputType.TYPE_CLASS_NUMBER or
+                InputType.TYPE_NUMBER_FLAG_DECIMAL or InputType.TYPE_NUMBER_FLAG_SIGNED
+        }
+        val city = field(R.string.weather_city_hint, p.getString("weather_city", ""))
+        val lat = field(R.string.weather_lat_hint, p.getString("weather_lat", ""), numeric = true)
+        val lon = field(R.string.weather_lon_hint, p.getString("weather_lon", ""), numeric = true)
+        val ssids = field(R.string.weather_ssids_hint, p.getString("weather_home_ssids", ""))
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 24, 48, 0)
+            addView(city); addView(lat); addView(lon); addView(ssids)
+        }
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(getString(R.string.settings_row_weather))
+            .setMessage(getString(R.string.weather_settings_note))
+            .setView(box)
+            .setPositiveButton(getString(R.string.dialog_save)) { _, _ ->
+                p.edit()
+                    .putString("weather_city", city.text.toString().trim())
+                    .putString("weather_lat", lat.text.toString().trim())
+                    .putString("weather_lon", lon.text.toString().trim())
+                    .putString("weather_home_ssids", ssids.text.toString().trim())
+                    .apply()
+                Weather.clearCache(this)
+                lastWeatherMinute = -1
+                refreshWeather()
+            }
+            .setNegativeButton(getString(R.string.dialog_cancel), null)
+            .show().fitRoundWindow()
     }
 
     private fun scheduleAutoScrollResume() {

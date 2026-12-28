@@ -201,4 +201,11 @@
     <string name="weather_hint">Swipe to go back</string>
     <string name="settings_row_language">Language</string>
     <string name="standby_date_pattern_wide">EEE, MMM d</string>
+    <string name="settings_row_weather">Weather place</string>
+    <string name="weather_city_hint">City name (e.g. Tsukuba)</string>
+    <string name="weather_lat_hint">Latitude (optional)</string>
+    <string name="weather_lon_hint">Longitude (optional)</string>
+    <string name="weather_ssids_hint">Home Wi-Fi SSIDs, comma-separated (optional)</string>
+    <string name="weather_settings_note">Stored only on this device. With home SSIDs set, weather shows only while connected to one of them.</string>
+    <string name="weather_range">High %1$d° / Low %2$d°</string>
 </resources>
