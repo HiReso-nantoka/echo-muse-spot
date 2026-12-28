@@ -837,7 +837,7 @@ class MainActivity : Activity() {
             micState = label("", 17, true).apply { setPadding(12, 0, 0, 0) }
             addView(micState)
         }
-        panel.place(brand, r(40, 150), r(28, 4), r(310, 180), r(54, 24))
+        panel.place(brand, r(40, 165), r(28, 12), r(310, 150), r(54, 24))
         standbyNightBtn = roundButton(R.drawable.ic_moon, getString(R.string.cd_night_mode)) { EchoMuseRuntime.toggleNightDim() }
         panel.place(standbyNightBtn, r(356, 40), r(28, 290), r(54, 48), r(54, 48))
         val gear = roundButton(R.drawable.ic_gear, getString(R.string.cd_settings)) {
@@ -870,12 +870,16 @@ class MainActivity : Activity() {
                 letterSpacing = -0.04f
                 gravity = if (isRound) Gravity.CENTER else Gravity.START or Gravity.CENTER_VERTICAL
             }
-            place(clockTextView, r(0, 70), r(0, 26), r(420, 340), r(170, 80))
-            dateTextView = label("", r(26, 16)).apply {
+            place(clockTextView, r(0, 70), r(0, 34), r(420, 340), r(170, 78))
+            dateTextView = label("", r(26, 22), true).apply {
                 gravity = if (isRound) Gravity.CENTER else Gravity.START or Gravity.CENTER_VERTICAL
-                if (isRound) { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
+                if (isRound) {
+                    maxLines = 1; ellipsize = TextUtils.TruncateAt.END
+                    setAutoSizeTextTypeUniformWithConfiguration(14, 22, 1, TypedValue.COMPLEX_UNIT_PX)
+                }
             }
-            place(dateTextView, r(9, 362), r(157, 152), r(410, 104), r(42, 24))
+            // Round: date sits larger at the clock's lower-right.
+            place(dateTextView, r(9, 354), r(157, 114), r(410, 112), r(42, 30))
             pinnedNoticeView = label("", r(17, 16)).apply { gravity = if (isRound) Gravity.CENTER else Gravity.START or Gravity.CENTER_VERTICAL; if (isRound) { maxLines = 1; ellipsize = TextUtils.TruncateAt.END } }
             place(pinnedNoticeView, r(9, 90), r(200, 366), r(426, 300), r(56, 20))
         }
@@ -912,27 +916,32 @@ class MainActivity : Activity() {
         }
         standbyPrimaryCard.addView(standbyPrimaryTitle, MATCH_PARENT, MATCH_PARENT)
         if (isRound) {
-            weekdayTextView = label("", 16).apply {
-                setTextColor(0xFFB4C1DF.toInt())
+            weekdayTextView = label("", 22, true).apply {
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
+                setAutoSizeTextTypeUniformWithConfiguration(14, 22, 1, TypedValue.COMPLEX_UNIT_PX)
             }
-            panel.place(weekdayTextView!!, 10, 230, 96, 26)
-            // Weather placeholder in the left margin until a location
+            // Weekday mirrors the date at the clock's lower-left.
+            panel.place(weekdayTextView!!, 14, 114, 112, 30)
+            // Weather placeholder below the weekday until a location
             // source is chosen (docs/weather-page.md); swipe page has the
-            // full placeholder. No location is hardcoded.
-            val weatherIcon = label("☀\n--°", 20).apply {
+            // full placeholder. No location is hardcoded, and the icon is
+            // neutral so it does not show a sun at night.
+            val weatherIcon = label("☁\n--°", 20).apply {
                 setTextColor(0xFFB4C1DF.toInt())
                 alpha = 0.85f
             }
-            panel.place(weatherIcon, 28, 146, 64, 64)
+            panel.place(weatherIcon, 34, 150, 72, 60)
         }
         talk = label("", r(25, 22), true).apply {
             setTextColor(ink)
             maxLines = 1
             setOnClickListener { standbyPrimaryCard.performClick() }
         }
-        panel.place(talk, r(40, 115), r(372, 390), r(438, 250), r(74, 44))
+        // Round: English "Tap to talk" is shorter than the Japanese
+        // label, so narrow the button (still centered, same height).
+        val talkWidth = if (isRound && Locale.getDefault().language != "ja") 190 else r(438, 250)
+        panel.place(talk, r(40, (480 - talkWidth) / 2), r(372, 390), talkWidth, r(74, 44))
         walk = StandbyMotion(panel, lake, shade, portrait, clock, talk, listOf(gear, standbyNightBtn, standbyProfileBtn, brand))
     }
 

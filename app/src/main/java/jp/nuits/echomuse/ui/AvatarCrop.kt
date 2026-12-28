@@ -6,21 +6,20 @@ import kotlin.math.roundToInt
 /**
  * Round-panel avatar framing.
  *
- * Avatar assets carry a wide white margin around the figure, so fitting the
- * whole asset into the standby card left a large white ring. Instead we
- * center-crop a tighter square and pick the crop so the downscale to the
- * viewport is an exact integer ratio (1/k) whenever the source is large
- * enough: no fractional resampling, the figure fills the card.
+ * Avatar assets carry a white margin around the figure. We keep most of
+ * the frame (90%) so the whole figure/body stays visible — an earlier
+ * 60% crop showed little more than the face — and snap the crop to an
+ * exact integer downscale ratio (1/k) when that does not hurt framing:
+ * low-degradation scaling without face-only cropping.
  *
- * Examples (viewport 240px): a 1600px still crops the center 960px and
- * scales 1/4; a 720px clip crops 480px at 1/2; 1080px crops 720px at 1/3.
- * Sources too small for an integer downscale fall back to a plain
- * center-crop fill at whatever scale that needs (never below the crop
- * fraction, so the framing stays consistent).
+ * Examples (viewport 240px): a 1600px still crops the center 1440px and
+ * scales 1/6; a 720px clip shows the full frame at 1/3; 1080px crops
+ * 960px at 1/4. Sources too small for an integer downscale fall back to
+ * a plain center-crop fill at whatever scale that needs.
  */
 internal object AvatarCrop {
     /** Target fraction of the source kept by the crop. */
-    const val CROP_FRACTION = 0.6f
+    const val CROP_FRACTION = 0.9f
 
     data class Framing(
         /** Side of the square source region shown, in source pixels. */
