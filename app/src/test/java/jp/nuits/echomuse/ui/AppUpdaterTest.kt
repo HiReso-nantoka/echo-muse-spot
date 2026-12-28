@@ -37,6 +37,37 @@ class AppUpdaterTest {
         assertFalse(AppUpdater.isNewer("0.1.9", "0.2.0"))
     }
 
+    private fun releaseJson(tag: String, prerelease: Boolean, draft: Boolean = false, sha: Boolean = true) =
+        """{"tag_name":"$tag","prerelease":$prerelease,"draft":$draft,"assets":[
+          {"name":"app.apk","browser_download_url":"https://example.invalid/$tag.apk"}
+          ${if (sha) """,{"name":"app.apk.sha256","browser_download_url":"https://example.invalid/$tag.sha256"}""" else ""}
+        ]}"""
+
+    @Test
+    fun prereleaseChannelPicksHighestIncludingBeta() {
+        val json = "[" + listOf(
+            releaseJson("v0.2.3", prerelease = false),
+            releaseJson("v0.2.4-beta.1", prerelease = true),
+            releaseJson("v0.2.4-beta.2", prerelease = true),
+            releaseJson("v0.9.9", prerelease = true, draft = true),
+            releaseJson("v0.9.8", prerelease = true, sha = false),
+        ).joinToString(",") + "]"
+        val beta = AppUpdater.parseReleaseList(json, AppUpdater.Channel.PRERELEASE)
+        assertEquals("0.2.4-beta.2", beta?.versionName)
+        assertEquals(true, beta?.prerelease)
+        val stable = AppUpdater.parseReleaseList(json, AppUpdater.Channel.STABLE)
+        assertEquals("0.2.3", stable?.versionName)
+    }
+
+    @Test
+    fun comparesPrereleaseVersions() {
+        assertTrue(AppUpdater.isNewer("0.2.4-beta.1", "0.2.3"))
+        assertFalse(AppUpdater.isNewer("0.2.4-beta.1", "0.2.4"))
+        assertTrue(AppUpdater.isNewer("0.2.4", "0.2.4-beta.9"))
+        assertTrue(AppUpdater.isNewer("0.2.4-beta.2", "0.2.4-beta.1"))
+        assertFalse(AppUpdater.isNewer("0.2.3", "0.2.3"))
+    }
+
     @Test
     fun parsesSha256Text() {
         val digest = "a".repeat(64)

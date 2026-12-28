@@ -348,6 +348,7 @@ class MainActivity : Activity() {
     private var luxLabel: TextView? = null
     private var updateStatus: TextView? = null
     private var updateButton: TextView? = null
+    private var updateChannelButton: TextView? = null
     private var bootButton: TextView? = null
     private var pendingRelease: AppUpdater.Release? = null
     private var updateBusy = false
@@ -1106,6 +1107,32 @@ class MainActivity : Activity() {
         updateStatus?.text = text
     }
 
+    private fun updateChannel(): AppUpdater.Channel =
+        if (getSharedPreferences("ui", Context.MODE_PRIVATE)
+                .getString("update_channel", "stable") == "prerelease"
+        ) AppUpdater.Channel.PRERELEASE else AppUpdater.Channel.STABLE
+
+    private fun updateChannelLabel(): String = getString(
+        if (updateChannel() == AppUpdater.Channel.PRERELEASE) {
+            R.string.settings_update_channel_prerelease
+        } else {
+            R.string.settings_update_channel_stable
+        },
+    )
+
+    private fun toggleUpdateChannel() {
+        val next = if (updateChannel() == AppUpdater.Channel.PRERELEASE) "stable" else "prerelease"
+        getSharedPreferences("ui", Context.MODE_PRIVATE)
+            .edit().putString("update_channel", next).apply()
+        // A release found on the other channel no longer applies.
+        pendingRelease = null
+        updateChannelButton?.text = updateChannelLabel()
+        updateButton?.text = getString(R.string.settings_action_check_update)
+        setUpdateStatus(
+            getString(R.string.update_status_current, jp.nuits.echomuse.BuildConfig.VERSION_NAME),
+        )
+    }
+
     private fun onUpdateButton() {
         if (updateBusy) return
         val release = pendingRelease
@@ -1121,7 +1148,7 @@ class MainActivity : Activity() {
         updateBusy = true
         if (manual) setUpdateStatus(getString(R.string.update_status_checking))
         try {
-            val release = withContext(Dispatchers.IO) { AppUpdater.fetchLatestRelease() }
+            val release = withContext(Dispatchers.IO) { AppUpdater.fetchRelease(updateChannel()) }
             when {
                 release == null -> if (manual) {
                     setUpdateStatus(getString(R.string.update_status_failed))
@@ -1274,9 +1301,10 @@ class MainActivity : Activity() {
             r(17, 15),
         ).apply {
             setTextColor(0xFFB4C1DF.toInt())
-            if (isRound) { maxWidth = 150; maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
+            if (isRound) { maxWidth = 92; maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
         }
         update.addView(updateStatus)
+        updateChannelButton = update.option(updateChannelLabel()) { toggleUpdateChannel() }
         updateButton = update.option(
             getString(
                 if (pendingRelease != null) R.string.settings_action_install_update

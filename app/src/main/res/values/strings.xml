@@ -175,6 +175,8 @@
     <string name="settings_row_update">Update</string>
     <string name="settings_action_check_update">Check</string>
     <string name="settings_action_install_update">Update</string>
+    <string name="settings_update_channel_stable">Stable</string>
+    <string name="settings_update_channel_prerelease">+Beta</string>
     <string name="update_status_current">v%1$s</string>
     <string name="update_status_available">v%1$s available</string>
     <string name="update_status_checking">Checking…</string>

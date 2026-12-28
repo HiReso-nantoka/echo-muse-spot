@@ -1,5 +1,7 @@
 # Echo Muse for Echo Spot
 
+[English](README.md) | [日本語](README.ja.md)
+
 > **Unofficial fork for Echo Spot (rook).** This repository is an
 > unofficial fork of [nuitsjp/echo-muse](https://github.com/nuitsjp/echo-muse)
 > (Echo Show 5) adapted for the first-generation Amazon Echo Spot
@@ -20,14 +22,24 @@
 > - Standby clock pinned to Asia/Tokyo; ambient-light readout and
 >   standby auto-dim on the round panel
 > - In-app update check against this repository's GitHub Releases
->   (SHA-256 and signing-certificate verification before install)
+>   (SHA-256 and signing-certificate verification before install),
+>   with a stable / prerelease channel setting
 >
-> Current fork release: 0.2.1 (based on upstream 0.1.0).
+> Current fork release: 0.2.3 (based on upstream 0.1.0).
 >
 > Prebuilt APKs for this fork are distributed via this repository's
 > GitHub Releases. An APK can only update an existing install when it is
 > signed with the same key; check the SHA-256 published with each
-> release. Upstream credit: echo-muse by Atsushi Nakamura (MIT, see
+> release.
+>
+> **Update channels:** the in-app updater follows the stable channel by
+> default. Switching the channel in Settings to "+Beta" also offers
+> prerelease builds. Prereleases are public test builds: they are **not
+> stable**, may contain bugs or unfinished features, and are provided
+> as-is without warranty. Use them at your own risk; the stable channel
+> is recommended for everyday use.
+>
+> Upstream credit: echo-muse by Atsushi Nakamura (MIT, see
 > [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 
 This repository exists to publish the fork differences above. For

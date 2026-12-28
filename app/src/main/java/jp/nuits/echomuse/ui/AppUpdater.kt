@@ -7,6 +7,7 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import org.json.JSONArray
 import org.json.JSONObject
 
 /**
@@ -23,19 +24,58 @@ object AppUpdater {
     const val RELEASE_OWNER = "HiReso-nantoka"
     const val RELEASE_REPO = "echo-muse-spot"
 
+    /** Which GitHub releases the update check considers. */
+    enum class Channel {
+        /** Latest stable release only (GitHub's /releases/latest). */
+        STABLE,
+
+        /** Highest version among stable and prerelease (debug) builds. */
+        PRERELEASE,
+    }
+
     data class Release(
         val versionName: String,
         val apkName: String,
         val apkUrl: String,
         val sha256Url: String?,
+        val prerelease: Boolean = false,
     )
 
     fun latestReleaseUrl(owner: String = RELEASE_OWNER, repo: String = RELEASE_REPO): String =
         "https://api.github.com/repos/$owner/$repo/releases/latest"
 
+    fun releaseListUrl(owner: String = RELEASE_OWNER, repo: String = RELEASE_REPO): String =
+        "https://api.github.com/repos/$owner/$repo/releases?per_page=30"
+
     /** Parses a GitHub "latest release" JSON payload; null when unusable. */
     fun parseLatestRelease(json: String): Release? {
         val root = runCatching { JSONObject(json) }.getOrNull() ?: return null
+        return parseRelease(root)
+    }
+
+    /**
+     * Picks the highest-version usable release from a GitHub release-list
+     * payload. Drafts are always skipped; prereleases only count on the
+     * [Channel.PRERELEASE] channel. A release without both an APK and a
+     * `.sha256` asset is unusable and never selected.
+     */
+    fun parseReleaseList(json: String, channel: Channel): Release? {
+        val array = runCatching { JSONArray(json) }.getOrNull() ?: return null
+        var best: Release? = null
+        for (i in 0 until array.length()) {
+            val root = array.optJSONObject(i) ?: continue
+            if (root.optBoolean("draft")) continue
+            if (channel == Channel.STABLE && root.optBoolean("prerelease")) continue
+            val release = parseRelease(root) ?: continue
+            if (release.sha256Url == null) continue
+            if (best == null || compareVersions(release.versionName, best.versionName) > 0) {
+                best = release
+            }
+        }
+        return best
+    }
+
+    private fun parseRelease(root: JSONObject): Release? {
         val tag = root.optString("tag_name").trim()
         if (tag.isEmpty()) return null
         val assets = root.optJSONArray("assets") ?: return null
@@ -57,23 +97,56 @@ object AppUpdater {
         }
         val name = apkName ?: return null
         val url = apkUrl ?: return null
-        return Release(tag.removePrefix("v"), name, url, shaUrl)
+        return Release(tag.removePrefix("v"), name, url, shaUrl, root.optBoolean("prerelease"))
     }
 
-    /** Numeric dotted-version comparison; suffixes after '-' are ignored. */
-    fun isNewer(candidate: String, current: String): Boolean {
-        fun parts(v: String): List<Int> =
-            v.trim().removePrefix("v").substringBefore('-')
+    /**
+     * Dotted-version comparison with semver-style prerelease suffixes:
+     * `0.2.4-beta.1` is newer than `0.2.3` but older than `0.2.4`.
+     * Returns negative/zero/positive like [Comparable.compareTo].
+     */
+    fun compareVersions(a: String, b: String): Int {
+        fun core(v: String): List<Int> =
+            v.trim().removePrefix("v").substringBefore('-').substringBefore('+')
                 .split('.').map { it.filter(Char::isDigit).toIntOrNull() ?: 0 }
-        val a = parts(candidate)
-        val b = parts(current)
-        for (i in 0 until maxOf(a.size, b.size)) {
-            val x = a.getOrElse(i) { 0 }
-            val y = b.getOrElse(i) { 0 }
-            if (x != y) return x > y
+        fun suffix(v: String): List<String> =
+            v.trim().removePrefix("v").substringBefore('+')
+                .substringAfter('-', "").split('.').filter { it.isNotEmpty() }
+        val ca = core(a)
+        val cb = core(b)
+        for (i in 0 until maxOf(ca.size, cb.size)) {
+            val x = ca.getOrElse(i) { 0 }
+            val y = cb.getOrElse(i) { 0 }
+            if (x != y) return x.compareTo(y)
         }
-        return false
+        val sa = suffix(a)
+        val sb = suffix(b)
+        if (sa.isEmpty() || sb.isEmpty()) {
+            // A plain release outranks its own prereleases.
+            return when {
+                sa.isEmpty() && sb.isEmpty() -> 0
+                sa.isEmpty() -> 1
+                else -> -1
+            }
+        }
+        for (i in 0 until maxOf(sa.size, sb.size)) {
+            val x = sa.getOrNull(i) ?: return -1
+            val y = sb.getOrNull(i) ?: return 1
+            val xn = x.toIntOrNull()
+            val yn = y.toIntOrNull()
+            val cmp = when {
+                xn != null && yn != null -> xn.compareTo(yn)
+                xn != null -> -1 // numeric identifiers rank below text
+                yn != null -> 1
+                else -> x.compareTo(y)
+            }
+            if (cmp != 0) return cmp
+        }
+        return 0
     }
+
+    fun isNewer(candidate: String, current: String): Boolean =
+        compareVersions(candidate, current) > 0
 
     /** Extracts the first 64-hex digest from sha256sum-style text. */
     fun parseSha256(text: String): String? =
@@ -92,9 +165,12 @@ object AppUpdater {
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
-    fun fetchLatestRelease(): Release? {
-        val body = httpGetText(latestReleaseUrl()) ?: return null
-        return parseLatestRelease(body)
+    fun fetchLatestRelease(): Release? = fetchRelease(Channel.STABLE)
+
+    fun fetchRelease(channel: Channel): Release? = when (channel) {
+        Channel.STABLE -> httpGetText(latestReleaseUrl())?.let { parseLatestRelease(it) }
+        Channel.PRERELEASE ->
+            httpGetText(releaseListUrl())?.let { parseReleaseList(it, channel) }
     }
 
     fun httpGetText(url: String): String? = runCatching {
