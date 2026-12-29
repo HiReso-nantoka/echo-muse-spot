@@ -13,7 +13,10 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.media.AudioManager
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.wifi.WifiManager
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
@@ -405,8 +408,14 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
 - Use `media.play`, `media.pause`, `media.next`, `media.previous`, and `media.now_playing` for the active Android media player. Use pause for stop requests. These commands cannot launch a player.
 - On permission_required, explain the requested access and ask the user to allow it and return to Echo Muse. On permission_pending, wait for the user. Do not repeat the command or claim success. The device retries once on return and displays the result locally."""
 
+    @Volatile private var lastConnectedElapsedMs: Long = SystemClock.elapsedRealtime()
+    @Volatile private var lastWatchdogRestartMs: Long = 0L
+    private var watchdogJob: Job? = null
+    private var networkCallbackRegistered = false
+
     fun initialize(context: Context) {
         val ctx = context.applicationContext
+        DiagLog.init(ctx)
         synchronized(this) {
             if (appContext == null) {
                 appContext = ctx
@@ -424,6 +433,73 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             )
         }
         ensureBackgroundLoops()
+        registerNetworkCallback(ctx)
+        ensureWatchdog()
+    }
+
+    /**
+     * Wi-Fi drops / AP restarts can leave the control session half-open:
+     * session.run() blocks forever on a dead socket and the link loop never
+     * retries. Force a fresh link loop whenever connectivity returns, and
+     * log losses for diagnosis.
+     */
+    private fun registerNetworkCallback(ctx: Context) {
+        synchronized(this) {
+            if (networkCallbackRegistered) return
+            networkCallbackRegistered = true
+        }
+        val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                DiagLog.log("network available")
+                if (!_state.value.linkConnected && _state.value.isPaired) {
+                    DiagLog.log("network back while disconnected; restarting link loop")
+                    restartLinkLoop()
+                }
+            }
+            override fun onLost(network: Network) {
+                DiagLog.log("network lost")
+            }
+        }
+        try {
+            cm.registerNetworkCallback(
+                NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .build(),
+                callback,
+            )
+        } catch (e: Exception) {
+            DiagLog.log("network callback register failed: ${e.message}")
+        }
+    }
+
+    /**
+     * Last-resort recovery: if paired but disconnected for minutes despite
+     * being online (stuck session, dead loop), restart the link loop.
+     * Throttled so it cannot fight the normal backoff.
+     */
+    private fun ensureWatchdog() {
+        if (watchdogJob?.isActive == true) return
+        watchdogJob = scope.launch {
+            while (isActive) {
+                delay(60_000L)
+                val st = _state.value
+                if (st.linkConnected) {
+                    lastConnectedElapsedMs = SystemClock.elapsedRealtime()
+                    continue
+                }
+                if (!st.isPaired) continue
+                val now = SystemClock.elapsedRealtime()
+                val disconnectedMs = now - lastConnectedElapsedMs
+                if (disconnectedMs > 5 * 60_000L && now - lastWatchdogRestartMs > 5 * 60_000L &&
+                    isNetworkOnline()
+                ) {
+                    lastWatchdogRestartMs = now
+                    DiagLog.log("watchdog: disconnected ${disconnectedMs / 1000}s while online; restarting link loop")
+                    restartLinkLoop()
+                }
+            }
+        }
     }
 
     internal fun onConfigurationChanged() = refreshStateFromDisk()
@@ -1698,6 +1774,8 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 flushPendingEndCalls(ownerKey)
             }
         }
+        lastConnectedElapsedMs = SystemClock.elapsedRealtime()
+        DiagLog.log("control link registered")
         if (!isCallActive) links.ensurePrewarmedVoiceLink()
         triggerAvatarSync()
     }
@@ -1803,6 +1881,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 )
 
                 val outcome = runControlSession(ownerKey, session, stopDef)
+                DiagLog.log("control session ended: $outcome")
                 if (!isActive) break
                 if (!st.matchesPairing(ownerKey)) continue
 
@@ -2078,6 +2157,47 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
 }
 
 class EchoMuseService : Service() {
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+
+    /**
+     * Mains-powered standby device: hold CPU + Wi-Fi awake so Doze / Wi-Fi
+     * power-save cannot silently drop the control link overnight (the
+     * 2026-12-28 23:28 offline episode). Released only on destroy.
+     */
+    private fun acquireLocks() {
+        try {
+            if (wakeLock?.isHeld != true) {
+                val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "echomuse:resident")?.apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }
+        } catch (e: Exception) {
+            DiagLog.log("wake lock failed: ${e.message}")
+        }
+        try {
+            if (wifiLock?.isHeld != true) {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                @Suppress("DEPRECATION")
+                wifiLock = wm?.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "echomuse:resident")?.apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }
+        } catch (e: Exception) {
+            DiagLog.log("wifi lock failed: ${e.message}")
+        }
+    }
+
+    private fun releaseLocks() {
+        try { if (wakeLock?.isHeld == true) wakeLock?.release() } catch (_: Exception) {}
+        try { if (wifiLock?.isHeld == true) wifiLock?.release() } catch (_: Exception) {}
+        wakeLock = null
+        wifiLock = null
+    }
+
     override fun dump(fd: java.io.FileDescriptor, writer: java.io.PrintWriter, args: Array<out String>) {
         CallDiagnostics.snapshot().forEach { writer.println(it) }
     }
@@ -2094,18 +2214,35 @@ class EchoMuseService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        DiagLog.init(this)
+        DiagLog.log("service onCreate")
         createNotificationChannel()
         startForeground(NOTIFICATION_ID, buildNotification())
+        acquireLocks()
+        KeepAlive.schedule(this)
         EchoMuseRuntime.initialize(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        acquireLocks()
+        KeepAlive.schedule(this)
         EchoMuseRuntime.initialize(this)
         EchoMuseRuntime.refreshPermissions()
         return START_STICKY
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Swiping the home activity away must not take the resident link
+        // down with it; ask the system to bring the service back.
+        DiagLog.log("service onTaskRemoved; scheduling restart")
+        KeepAlive.schedule(this)
+        try { start(this) } catch (_: Exception) {}
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
+        DiagLog.log("service onDestroy")
+        releaseLocks()
         EchoMuseRuntime.closeSoundPlayer()
         super.onDestroy()
     }
@@ -2223,8 +2360,20 @@ class AdminCommandReceiver : BroadcastReceiver() {
 
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
-        if (intent?.action != Intent.ACTION_BOOT_COMPLETED) return
-        EchoMuseService.start(context)
+        val action = intent?.action ?: return
+        if (action != Intent.ACTION_BOOT_COMPLETED &&
+            action != Intent.ACTION_MY_PACKAGE_REPLACED &&
+            action != "android.intent.action.QUICKBOOT_POWERON"
+        ) return
+        DiagLog.init(context)
+        DiagLog.log("boot receiver: $action")
+        KeepAlive.schedule(context)
+        try {
+            EchoMuseService.start(context)
+        } catch (e: Exception) {
+            DiagLog.log("boot service start failed: ${e.message}")
+        }
+        if (action != Intent.ACTION_BOOT_COMPLETED) return
         val plan = BootLaunch.plan(context)
         // Exempt when default home / overlay is granted; silently dropped
         // by Android 10+ background-launch restrictions otherwise, which
