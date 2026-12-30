@@ -1,0 +1,73 @@
+package jp.nuits.echomuse.wake
+
+import org.junit.Assert.*
+import org.junit.Test
+import java.io.File
+import kotlin.io.path.createTempDirectory
+import kotlin.math.sin
+
+internal fun hostFeatures() = SpeechFeatures { File("build/generated/wakeAssets/wake", it).readBytes() }
+
+class SpeechFeaturesTest {
+    @Test fun chunksGiveSameSpeechFeaturesAfterReset() {
+        val audio = ShortArray(24_000 * 2) { (9000 * sin(0.13 * it)).toInt().toShort() }
+        hostFeatures().use { pipeline ->
+            val reference = mutableListOf<FloatArray>()
+            pipeline.feed(audio, audio.size) { v, _ -> reference.add(v) }
+            assertEquals(25, reference.size)
+            assertTrue(reference.all { row -> row.all { it.isFinite() } })
+            assertTrue(reference.last().any { it != 0f })
+            pipeline.reset()
+            var count = 0
+            for (pos in audio.indices step 960) {
+                val frame = audio.copyOfRange(pos, pos + 960)
+                pipeline.feed(frame, frame.size) { v, _ ->
+                    assertArrayEquals(reference[count++], v, 0.00001f)
+                }
+            }
+            assertEquals(25, count)
+        }
+    }
+
+    @Test fun recordingAndTestingReuseNetworksButStartFreshStreams() {
+        val dir = createTempDirectory().toFile()
+        val files = mutableListOf<String>()
+        val family = FamilyWake(WakeStore(File(dir, "test.json"))) {
+            files.add(it)
+            File("build/generated/wakeAssets/wake", it).readBytes()
+        }
+        val frame = ShortArray(960) { (3000 * sin(it * 0.12)).toInt().toShort() }
+        val quiet = ShortArray(960)
+        WakeAudio(family).use { audio ->
+            var starts = 0
+            repeat(2) {
+                val request = Enrollment(false) { starts++ }
+                audio.select(null, 0.22f, enrolling = true)
+                repeat(76) { i ->
+                    assertFalse(audio.feed24k(if (i in 12..46) frame else quiet, frame.size, request))
+                }
+                assertTrue(request.result.isCompleted && !request.result.isCancelled)
+            }
+            assertEquals(2, starts)
+            val model = FamilyModel.parse(sampleModel())
+            repeat(2) {
+                audio.select(model, 0.65f, enrolling = false)
+                repeat(32) { assertFalse(audio.feed24k(frame, frame.size, null)) }
+                assertEquals(0f, audio.takePeakWindowMean(), 0f)
+                assertTrue(audio.takePeakScore().isFinite())
+            }
+            assertEquals(listOf("melspectrogram.onnx", "embedding_model.onnx"), files)
+        }
+        dir.delete()
+    }
+
+    @Test fun rateConversionSuppressesFrequenciesAboveNyquist() {
+        fun power(freq: Double): Double {
+            val input = ShortArray(24_000) { (9000 * sin(2 * Math.PI * it * freq / 24000)).toInt().toShort() }
+            var power = 0.0
+            Downsample24k().feed(input, input.size) { frame -> power = frame.sumOf { it.toDouble() * it } }
+            return power
+        }
+        assertTrue(power(1000.0) > power(10000.0) * 1000)
+    }
+}

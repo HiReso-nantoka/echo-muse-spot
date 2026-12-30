@@ -16,7 +16,9 @@ import jp.nuits.muse.audio.AndroidMic24kCapture
 import jp.nuits.muse.protocol.RealtimeVoiceCall
 import jp.nuits.muse.wakeword.PreRollFrameBuffer
 import jp.nuits.muse.wakeword.WakeWordBacklogException
-import jp.nuits.muse.wakeword.WakeWordDetector
+import jp.nuits.echomuse.wake.Enrollment
+import jp.nuits.echomuse.wake.FamilyWake
+import jp.nuits.echomuse.wake.WakeAudio
 import java.util.concurrent.atomic.AtomicLong
 
 /** Each detector reset also invalidates any detection still waiting to start a call. */
@@ -45,6 +47,7 @@ internal class AudioCaptureLoop(
     private val _state: MutableStateFlow<EchoMuseUiState>,
     private val preRollBuffer: PreRollFrameBuffer,
     private val wakeCalls: WakeCallGuard,
+    private val familyWake: () -> FamilyWake,
     private val isCallActive: () -> Boolean,
     private val canListen: () -> Boolean,
     private val onWake: (Long) -> Unit,
@@ -62,9 +65,10 @@ internal class AudioCaptureLoop(
                     continue
                 }
                 var record: AndroidMic24kCapture? = null
-                var detector: WakeWordDetector? = null
+                val family = familyWake()
+                var detector: WakeAudio? = null
                 try {
-                    detector = WakeWordDetector()
+                    detector = WakeAudio(family)
                     record = AndroidMic24kCapture()
 
                     val frameShorts = ShortArray(RealtimeVoiceCall.FRAME_SAMPLES)
@@ -72,6 +76,7 @@ internal class AudioCaptureLoop(
                     val muteSamples = RealtimeVoiceCall.SAMPLE_RATE * 600 / 1000
                     var detectorGeneration = -1L
                     var measurement: WakeMeasurement? = null
+                    var enrollment: Enrollment? = null
 
                     while (isActive && _state.value.hasMicPermission) {
                         val generation = wakeCalls.generation
@@ -95,8 +100,17 @@ internal class AudioCaptureLoop(
                         val curState = _state.value
                         if (generation != wakeCalls.generation) continue
                         val request = curState.wakeTest?.takeIf { it.running }
-                        if (detectorGeneration != generation || measurement?.request !== request) {
-                            detector.resetWithThreshold((request?.threshold ?: curState.wakeThreshold) / 100f)
+                        val enrollmentRequest = family.recording.get()?.takeIf { curState.wakeTuning }
+                        if (detectorGeneration != generation || measurement?.request !== request ||
+                            enrollment !== enrollmentRequest) {
+                            enrollment = enrollmentRequest
+                            // Between samples keep the loaded networks idle. Reset on the next
+                            // recording, test or return to standby, without reloading for every clip.
+                            if (!curState.wakeTuning || request != null || enrollment != null) {
+                                val model = family.trial?.takeIf { request != null } ?: family.store.library.active
+                                val threshold = (request?.threshold ?: curState.wakeThreshold) / 100f
+                                detector.select(model, threshold, enrollment != null)
+                            }
                             detectorGeneration = generation
                             measurement = request?.let { WakeMeasurement(it) }
                         }
@@ -111,11 +125,13 @@ internal class AudioCaptureLoop(
                             !hwMuted
 
                         var woke = false
-                        if (shouldDetect || measurement != null) {
+                        if (enrollment != null && (hwMuted || callActive)) {
+                            enrollment.result.completeExceptionally(IllegalStateException("Microphone unavailable"))
+                        } else if (shouldDetect || measurement != null || enrollment != null) {
                             val readTotal = pcmBytes.size / 2
                             ByteBuffer.wrap(pcmBytes).order(ByteOrder.LITTLE_ENDIAN)
                                 .asShortBuffer().get(frameShorts, 0, readTotal)
-                            val hit = detector.feed24k(frameShorts, readTotal)
+                            val hit = detector.feed24k(frameShorts, readTotal, enrollment)
                             val test = measurement
                             if (test != null) {
                                 val result = when {
@@ -126,11 +142,13 @@ internal class AudioCaptureLoop(
                                 if (result != null) {
                                     _state.update { it.finishWakeTest(test.request, result) }
                                 }
-                            } else {
+                            } else if (enrollment == null) {
                                 woke = hit
                             }
                         }
 
+                        // Do not concatenate speech separated by a call or a muted interval.
+                        if (curState.wakeListeningActive && !shouldDetect) detectorGeneration = -1L
                         val cur = _state.value
                         if (woke || cur.wakeListeningActive != shouldDetect || cur.hardwareMicMuted != hwMuted) {
                             val score = if (woke) detector.takePeakScore() else 0f
@@ -144,13 +162,14 @@ internal class AudioCaptureLoop(
                         }
 
                         if (woke && !isCallActive()) {
-                            detector.reset()
+                            detectorGeneration = -1L
                             onWake(generation)
                         }
                     }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
+                    family.recording.get()?.result?.completeExceptionally(e)
                     Log.w("EchoMuse", "Audio capture loop restarting after error: ${e.message}")
                     _state.update { state ->
                         val test = state.wakeTest

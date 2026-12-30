@@ -46,6 +46,7 @@ data class EchoMuseUiState(
     val pairingStatusText: String = "",
     val wakeWordEnabled: Boolean = true,
     val wakeThreshold: Int = WakeTest.DEFAULT,
+    val customWakeName: String? = null,
     val wakeTuning: Boolean = false,
     val wakeTest: WakeTest? = null,
     val wakeListeningActive: Boolean = false,

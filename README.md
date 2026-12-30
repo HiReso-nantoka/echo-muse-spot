@@ -17,6 +17,8 @@ The Muse Gadget protocol (BLE Community Pairing v5, the `Noise_XX_25519_AESGCM_S
 | `app/src/main/java/jp/nuits/echomuse/audio/` | Synthesized 24 kHz PCM chimes (`EarconPlayer`: wake detected, connected, ended) |
 | `app/src/main/java/jp/nuits/echomuse/service/` | Resident ForegroundService (`EchoMuseService`), continuous 24 kHz input via the SDK’s `AndroidMic24kCapture` in `AudioCaptureLoop`, voice and video events in `CallCoordinator`, end-of-call retries in `PendingEndCalls`, cached targets and prewarmed sessions in `LinkCoordinator`, chat settings in `ChatController`, and `DeviceCommandHandler` for command integration for volume, brightness, media playback, display cards, device status (`echomuse.health`), chat destinations (`chat.*`), and `sound.play`; `CommandPermissions`; `MediaControls`; and `AdminCommandReceiver` for control over ADB (protected by `android.permission.DUMP`) |
 | `app/src/main/java/jp/nuits/echomuse/ui/` | UI for the Echo Show 5's 960×480 landscape touchscreen (signal frame around all four edges plus a two-column layout, burn-in prevention motion, and night dimming mode) |
+| `app/src/main/java/jp/nuits/echomuse/wake/` | Custom wake word enrollment, local feature extraction, training session and inference |
+| `app/src/main/assets/wake/` | Training page and TensorFlow.js worker served from the display |
 | `scripts/set-sdk-token.ps1` | Helper script that registers an SDK token (`mgst_...`) and opens BLE pairing from a PC over ADB |
 | `scripts/gpio-privacy-button.kl` | Key layout definition (`/system/usr/keylayout/gpio-privacy-button.kl`) that maps the microphone mute button on top of the device (`gpio-privacy-button` / `key 116`) to `WAKEUP`, preventing `Generic.kl` from assigning it to `POWER` (screen off and lock) |
 
@@ -56,12 +58,14 @@ Set-Content -LiteralPath C:\echo-muse\local.properties -Value 'sdk.dir=C:\\andro
 
 ### 2. Test, build, and install on the device
 
-Run the unit tests and lint, and build the APK.
+Run the unit tests and lint, and build the APK. The first build needs internet access. The `prepareWakeAssets` task fetches two openWakeWord feature models and TensorFlow.js, verifies the SHA-256 digests in `app/build.gradle.kts`, and bundles them with the app. Subsequent builds can reuse the files in `.gradle/wake-assets`. Check the [third-party notices](THIRD_PARTY_NOTICES.md#7-custom-wake-word-assets) before redistributing a build.
 
 ```powershell
 cd C:\echo-muse
 .\gradlew.bat :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
 ```
+
+To test the browser training worker after the build, run `node --test app/src/test/js/train.test.cjs` with Node.js 22 or later. It uses the bundled TensorFlow.js file and synthetic features, with no npm install.
 
 With the Echo Show 5 connected via USB debugging, install the debug APK with microphone and location permissions granted (`-g`). Then allow `SYSTEM_ALERT_WINDOW`, which the app needs to come to the foreground automatically after a reboot or when it hears the wake word, and launch the app. This example uses `C:\echo-unlock\platform-tools\adb.exe`.
 
@@ -110,21 +114,32 @@ To update an SDK you have already installed, check the [SDK releases](https://gi
 
 If "Saved pairing data cannot be read" appears after an update, tap "Start re-pairing (10 min)" on the screen and register again using step 4 of the pairing instructions above. The previous registration is kept until the new one is complete. If no Wi-Fi networks are listed, check the Echo Show's connection and any on-screen errors, wait a moment, and search for your current connection again.
 
+## Use a custom wake word
+
+“Hey Muse” is the default. To teach the display one phrase shared by your family, use **Settings → Wake word** and tap the current name next to **Wake by voice**. See the [Japanese guide](docs/custom-wake-word.md) for recording tips and data handling.
+
+1. Tap **Add member** for each person. Record the same phrase 5–8 times each, varying speed and distance. Under **Other sounds**, record at least three clips of similar phrases, conversation or household noise without the wake word.
+2. Tap **Train on PC**. Open the displayed HTTP address on a PC on the same trusted home subnet. Compare the codes, then tap **Allow** on the display. The local connection is unencrypted. The page receives voice features and labels. No raw recordings are stored or transferred by the enrollment flow.
+3. Enter the phrase as a display name. Leave aliases blank to use automatic labels such as “Member 01”. Train in the browser, review the scores, then select **Transfer to Echo Show**. No external training service or PC installation is needed.
+4. Test on the display. **Apply** becomes available after a successful test at the selected threshold. **Discard** keeps the previous model and aliases. You can select **Hey Muse** again without deleting your custom model.
+
+The training server stops after transfer, when you leave the connection screen, or after five minutes without an approved connection or data exchange. To change the training examples, edit them on the display, retrain and apply the new model. Deleting a member does not erase the existing model. A wake word can also trigger for unregistered voices and should never be used to verify identity.
+
 ## Calling in a specific side chat
 
 Conversations initially take place in the main chat. When you want to keep a topic separate, say something like "Create a side chat called Living Room, and let's talk there from next time" during a call. You do not need to find or enter an ID.
 
 1. Tell Muse the name you want and that you want to switch. When you approve sending the first message, "This chat will be used for Echo Muse conversations." is sent to the new chat. If creation cannot be confirmed, the selection stays unchanged and the message is not resent automatically.
-2. The current call continues as is. End it, then start the next call with "Hey Muse" or by tapping the screen to connect to the selected chat destination. This applies to both voice and video calls. Earlier conversations are not copied.
+2. The current call continues as is. End it, then start the next call with your wake word or by tapping the screen to connect to the selected chat destination. This applies to both voice and video calls. Earlier conversations are not copied.
 3. You can ask "Which chat are we using now, and which is next?", "List the chat destinations", or "Go back to Main from the next call". You can also switch from **Chat destination** in Settings. To create a chat on the screen, tap **+ New**, enter a local name, and tap **Create & Switch**.
 
 The local name is used only on this device and is separate from the title in Muse. Choose a unique name of 1–32 characters. The list shows "Main" and the chat destinations created on this device during the current pairing. Your selection is kept when the app restarts, but is not carried over to a different pairing.
 
 ### If you cannot change the chat destination by voice
 
-"Hey Muse" and tapping the screen use the same silence timer. To pick up quiet speech after the wake word as well, the app does not use the SDK's separate 5-second false-wake check. If there is no speech or response, the call ends about 7 seconds after connecting.
+Voice and tap activation use the same silence timer. To pick up quiet speech after the wake word as well, the app does not use the SDK's separate 5-second false-wake check. If there is no speech or response, the call ends about 7 seconds after connecting.
 
-In **Settings → Hey Muse**, open the sensitivity screen and start a three-second test. Say “Hey Muse” once. The device keeps the audio local and pauses wake calls while this screen is open. The score is the highest eligible five-inference average. It must exceed the threshold to trigger a call. The raw peak alone cannot predict detection. Lowering the threshold makes detection easier and may cause accidental calls. Retest after adjusting, then save to keep the setting across restarts or go back to discard it.
+In **Settings → Wake word → Adjust sensitivity**, start a three-second test and say the active phrase once. The device keeps the audio local and pauses wake calls while this screen is open. “Hey Muse” uses the highest eligible five-inference average. A custom phrase requires two consecutive scores above the threshold. Lowering the threshold makes detection easier and may cause accidental calls. Retest after adjusting, then save to keep the setting across restarts or go back to discard it.
 
 You can view the 48 most recent diagnostic entries from a PC connected over USB. They are held in the app's memory and disappear when the process ends. Times are in UTC.
 
