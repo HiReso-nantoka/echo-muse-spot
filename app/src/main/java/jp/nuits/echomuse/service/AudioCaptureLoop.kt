@@ -107,7 +107,7 @@ internal class AudioCaptureLoop(
                             // Between samples keep the loaded networks idle. Reset on the next
                             // recording, test or return to standby, without reloading for every clip.
                             if (!curState.wakeTuning || request != null || enrollment != null) {
-                                val model = family.trial?.takeIf { request != null } ?: family.store.library.active
+                                val model = family.trial?.takeIf { request != null } ?: family.store.library.active?.model
                                 val threshold = (request?.threshold ?: curState.wakeThreshold) / 100f
                                 detector.select(model, threshold, enrollment != null)
                             }

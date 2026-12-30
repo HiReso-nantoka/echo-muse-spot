@@ -41,9 +41,9 @@
       <section id="setup" hidden>
         <h1 data-en="Train your wake word">ウェイクワードを学習</h1>
         <form autocomplete="off" spellcheck="false">
-          <label for="phrase" data-en="Wake word">呼び名</label>
-          <input id="phrase" required maxlength="40" placeholder="例　ねえ、ひまり">
-          <p class="small" data-en="Enter the phrase you recorded. This is its display name.">登録時に話した言葉を入力してください。端末での表示名になります。</p>
+          <label for="model-name" data-en="Model name (optional)">モデル名（変更は任意）</label>
+          <input id="model-name" maxlength="40" aria-describedby="name-help">
+          <p class="small" id="name-help" data-en="This name appears on your Echo Show. Leave it blank to keep the current name.">Echo Show に表示する名前です。空欄にすると現在の名前を使います。</p>
           <div class="row heading">
             <span data-en="Member">登録番号</span><span data-en="Alias (optional)">別名（任意）</span><span data-en="Clips">登録数</span>
           </div>
@@ -71,7 +71,7 @@
       </section>
       <section id="done" hidden>
         <h1 data-en="Test on your Echo Show">Echo Show でテスト</h1>
-        <p data-en="Transfer complete. On the device, start a test and say your wake word. Tap Apply to switch. You can close this tab.">転送しました。端末でテストを開始し、呼びかけてください。「適用」を押すと新しい呼び名に切り替わります。このタブは閉じて構いません。</p>
+        <p data-en="Transfer complete. Test your recorded wake word on the device, then tap Apply to save the name and training results. You can close this tab.">転送しました。端末で録音した呼び名をテストし、「適用」を押すと名前と学習結果が反映されます。このタブは閉じて構いません。</p>
       </section>
       <section id="error" hidden>
         <h1 data-en="Could not continue">操作を続けられません</h1>

@@ -8,7 +8,7 @@ import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
-internal fun sampleModel() = JSONObject()
+internal fun sampleModel(number: Int = 1) = JSONObject().put("modelNumber", number)
     .put("version", 1).put("extractor", EXTRACTOR).put("name", "ねえ、ひまり")
     .put("threshold", 82).put("center", FloatArray(96).packed())
     .put("scale", FloatArray(96) { 1f }.packed())
@@ -24,37 +24,82 @@ class WakeLibraryTest {
         val dir = createTempDirectory().toFile()
         val file = File(dir, "wake.json")
         val store = WakeStore(file)
-        store.update { it.addSpeaker().addSpeaker().changeClips(2) { listOf("clip") } }
-        store.update { it.copy(speakers = it.speakers.drop(1)).addSpeaker() }
+        store.update { it.addModel("モデル01").update(1) { profile ->
+            profile.addSpeaker().addSpeaker().changeClips(2) { listOf("clip") }
+        } }
+        store.update { it.update(1) { p -> p.copy(speakers = p.speakers.drop(1)).addSpeaker() } }
+        store.update { it.addModel("モデル02").removeModel(2) }
         val restored = WakeStore(file).library
-        assertEquals(listOf(2, 3), restored.speakers.map { it.number })
-        assertEquals(listOf("clip"), restored.speakers.first().clips)
-        assertFalse(restored.ready)
+        assertEquals(3, restored.nextModel)
+        assertEquals(listOf(1, 3), restored.addModel("モデル03").profiles.map { it.number })
+        assertNull(restored.active)
+        val profile = restored.profile(1)
+        assertEquals(listOf(2, 3), profile.speakers.map { it.number })
+        assertEquals(listOf("clip"), profile.speakers.first().clips)
+        assertFalse(profile.ready)
         file.delete()
         dir.delete()
     }
 
     @Test fun modelAndAliasesStayPendingUntilApplication() {
-        val lib = WakeLibrary().addSpeaker().changeClips(1) { List(5) { "clip" } }
-        assertFalse(lib.ready)
-        val ready = lib.copy(negatives = List(3) { "other" })
-        assertTrue(ready.ready)
-        val candidate = ready.candidate(sampleModel())
+        val lib = WakeLibrary().addModel("モデル01").update(1) { profile ->
+            profile.addSpeaker().changeClips(1) { List(5) { "clip" } }
+        }
+        assertFalse(lib.profile(1).ready)
+        val ready = lib.update(1) { it.copy(negatives = List(3) { "other" }) }
+        assertTrue(ready.profile(1).ready)
+        val candidate = ready.profile(1).candidate(sampleModel())
         assertNull(ready.active)
-        assertTrue(ready.speakers.single().alias.isBlank())
+        assertEquals("モデル01", ready.profile(1).name)
+        assertTrue(ready.profile(1).speakers.single().alias.isBlank())
         val updated = ready.applyCandidate(candidate, 72)
         val restored = WakeLibrary.parse(JSONObject(updated.json().toString()))
-        assertEquals("家族A", restored.speakers.single().alias)
-        assertEquals(72, restored.threshold)
+        assertEquals("家族A", restored.profile(1).speakers.single().alias)
+        assertEquals(72, restored.profile(1).threshold)
         assertEquals("ねえ、ひまり", restored.active!!.name)
-        assertFalse(restored.trainingData().has("model"))
-        assertNull(restored.copy(selected = false).active)
-        assertNotNull(restored.copy(selected = false).model)
+        assertEquals("ねえ、ひまり", restored.profile(1).trainingData().getString("name"))
+        assertFalse(restored.profile(1).trainingData().has("model"))
+        assertNull(restored.select(null).active)
+        assertNotNull(restored.select(null).profile(1).model)
+    }
+
+    @Test fun trainingSelectionAndDeletionAffectOnlyTheChosenModel() {
+        fun enroll(profile: WakeProfile) = profile.addSpeaker()
+            .changeClips(1) { List(5) { "voice-" + profile.number } }
+            .changeClips(null) { List(3) { "noise-" + profile.number } }
+        val one = WakeLibrary().addModel("モデル01").update(1, ::enroll)
+        val first = one.applyCandidate(one.profile(1).candidate(sampleModel()), 67)
+        val both = first.addModel("モデル02").update(2, ::enroll)
+        assertSame(first.active, both.active)
+        assertThrows(IllegalArgumentException::class.java) { both.select(2) }
+        val data = both.profile(2).trainingData()
+        assertEquals(2, data.getInt("modelNumber"))
+        assertEquals("モデル02", data.getString("name"))
+        assertEquals(1, data.getJSONArray("speakers").getJSONObject(0).getInt("number"))
+        assertFalse(data.toString().contains("voice-1"))
+        assertFalse(data.toString().contains("noise-1"))
+        assertFalse(data.toString().contains("家族A"))
+        val transfer = sampleModel(2).put("name", "モデル02").put("aliases", JSONObject().put("1", "家族B"))
+        val trained = both.applyCandidate(both.profile(2).candidate(transfer), 83)
+        assertSame(first.active, trained.profile(1))
+        assertEquals("モデル02", trained.active!!.name)
+        val renamed = trained.applyCandidate(trained.profile(2).candidate(transfer.put("name", "ミント")), 79)
+        val restored = WakeLibrary.parse(JSONObject(renamed.json().toString()))
+        assertEquals("ミント", restored.active!!.name)
+        assertEquals("家族B", restored.profile(2).speakers.single().alias)
+        assertEquals(79, restored.active!!.threshold)
+        assertEquals(67, restored.select(1).active!!.threshold)
+        assertEquals("家族A", restored.profile(1).speakers.single().alias)
+        assertEquals("ねえ、ひまり", restored.select(1).active!!.name)
+        assertEquals("ミント", restored.removeModel(1).active!!.name)
+        assertNull(restored.removeModel(2).active)
+        assertEquals(listOf(1), restored.removeModel(2).profiles.map { it.number })
     }
 
     @Test fun incompatibleModelsAndInvalidNamesAreRejected() {
-        val lib = WakeLibrary().addSpeaker()
+        val profile = WakeProfile(1, "モデル01").addSpeaker()
         val malformed = listOf(
+            "modelNumber" to 2, "modelNumber" to "1",
             "extractor" to "different", "version" to 2, "threshold" to 0,
             "name" to 1, "threshold" to 61.9, "version" to "1", "threshold" to "55",
             "name" to " ", "name" to "x".repeat(41), "aliases" to JSONObject().put("2", "a"),
@@ -64,7 +109,7 @@ class WakeLibraryTest {
         )
         for ((key, value) in malformed) {
             assertThrows(IllegalArgumentException::class.java) {
-                lib.candidate(sampleModel().put(key, value))
+                profile.candidate(sampleModel().put(key, value))
             }
         }
     }

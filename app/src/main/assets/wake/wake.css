@@ -51,7 +51,7 @@ button:disabled { opacity: .5; cursor: wait }
 input { border: 1px solid #b7c8cb; padding: 10px 13px; min-width: 0; color: inherit }
 input:focus-visible, button:focus-visible { outline: 3px solid #39bda9; outline-offset: 3px }
 label { font-weight: 600; display: block; margin-bottom: 8px }
-#phrase { font-size: 20px; padding: 13px }
+#model-name { font-size: 20px; padding: 13px }
 .row { display: grid; grid-template-columns: minmax(98px, 1fr) 2fr 54px; align-items: center; gap: 10px; padding: 9px 0 }
 .row, .result { border-bottom: 1px solid var(--line) }
 .row span:last-child { text-align: right }

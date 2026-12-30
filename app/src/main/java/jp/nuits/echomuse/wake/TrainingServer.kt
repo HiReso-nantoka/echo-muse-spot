@@ -45,7 +45,7 @@ internal sealed interface TrainingEvent {
 /** One short-lived HTTP session on the display's Wi-Fi address. No directory or general file access. */
 internal class TrainingServer(
     private val endpoint: LocalEndpoint,
-    private val library: WakeLibrary,
+    private val profile: WakeProfile,
     private val asset: (String) -> ByteArray,
     private val event: (TrainingEvent) -> Unit,
 ) : Closeable {
@@ -196,7 +196,7 @@ internal class TrainingServer(
                     if (sentData) return@synchronized 409
                     sentData = true
                     lastAction = System.nanoTime()
-                    library.trainingData().toString()
+                    profile.trainingData().toString()
                 }
                 !sentData -> 409
                 path == "/model" -> null
@@ -219,7 +219,7 @@ internal class TrainingServer(
                 it.skipValue()
                 require(it.peek() == JsonToken.END_DOCUMENT)
             }
-            library.candidate(JSONObject(body))
+            profile.candidate(JSONObject(body))
         } catch (_: IOException) {
             return respond(400)
         } catch (_: JSONException) {

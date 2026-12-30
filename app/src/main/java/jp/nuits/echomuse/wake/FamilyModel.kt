@@ -36,7 +36,6 @@ internal fun String.checkedLabel(): String = trim().also { label ->
 }
 
 internal class FamilyModel private constructor(
-    val name: String,
     val threshold: Int,
     private val center: FloatArray,
     private val scale: FloatArray,
@@ -67,7 +66,7 @@ internal class FamilyModel private constructor(
     }
 
     fun json(): JSONObject = JSONObject()
-        .put("version", 1).put("extractor", EXTRACTOR).put("name", name).put("threshold", threshold)
+        .put("version", 1).put("extractor", EXTRACTOR).put("threshold", threshold)
         .put("center", center.packed()).put("scale", scale.packed())
         .put("reference", reference.packed())
         .put("w1", w1.packed()).put("b1", b1.packed()).put("w2", w2.packed())
@@ -76,16 +75,15 @@ internal class FamilyModel private constructor(
     companion object {
         fun parse(json: JSONObject): FamilyModel {
             require(json.opt("version") == 1 && json.opt("extractor") == EXTRACTOR)
-            val name = json.opt("name")
             val threshold = json.opt("threshold")
-            require(name is String && name.isNotBlank() && threshold is Int && threshold in 5..99)
+            require(threshold is Int && threshold in 5..99)
             fun weights(key: String, length: Int): FloatArray {
                 val encoded = json.opt(key)
                 require(encoded is String)
                 return encoded.floats(length)
             }
             return FamilyModel(
-                name.checkedLabel(), threshold,
+                threshold,
                 weights("center", CHANNELS),
                 weights("scale", CHANNELS).also { require(it.all { x -> x > 0 }) },
                 weights("reference", ENDING).also {

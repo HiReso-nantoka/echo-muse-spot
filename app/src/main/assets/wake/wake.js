@@ -7,7 +7,6 @@ if (!ja) {
   document.documentElement.lang = 'en'
   document.title = 'Echo Muse · Wake word'
   document.querySelectorAll('[data-en]').forEach(el => { el.textContent = el.dataset.en })
-  $('phrase').placeholder = 'e.g. Hello Sunny'
 }
 for (let i = 0; i < 17; i++) document.querySelector('.wave').append(document.createElement('span'))
 
@@ -18,7 +17,8 @@ function clearSession() {
   worker = library = model = token = undefined
   $('people').replaceChildren()
   $('results').replaceChildren()
-  $('phrase').value = $('name').textContent = $('code').textContent = ''
+  $('model-name').value = $('model-name').placeholder = ''
+  $('name').textContent = $('code').textContent = ''
   $('noise').textContent = $('details').textContent = ''
 }
 
@@ -75,7 +75,7 @@ async function connect() {
       clearSession()
       error(reconnect, connect, 0)
     }, 5 * 60 * 1000)
-    $('phrase').value = library.name
+    $('model-name').value = $('model-name').placeholder = library.name
     for (const speaker of library.speakers) {
       const row = document.createElement('div')
       row.className = 'row'
@@ -109,7 +109,8 @@ function member(s) {
 
 function review(data) {
   model = data.model
-  model.name = $('phrase').value.trim()
+  model.modelNumber = library.modelNumber
+  model.name = $('model-name').value.trim() || library.name
   model.aliases = {}
   $('name').textContent = model.name
   $('results').replaceChildren()
@@ -166,13 +167,8 @@ function train() {
 }
 
 $('request').onclick = connect
-$('phrase').oninput = () => $('phrase').setCustomValidity('')
 document.querySelector('form').onsubmit = e => {
   e.preventDefault()
-  if (!$('phrase').value.trim()) {
-    $('phrase').setCustomValidity(t('呼び名を入力してください。', 'Enter a wake word.'))
-    return $('phrase').reportValidity()
-  }
   train()
 }
 $('edit').onclick = () => show('setup', 1)

@@ -25,6 +25,7 @@ import jp.nuits.echomuse.wake.Speaker
 import jp.nuits.echomuse.wake.TrainingEvent
 import jp.nuits.echomuse.wake.TrainingServer
 import jp.nuits.echomuse.wake.WakeLibrary
+import jp.nuits.echomuse.wake.WakeProfile
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -42,6 +43,8 @@ internal class FamilyWakePanel(context: Context, private val scope: CoroutineSco
     private val runtime = EchoMuseRuntime
     private val family get() = runtime.familyWake
     private val library get() = family.store.library
+    // Browsing an existing model or recording a new one must not change the detector.
+    private var editingNumber: Int? = null
     private val mint = 0xFF9AF4E3.toInt()
     private val muted = 0xFFD6E4F9.toInt()
     private var server: TrainingServer? = null
@@ -100,7 +103,7 @@ internal class FamilyWakePanel(context: Context, private val scope: CoroutineSco
             icon.setBounds(0, 0, 34, 34)
             setCompoundDrawables(icon, null, null, null)
         }
-        caption(title, 29, 112, 10, 620, 60, left = true)
+        caption(title, 29, 112, 10, 568, 60, left = true)
     }
 
     fun open(adjust: Boolean = false) {
@@ -110,7 +113,8 @@ internal class FamilyWakePanel(context: Context, private val scope: CoroutineSco
             notice(R.string.tune_unavailable)
             return
         }
-        if (adjust && library.active != null) test(null) else list()
+        editingNumber = library.activeNumber
+        if (adjust && editingNumber != null) test(null) else list()
     }
 
     fun render(request: WakeTest?) { testUpdate?.invoke(request) }
@@ -158,74 +162,125 @@ internal class FamilyWakePanel(context: Context, private val scope: CoroutineSco
 
     private fun Speaker.label() = alias.ifBlank { text(R.string.wake_member, number) }
 
+    private fun saveProfile(change: (WakeProfile) -> WakeProfile, done: () -> Unit) {
+        val number = checkNotNull(editingNumber)
+        save({ it.update(number, change) }, done)
+    }
+
+    private fun rows(x: Int, y: Int, w: Int, h: Int, selected: Int = 0): LinearLayout {
+        val rows = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        val scroll = ScrollView(context).apply { addView(rows); isScrollbarFadingEnabled = false }
+        put(scroll, x, y, w, h)
+        if (selected > 0) scroll.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            scroll.scrollTo(0, rows.getChildAt(selected).bottom - h)
+        }
+        return rows
+    }
+
+    private fun LinearLayout.row(label: String, detail: String, selected: Boolean = false, click: () -> Unit) {
+        val row = LinearLayout(context).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            background = panelColor(if (selected) mint else 0xFF243757.toInt())
+            setPadding(18, 0, 18, 0)
+            setOnClickListener { click() }
+        }
+        fun cell(value: String, color: Int, size: Float) = TextView(context).apply {
+            text = value
+            setTextColor(if (selected) 0xFF072E36.toInt() else color)
+            setTextSize(TypedValue.COMPLEX_UNIT_PX, size)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            if (selected) typeface = Typeface.DEFAULT_BOLD
+        }
+        row.addView(cell(label, Color.WHITE, 21f), LinearLayout.LayoutParams(0, -2, 1f))
+        if (detail.isNotEmpty()) row.addView(cell(detail, mint, 18f).apply { setPadding(8, 0, 0, 0) })
+        addView(row, LinearLayout.LayoutParams(-1, 52).apply { bottomMargin = 5 })
+    }
+
     private fun list() {
         stopServer()
         page(text(R.string.wake_manage), ::exit)
         runtime.clearFamilyTest()
-        val data = library
-        put(View(context).apply { background = panelColor(0xFF233554.toInt()) }, 24, 84, 350, 295)
-        caption(text(R.string.wake_current), 22, 44, 96, 310, 44, mint, true)
-        button(text(R.string.wake_default), 44, 150, 310, !data.selected) {
-            if (data.selected) save({ it.copy(selected = false) }, ::list)
-        }
-        if (data.model != null) {
-            button(data.model.name, 44, 218, 310, data.selected) {
-                if (!data.selected) save({ it.copy(selected = true) }, ::list)
+        val all = library
+        val selected = editingNumber
+        val data = selected?.let(all::profile)
+        val standard = text(R.string.wake_default)
+        button(text(R.string.wake_add_model), 388, 12, 252, all.profiles.isEmpty()) {
+            val name = text(R.string.wake_model, all.nextModel)
+            save({ it.addModel(name) }) {
+                editingNumber = all.nextModel
+                list()
             }
-            button(text(R.string.wake_remove_model), 44, 304, 310) {
-                confirm(text(R.string.wake_remove_model_confirm)) {
-                    save({ it.copy(model = null, selected = false) }, ::list)
+        }
+        button(text(R.string.wake_add), 654, 12, 282, data?.speakers?.isEmpty() == true) {
+            if (data != null) saveProfile(WakeProfile::addSpeaker) { samples(data.nextMember) }
+        }.enable(data != null)
+
+        caption(text(R.string.wake_current, all.active?.name ?: standard), 21, 30, 81, 342, 46, mint, true)
+        val index = all.profiles.indexOfFirst { it.number == selected } + 1
+        val models = rows(24, 134, 350, 171, index)
+        models.row(standard, "", selected == null) {
+            editingNumber = null
+            list()
+        }
+        for (profile in all.profiles) {
+            val detail = if (profile.model == null) text(R.string.wake_untrained) else ""
+            models.row(profile.name, detail, selected == profile.number) {
+                editingNumber = profile.number
+                list()
+            }
+        }
+        val canUse = selected != all.activeNumber && (data == null || data.model != null)
+        button(text(R.string.wake_use), 24, 323, 156, canUse) {
+            save({ it.select(selected) }, ::list)
+        }.enable(canUse)
+        button(text(R.string.wake_remove_model), 192, 323, 182) {
+            if (data != null) {
+                val message = if (selected == all.activeNumber) R.string.wake_remove_active_confirm
+                    else R.string.wake_remove_model_confirm
+                confirm(text(message, data.name)) {
+                    save({ it.removeModel(data.number) }) {
+                        editingNumber = library.activeNumber
+                        list()
+                    }
                 }
             }
-        } else caption(text(R.string.wake_none), 20, 46, 222, 305, 128, muted, true)
-
-        button(text(R.string.wake_add), 654, 12, 282, data.speakers.isEmpty()) {
-            save(WakeLibrary::addSpeaker) { samples(data.next) }
+        }.enable(data != null)
+        if (data == null) {
+            val empty = all.profiles.isEmpty()
+            caption(text(if (empty) R.string.wake_none else R.string.wake_choose), 26, 396, 136, 540, 80, mint)
+            caption(text(if (empty) R.string.wake_add_help else R.string.wake_choose_help), 21, 404, 222, 524, 106, muted)
+            return
         }
-        val rows = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-        val scroll = ScrollView(context).apply { addView(rows); isScrollbarFadingEnabled = false }
-        put(scroll, 400, 84, 536, 230)
+        val members = rows(400, 84, 536, 230)
         if (data.speakers.isEmpty()) {
-            caption(text(R.string.wake_register), 26, 400, 124, 536, 60, mint)
+            caption(text(R.string.wake_register, data.name), 26, 400, 124, 536, 60, mint)
             caption(text(R.string.wake_empty), 20, 400, 182, 536, 78, muted)
         }
         for (member in data.speakers) {
-            val count = member.clips.size
-            val row = LinearLayout(context).apply {
-                gravity = Gravity.CENTER_VERTICAL
-                background = panelColor(0xFF243757.toInt())
-                setPadding(20, 0, 24, 0)
-                setOnClickListener { samples(member.number) }
+            members.row(member.label(), text(R.string.wake_clips, member.clips.size) + "   ›") {
+                samples(member.number)
             }
-            fun cell(value: String, color: Int) = TextView(context).apply {
-                text = value
-                setTextColor(color)
-                setTextSize(TypedValue.COMPLEX_UNIT_PX, 21f)
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-            }
-            row.addView(cell(member.label(), Color.WHITE), LinearLayout.LayoutParams(0, -2, 1f))
-            row.addView(cell(text(R.string.wake_clips, count) + "   ›", if (count >= 5) mint else muted))
-            rows.addView(row, LinearLayout.LayoutParams(-1, 52).apply { bottomMargin = 5 })
         }
         val count = data.negatives.size
         button(text(R.string.wake_negative) + "   " + text(R.string.wake_clips, count) + "   ›", 400, 323, 536) {
             samples(null)
         }
         caption(text(R.string.wake_requirements), 18, 36, 388, 606, 80, muted, true)
-        button(text(R.string.wake_train), 660, 399, 276, true, ::connect).enable(data.ready)
+        button(text(R.string.wake_train), 660, 399, 276, !canUse, ::connect).enable(data.ready)
     }
 
     private fun samples(number: Int?) {
-        val speaker = number?.let { id -> library.speakers.first { it.number == id } }
-        val clips = speaker?.clips ?: library.negatives
+        val profile = library.profile(checkNotNull(editingNumber))
+        val speaker = number?.let { id -> profile.speakers.first { it.number == id } }
+        val clips = speaker?.clips ?: profile.negatives
         val name = speaker?.label() ?: text(R.string.wake_negative)
         val goal = if (number == null) 3 else 5
-        page(name, ::list)
+        page("$name  ·  ${profile.name}", ::list)
         val remove = if (number == null) R.string.wake_clear else R.string.wake_remove_member
         button(text(remove), 700, 12, 236) {
             confirm(text(R.string.wake_remove_confirm, name)) {
-                save({ data ->
+                saveProfile({ data ->
                     if (number == null) data.copy(negatives = emptyList())
                     else data.copy(speakers = data.speakers.filterNot { it.number == number })
                 }, ::list)
@@ -248,7 +303,7 @@ internal class FamilyWakePanel(context: Context, private val scope: CoroutineSco
         val status = caption(if (clips.size >= goal) text(R.string.wake_enough) else "",
             22, 40, 292, 880, 72, mint)
         button(text(R.string.wake_undo), 40, 387, 242) {
-            save({ it.changeClips(number) { old -> old.dropLast(1) } }) { samples(number) }
+            saveProfile({ it.changeClips(number) { old -> old.dropLast(1) } }) { samples(number) }
         }.apply { enable(clips.isNotEmpty()) }
         button(text(R.string.wake_finish), 682, 387, 238, clips.size >= goal, ::list)
         val record = button(text(R.string.wake_record, if (number == null) 4 else 3), 302, 387, 360,
@@ -269,7 +324,7 @@ internal class FamilyWakePanel(context: Context, private val scope: CoroutineSco
                     samples(number)
                     return@launch
                 }
-                save({ it.changeClips(number) { old -> old + clip } }) { samples(number) }
+                saveProfile({ it.changeClips(number) { old -> old + clip } }) { samples(number) }
             }
         }
         record.enable(clips.size < if (number == null) 20 else 8)
@@ -298,11 +353,12 @@ internal class FamilyWakePanel(context: Context, private val scope: CoroutineSco
     private fun connect() {
         val endpoint = wifi() ?: return notice(R.string.wake_wifi)
         lateinit var listener: TrainingServer
-        listener = TrainingServer(endpoint, library, family.load) { event ->
+        val profile = library.profile(checkNotNull(editingNumber))
+        listener = TrainingServer(endpoint, profile, family.load) { event ->
             post { if (server === listener) handle(event) }
         }
         server = listener
-        page(text(R.string.wake_connect), ::list)
+        page(text(R.string.wake_connect, profile.name), ::list)
         scope.launch {
             try {
                 listener.serve()
@@ -316,7 +372,7 @@ internal class FamilyWakePanel(context: Context, private val scope: CoroutineSco
     }
 
     private fun handle(event: TrainingEvent) {
-        page(text(R.string.wake_connect), ::list)
+        page(text(R.string.wake_connect, library.profile(checkNotNull(editingNumber)).name), ::list)
         when (event) {
             is TrainingEvent.Listening -> {
                 caption(text(R.string.wake_open), 23, 48, 104, 864, 64)
@@ -350,13 +406,14 @@ internal class FamilyWakePanel(context: Context, private val scope: CoroutineSco
     }
 
     private fun test(candidate: Candidate?) {
-        val model = candidate?.model ?: library.active ?: return exit()
+        val profile = library.profile(checkNotNull(editingNumber))
+        val model = candidate?.model ?: profile.model ?: return exit()
         val preview = candidate != null
-        var cutoff = if (preview) model.threshold else library.threshold
+        var cutoff = if (preview) model.threshold else profile.threshold
         val cancel = if (preview) ::list else ::exit
         page(text(if (preview) R.string.wake_preview else R.string.settings_row_sensitivity), cancel)
         family.trial = model
-        caption(model.name, 27, 32, 88, 414, 60, mint)
+        caption(candidate?.name ?: profile.name, 27, 32, 88, 414, 60, mint)
         val status = caption("", 23, 32, 153, 414, 70)
         val hint = if (preview) R.string.wake_preview_prompt else R.string.wake_custom_help
         val info = caption(text(hint), 19, 54, 218, 370, 112, muted)
@@ -376,7 +433,8 @@ internal class FamilyWakePanel(context: Context, private val scope: CoroutineSco
         val run = button(text(R.string.tune_start), 302, 389, 356, true) { runtime.startWakeTest(cutoff) }
         button(text(if (preview) R.string.wake_discard else R.string.dialog_cancel), 40, 389, 238, click = cancel)
         val apply = button(text(if (preview) R.string.wake_apply else R.string.tune_save), 682, 389, 238, true) {
-            save({ data -> candidate?.let { data.applyCandidate(it, cutoff) } ?: data.copy(threshold = cutoff) }, ::exit)
+            if (candidate != null) save({ it.applyCandidate(candidate, cutoff) }, ::exit)
+            else saveProfile({ it.copy(threshold = cutoff) }, ::exit)
         }
         testUpdate = { trial ->
             val busy = trial?.running == true
@@ -387,7 +445,7 @@ internal class FamilyWakePanel(context: Context, private val scope: CoroutineSco
                 else -> hint
             })
             status.text = when {
-                busy -> text(R.string.wake_testing, model.name)
+                busy -> text(R.string.wake_testing)
                 trial == null -> text(R.string.tune_ready)
                 trial.failed -> text(R.string.tune_failed)
                 trial.threshold != cutoff -> text(R.string.tune_changed)

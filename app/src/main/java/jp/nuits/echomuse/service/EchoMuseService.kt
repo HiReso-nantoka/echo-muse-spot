@@ -279,9 +279,8 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 appContext = ctx
                 val threshold = ctx.getSharedPreferences("wake", Context.MODE_PRIVATE)
                     .getInt("threshold", WakeTest.DEFAULT)
-                val library = familyWake.store.library
-                _state.update { it.copy(wakeThreshold = if (library.selected) library.threshold else threshold,
-                    customWakeName = library.active?.name) }
+                val active = familyWake.store.library.active
+                _state.update { it.copy(wakeThreshold = active?.threshold ?: threshold, customWakeName = active?.name) }
                 val dir = File(ctx.filesDir, "musegadget")
                 storeDir = dir
                 store = GadgetStateStore(dir)
@@ -504,11 +503,11 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
     }
 
     internal fun refreshFamilySettings() {
-        val library = familyWake.store.library
-        val cutoff = if (library.selected) library.threshold else
+        val active = familyWake.store.library.active
+        val cutoff = active?.threshold ?:
             appContext!!.getSharedPreferences("wake", Context.MODE_PRIVATE).getInt("threshold", WakeTest.DEFAULT)
         synchronized(callLock) {
-            _state.update { it.copy(customWakeName = library.active?.name, wakeThreshold = cutoff) }
+            _state.update { it.copy(customWakeName = active?.name, wakeThreshold = cutoff) }
             wakeCalls.reset()
         }
     }

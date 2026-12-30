@@ -16,9 +16,9 @@ import org.junit.Test
 class TrainingServerTest {
     private val loopback = InetAddress.getByName("127.0.0.1") as Inet4Address
     private val events = LinkedBlockingQueue<TrainingEvent>()
-    private val library = WakeLibrary().addSpeaker().changeClips(1) { List(5) { "only-features" } }
+    private val profile = WakeProfile(1, "モデル01").addSpeaker().changeClips(1) { List(5) { "only-features" } }
         .copy(negatives = List(3) { "background" })
-    private val server = TrainingServer(LocalEndpoint(loopback, 8, 0), library, { it.toByteArray() }, events::add)
+    private val server = TrainingServer(LocalEndpoint(loopback, 8, 0), profile, { it.toByteArray() }, events::add)
     private lateinit var host: String
     private fun event() = events.poll(5, TimeUnit.SECONDS) ?: error("No server event")
 
@@ -66,15 +66,20 @@ class TrainingServerTest {
             assertTrue(event() is TrainingEvent.Connected)
             request("/model", 409, token, "{}")
             request("/data", 403, "invalid")
-            assertTrue(request("/data", 200, token).contains("only-features"))
+            val data = JSONObject(request("/data", 200, token))
+            assertTrue(data.toString().contains("only-features"))
+            assertEquals(1, data.getInt("modelNumber"))
+            assertEquals("モデル01", data.getString("name"))
             request("/data", 409, token)
             request("/model", 400, token, "{}")
             request("/model", 400, token, "[".repeat(5000) + "]".repeat(5000))
             request("/model", 400, token, sampleModel().toString() + "{}")
+            request("/model", 400, token, sampleModel(2).toString())
             request("/model", 200, token, sampleModel().toString())
             val received = event() as TrainingEvent.Received
-            assertEquals("ねえ、ひまり", received.candidate.model.name)
-            assertNull(library.model)
+            assertEquals(1, received.candidate.modelNumber)
+            assertEquals("ねえ、ひまり", received.candidate.name)
+            assertNull(profile.model)
             withTimeout(5000) { job.join() }
         } finally {
             server.close()
