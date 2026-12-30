@@ -21,6 +21,8 @@ import jp.nuits.echomuse.service.EchoMuseRuntime
 import jp.nuits.echomuse.service.WakeTest
 import jp.nuits.echomuse.wake.Candidate
 import jp.nuits.echomuse.wake.LocalEndpoint
+import jp.nuits.echomuse.wake.MIN_HOUSEHOLD_SOUNDS
+import jp.nuits.echomuse.wake.MIN_SPEAKER_CLIPS
 import jp.nuits.echomuse.wake.Speaker
 import jp.nuits.echomuse.wake.TrainingEvent
 import jp.nuits.echomuse.wake.TrainingServer
@@ -45,6 +47,7 @@ internal class FamilyWakePanel(context: Context, private val scope: CoroutineSco
     private val library get() = family.store.library
     // Browsing an existing model or recording a new one must not change the detector.
     private var editingNumber: Int? = null
+    private val editingProfile get() = library.profile(checkNotNull(editingNumber))
     private val mint = 0xFF9AF4E3.toInt()
     private val muted = 0xFFD6E4F9.toInt()
     private var server: TrainingServer? = null
@@ -213,7 +216,7 @@ internal class FamilyWakePanel(context: Context, private val scope: CoroutineSco
             }
         }
         button(text(R.string.wake_add), 654, 12, 282, data?.speakers?.isEmpty() == true) {
-            if (data != null) saveProfile(WakeProfile::addSpeaker) { samples(data.nextMember) }
+            if (data != null) saveProfile(WakeProfile::addSpeaker) { samples(Samples.Member(data.nextMember)) }
         }.enable(data != null)
 
         caption(text(R.string.wake_current, all.active?.name ?: standard), 21, 30, 81, 342, 46, mint, true)
@@ -246,6 +249,9 @@ internal class FamilyWakePanel(context: Context, private val scope: CoroutineSco
                 }
             }
         }.enable(data != null)
+        button(text(R.string.wake_sounds_count, all.householdSounds.size), 400, 323, if (data == null) 536 else 254) {
+            samples(Samples.Household)
+        }
         if (data == null) {
             val empty = all.profiles.isEmpty()
             caption(text(if (empty) R.string.wake_none else R.string.wake_choose), 26, 396, 136, 540, 80, mint)
@@ -259,75 +265,94 @@ internal class FamilyWakePanel(context: Context, private val scope: CoroutineSco
         }
         for (member in data.speakers) {
             members.row(member.label(), text(R.string.wake_clips, member.clips.size) + "   ›") {
-                samples(member.number)
+                samples(Samples.Member(member.number))
             }
         }
-        val count = data.negatives.size
-        button(text(R.string.wake_negative) + "   " + text(R.string.wake_clips, count) + "   ›", 400, 323, 536) {
-            samples(null)
+        button(text(R.string.wake_similar_count, data.similarPhrases.size), 666, 323, 270) {
+            samples(Samples.Similar)
         }
         caption(text(R.string.wake_requirements), 18, 36, 388, 606, 80, muted, true)
-        button(text(R.string.wake_train), 660, 399, 276, !canUse, ::connect).enable(data.ready)
+        button(text(R.string.wake_train), 660, 399, 276, !canUse, ::connect).enable(all.canTrain(data))
     }
 
-    private fun samples(number: Int?) {
-        val profile = library.profile(checkNotNull(editingNumber))
-        val speaker = number?.let { id -> profile.speakers.first { it.number == id } }
-        val clips = speaker?.clips ?: profile.negatives
-        val name = speaker?.label() ?: text(R.string.wake_negative)
-        val goal = if (number == null) 3 else 5
-        page("$name  ·  ${profile.name}", ::list)
-        val remove = if (number == null) R.string.wake_clear else R.string.wake_remove_member
-        button(text(remove), 700, 12, 236) {
-            confirm(text(R.string.wake_remove_confirm, name)) {
-                saveProfile({ data ->
-                    if (number == null) data.copy(negatives = emptyList())
-                    else data.copy(speakers = data.speakers.filterNot { it.number == number })
-                }, ::list)
+    private sealed class Samples(val goal: Int) {
+        class Member(val number: Int) : Samples(MIN_SPEAKER_CLIPS)
+        object Household : Samples(MIN_HOUSEHOLD_SOUNDS)
+        object Similar : Samples(0)
+    }
+
+    private fun samples(target: Samples) {
+        val (name, clips) = when (target) {
+            is Samples.Member -> editingProfile.speakers.first { it.number == target.number }.let { it.label() to it.clips }
+            Samples.Household -> text(R.string.wake_sounds) to library.householdSounds
+            Samples.Similar -> text(R.string.wake_similar) to editingProfile.similarPhrases
+        }
+        fun changeClips(change: (List<String>) -> List<String>, done: () -> Unit) {
+            when (target) {
+                is Samples.Member -> saveProfile({ it.changeClips(target.number, change) }, done)
+                Samples.Household -> save({ it.copy(householdSounds = change(it.householdSounds)) }, done)
+                Samples.Similar -> saveProfile({ it.copy(similarPhrases = change(it.similarPhrases)) }, done)
             }
-        }.enable(number != null || clips.isNotEmpty())
-        caption(text(when {
-            number == null -> R.string.wake_other_intro
-            clips.isEmpty() -> R.string.wake_intro
-            else -> R.string.wake_vary
-        }),
-            23, 80, 88, 800, 94, muted)
-        val progress = text(R.string.wake_examples, clips.size, goal)
-        caption(if (clips.size <= goal) progress else text(R.string.wake_clips, clips.size),
-            42, 100, 178, 760, 74, mint)
+        }
+        val member = target is Samples.Member
+        val shared = target == Samples.Household
+        val goal = target.goal
+        page(if (shared) name else "$name  ·  ${editingProfile.name}", ::list)
+        val remove = if (member) R.string.wake_remove_member else R.string.wake_clear
+        button(text(remove), 700, 12, 236) {
+            val message = if (shared) text(R.string.wake_clear_sounds_confirm) else text(R.string.wake_remove_confirm, name)
+            confirm(message) {
+                if (target is Samples.Member) {
+                    saveProfile({ data -> data.copy(speakers = data.speakers.filterNot { it.number == target.number }) }, ::list)
+                } else changeClips({ emptyList() }, ::list)
+            }
+        }.enable(member || clips.isNotEmpty())
+        val intro = when (target) {
+            is Samples.Member -> if (clips.isEmpty()) R.string.wake_intro else R.string.wake_vary
+            Samples.Household -> R.string.wake_sounds_intro
+            Samples.Similar -> R.string.wake_similar_intro
+        }
+        caption(text(intro), 23, 80, 88, 800, 94, muted)
+        val progress = if (goal > 0 && clips.size <= goal) text(R.string.wake_examples, clips.size, goal)
+            else text(R.string.wake_clips, clips.size)
+        caption(progress, 42, 100, 178, 760, 74, mint)
         for (i in 0 until goal) {
             val color = if (i < clips.size) mint else 0xFF394E71.toInt()
             put(View(context).apply { background = panelColor(color) },
                 480 - goal * 38 + 4 + i * 76, 263, 68, 9)
         }
-        val status = caption(if (clips.size >= goal) text(R.string.wake_enough) else "",
-            22, 40, 292, 880, 72, mint)
+        val hint = when {
+            target == Samples.Similar -> text(R.string.wake_similar_hint)
+            clips.size >= goal -> text(R.string.wake_enough)
+            else -> ""
+        }
+        val status = caption(hint, 22, 40, 292, 880, 72, mint)
         button(text(R.string.wake_undo), 40, 387, 242) {
-            saveProfile({ it.changeClips(number) { old -> old.dropLast(1) } }) { samples(number) }
+            changeClips({ it.dropLast(1) }) { samples(target) }
         }.apply { enable(clips.isNotEmpty()) }
-        button(text(R.string.wake_finish), 682, 387, 238, clips.size >= goal, ::list)
-        val record = button(text(R.string.wake_record, if (number == null) 4 else 3), 302, 387, 360,
-            clips.size < goal) {
+        val done = clips.size >= goal && clips.isNotEmpty()
+        button(text(R.string.wake_finish), 682, 387, 238, done, ::list)
+        val record = button(text(R.string.wake_record, if (member) 3 else 4), 302, 387, 360, !done) {
             // The first view is Back. Keep it usable to cancel a recording.
             for (i in 1 until childCount) getChildAt(i).takeIf { it.isClickable }?.enable(false)
             status.setText(R.string.wake_preparing)
             operation = scope.launch {
                 val clip = try {
-                    family.record(number == null) {
+                    family.record(!member) {
                         launch {
-                            status.setText(if (number == null) R.string.wake_listening else R.string.wake_recording)
+                            status.setText(if (shared) R.string.wake_listening else R.string.wake_recording)
                         }
                     }
                 } catch (e: Exception) {
                     if (e is CancellationException && e !is TimeoutCancellationException) throw e
                     notice(R.string.wake_stopped)
-                    samples(number)
+                    samples(target)
                     return@launch
                 }
-                saveProfile({ it.changeClips(number) { old -> old + clip } }) { samples(number) }
+                changeClips({ it + clip }) { samples(target) }
             }
         }
-        record.enable(clips.size < if (number == null) 20 else 8)
+        record.enable(clips.size < if (member) 8 else 20)
         back = {
             operation?.cancel()
             list()
@@ -353,8 +378,8 @@ internal class FamilyWakePanel(context: Context, private val scope: CoroutineSco
     private fun connect() {
         val endpoint = wifi() ?: return notice(R.string.wake_wifi)
         lateinit var listener: TrainingServer
-        val profile = library.profile(checkNotNull(editingNumber))
-        listener = TrainingServer(endpoint, profile, family.load) { event ->
+        val profile = editingProfile
+        listener = TrainingServer(endpoint, profile, library.householdSounds, family.load) { event ->
             post { if (server === listener) handle(event) }
         }
         server = listener
@@ -372,7 +397,7 @@ internal class FamilyWakePanel(context: Context, private val scope: CoroutineSco
     }
 
     private fun handle(event: TrainingEvent) {
-        page(text(R.string.wake_connect, library.profile(checkNotNull(editingNumber)).name), ::list)
+        page(text(R.string.wake_connect, editingProfile.name), ::list)
         when (event) {
             is TrainingEvent.Listening -> {
                 caption(text(R.string.wake_open), 23, 48, 104, 864, 64)
@@ -406,7 +431,7 @@ internal class FamilyWakePanel(context: Context, private val scope: CoroutineSco
     }
 
     private fun test(candidate: Candidate?) {
-        val profile = library.profile(checkNotNull(editingNumber))
+        val profile = editingProfile
         val model = candidate?.model ?: profile.model ?: return exit()
         val preview = candidate != null
         var cutoff = if (preview) model.threshold else profile.threshold

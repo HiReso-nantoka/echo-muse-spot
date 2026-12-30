@@ -6,7 +6,7 @@ const {test} = require('node:test')
 const vm = require('node:vm')
 const tf = require('../../../build/generated/wakeAssets/wake/tf.min.js')
 
-async function train(speakers, negatives) {
+async function train(speakers, householdSounds, similarPhrases) {
   const messages = []
   const self = {postMessage: data => messages.push(data)}
   const context = vm.createContext({
@@ -17,7 +17,7 @@ async function train(speakers, negatives) {
     }
   })
   vm.runInContext(readFileSync(join(__dirname, '../../main/assets/wake/train.js'), 'utf8'), context)
-  await self.onmessage({data: {speakers, negatives, extractor: 'oww-0.5.1-24k-v1'}})
+  await self.onmessage({data: {speakers, householdSounds, similarPhrases, extractor: 'oww-0.5.1-24k-v1'}})
   const result = messages.pop()
   assert.ok(result.model)
   assert.equal(messages.at(-1).progress, 100)
@@ -37,8 +37,8 @@ test('exports a fixed-size classifier and holds out entire recordings', async ()
   const positive = clip(18, 0)
   const negative = clip(50, 1)
   const speakers = [{clips: Array(5).fill(positive)}, {clips: Array(6).fill(positive)}]
-  const negatives = Array(4).fill(negative)
-  const {model, hits, miss} = await train(speakers, negatives)
+  const householdSounds = Array(3).fill(negative)
+  const {model, hits, miss} = await train(speakers, householdSounds, [])
   assert.equal(model.version, 1)
   assert.equal(model.extractor, 'oww-0.5.1-24k-v1')
   assert.equal(hits.length, 2)
@@ -53,8 +53,19 @@ test('exports a fixed-size classifier and holds out entire recordings', async ()
 
   // Switching only the calibration examples must change the scores, never the weights.
   speakers[1].clips[4] = clip(18, 1)
-  negatives[2] = clip(50, 0)
-  const changed = await train(speakers, negatives)
+  householdSounds[2] = clip(50, 0)
+  const changed = await train(speakers, householdSounds, [])
   assert.ok(changed.hits[1] < hits[1] && changed.miss > miss)
   for (const field in shape) assert.ok(changed.model[field] === model[field], field)
+})
+
+test('uses every model-specific phrase and holds out only the third household sound', async () => {
+  const speakers = [{clips: Array(5).fill(clip(18, 0))}]
+  const shared = [1, 3, 4, 5].map(c => clip(50, c))
+  const phrases = [6, 7, 8].map(c => clip(50, c))
+  const {model} = await train(speakers, shared, phrases)
+  // Each recording has its own channel. The mean covers exactly the training recordings.
+  const center = Buffer.from(model.center, 'base64')
+  assert.equal(center.readFloatLE(4 * 4), 0)
+  for (const c of [1, 3, 5, 6, 7, 8]) assert.ok(center.readFloatLE(c * 4) > 0)
 })

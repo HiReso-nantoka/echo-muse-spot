@@ -24,13 +24,15 @@ function windows(clip, stride = 1) {
   return result
 }
 
-async function train({speakers, negatives, extractor}) {
+async function train({speakers, householdSounds, similarPhrases, extractor}) {
   await tf.setBackend('cpu')
   await tf.ready()
   // Split entire utterances, never overlapping windows from the same recording.
   // Keep the holdouts fixed so a newly added example always participates in retraining.
   const positive = speakers.flatMap(s => s.clips.filter((_, i) => i !== 4).flatMap(clip => windows(clip)))
-  const negative = negatives.filter((_, i) => i !== 2).flatMap(clip => windows(clip, 2))
+  // All model-specific phrases are for training, even if there is only one.
+  const negative = householdSounds.filter((_, i) => i !== 2)
+    .concat(similarPhrases).flatMap(clip => windows(clip, 2))
   const examples = [...positive, ...negative]
   const mean = new Float32Array(channels), scale = new Float32Array(channels)
   const n = examples.length * steps
@@ -92,7 +94,7 @@ async function train({speakers, negatives, extractor}) {
     return best
   }
   const hits = speakers.map(s => score(s.clips[4]))
-  const miss = score(negatives[2])
+  const miss = score(householdSounds[2])
   if (![...hits, miss].every(Number.isFinite)) throw new Error('Invalid evaluation')
   // Leave some headroom below the lower quartile of family scores. Keep the
   // threshold above the held-out background score whenever possible.

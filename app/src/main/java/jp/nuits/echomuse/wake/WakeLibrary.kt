@@ -6,6 +6,11 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 
+internal const val MIN_SPEAKER_CLIPS = 5
+internal const val MIN_HOUSEHOLD_SOUNDS = 3
+
+private fun JSONArray.strings() = List(length()) { getString(it) }
+
 internal data class Speaker(val number: Int, val alias: String = "", val clips: List<String> = emptyList())
 
 internal data class Candidate(
@@ -15,32 +20,31 @@ internal data class Candidate(
     val aliases: Map<Int, String>,
 )
 
-/** One shared phrase. Speaker numbers and examples belong to this model alone. */
+/** One wake word and its examples. Household sounds are shared by the entire library. */
 internal data class WakeProfile(
     val number: Int,
     val name: String,
     val nextMember: Int = 1,
     val speakers: List<Speaker> = emptyList(),
-    val negatives: List<String> = emptyList(),
+    val similarPhrases: List<String> = emptyList(),
     val model: FamilyModel? = null,
     val threshold: Int = 85,
 ) {
-    val ready get() = speakers.isNotEmpty() && speakers.all { it.clips.size >= 5 } && negatives.size >= 3
-
     fun addSpeaker() = copy(nextMember = nextMember + 1, speakers = speakers + Speaker(nextMember))
 
-    fun changeClips(member: Int?, update: (List<String>) -> List<String>): WakeProfile =
-        if (member == null) copy(negatives = update(negatives))
-        else copy(speakers = speakers.map { if (it.number == member) it.copy(clips = update(it.clips)) else it })
+    fun changeClips(member: Int, update: (List<String>) -> List<String>) =
+        copy(speakers = speakers.map { if (it.number == member) it.copy(clips = update(it.clips)) else it })
 
-    fun trainingData() = JSONObject()
-        .put("extractor", EXTRACTOR)
+    private fun examples() = JSONObject()
         .put("modelNumber", number)
         .put("name", name)
         .put("speakers", JSONArray(speakers.map {
             JSONObject().put("number", it.number).put("alias", it.alias).put("clips", JSONArray(it.clips))
         }))
-        .put("negatives", JSONArray(negatives))
+        .put("similarPhrases", JSONArray(similarPhrases))
+
+    fun trainingData(householdSounds: List<String>) = examples()
+        .put("extractor", EXTRACTOR).put("householdSounds", JSONArray(householdSounds))
 
     fun candidate(json: JSONObject): Candidate {
         require(json.opt("modelNumber") == number)
@@ -55,14 +59,11 @@ internal data class WakeProfile(
         })
     }
 
-    fun json(): JSONObject = trainingData().put("nextMember", nextMember)
+    fun json(): JSONObject = examples().put("nextMember", nextMember)
         .put("model", model?.json()).put("threshold", threshold)
 
     companion object {
-        private fun JSONArray.strings() = List(length()) { getString(it) }
-
         fun parse(json: JSONObject): WakeProfile {
-            require(json.getString("extractor") == EXTRACTOR)
             val rows = json.getJSONArray("speakers")
             return WakeProfile(
                 json.getInt("modelNumber"), json.getString("name"), json.getInt("nextMember"),
@@ -70,7 +71,7 @@ internal data class WakeProfile(
                     val row = rows.getJSONObject(i)
                     Speaker(row.getInt("number"), row.getString("alias"), row.getJSONArray("clips").strings())
                 },
-                json.getJSONArray("negatives").strings(),
+                json.getJSONArray("similarPhrases").strings(),
                 json.optJSONObject("model")?.let(FamilyModel::parse),
                 json.getInt("threshold"),
             )
@@ -82,9 +83,13 @@ internal data class WakeLibrary(
     val nextModel: Int = 1,
     val profiles: List<WakeProfile> = emptyList(),
     val activeNumber: Int? = null, // null selects the built-in Hey Muse detector.
+    val householdSounds: List<String> = emptyList(),
 ) {
     fun profile(number: Int) = profiles.first { it.number == number }
     val active get() = activeNumber?.let(::profile)
+
+    fun canTrain(profile: WakeProfile) = householdSounds.size >= MIN_HOUSEHOLD_SOUNDS &&
+        profile.speakers.isNotEmpty() && profile.speakers.all { it.clips.size >= MIN_SPEAKER_CLIPS }
 
     fun addModel(name: String) = copy(
         nextModel = nextModel + 1,
@@ -115,15 +120,18 @@ internal data class WakeLibrary(
     }.select(candidate.modelNumber)
 
     fun json(): JSONObject = JSONObject().put("nextModel", nextModel).put("activeNumber", activeNumber)
+        .put("extractor", EXTRACTOR).put("householdSounds", JSONArray(householdSounds))
         .put("profiles", JSONArray(profiles.map { it.json() }))
 
     companion object {
         fun parse(json: JSONObject): WakeLibrary {
+            require(json.getString("extractor") == EXTRACTOR)
             val rows = json.getJSONArray("profiles")
             return WakeLibrary(
                 json.getInt("nextModel"),
                 List(rows.length()) { WakeProfile.parse(rows.getJSONObject(it)) },
                 json.opt("activeNumber") as Int?,
+                json.getJSONArray("householdSounds").strings(),
             )
         }
     }

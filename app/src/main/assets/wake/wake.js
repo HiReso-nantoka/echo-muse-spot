@@ -91,7 +91,9 @@ async function connect() {
       row.append(label, alias, count)
       $('people').append(row)
     }
-    $('noise').textContent = t('ほかの言葉・生活音　', 'Other phrases and sounds · ') + library.negatives.length + t('件', ' clips')
+    $('noise').textContent = t('生活音（全モデル共通）', 'Shared household sounds: ') +
+      library.householdSounds.length + t('件　　似た言葉（このモデル）', ' · Similar phrases for this model: ') +
+      library.similarPhrases.length + t('件', '')
     show('setup', 1)
   } catch (err) {
     clearSession()
@@ -133,9 +135,9 @@ function review(data) {
     model.aliases[speaker.number] = alias
     result(alias || member(speaker), data.hits[i], true)
   })
-  result(t('ほかの言葉・生活音', 'Other sounds'), data.miss, false)
-  $('details').textContent = t('各メンバーの5件目と、ほかの言葉・生活音の3件目を学習から外して判定しました。検知ライン ',
-    'Clip 5 per person and clip 3 of other sounds were held out for evaluation. Threshold ') + (model.threshold / 100).toFixed(2)
+  result(t('共通の生活音', 'Shared household sound'), data.miss, false)
+  $('details').textContent = t('各メンバーの5件目と、共通の生活音の3件目を学習から外して判定しました。検知ライン ',
+    'Clip 5 per person and shared household sound 3 were held out for evaluation. Threshold ') + (model.threshold / 100).toFixed(2)
   $('warning').hidden = !warn
   show('review', 2)
 }

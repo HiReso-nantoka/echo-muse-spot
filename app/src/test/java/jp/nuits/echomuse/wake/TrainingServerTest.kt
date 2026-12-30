@@ -17,8 +17,9 @@ class TrainingServerTest {
     private val loopback = InetAddress.getByName("127.0.0.1") as Inet4Address
     private val events = LinkedBlockingQueue<TrainingEvent>()
     private val profile = WakeProfile(1, "モデル01").addSpeaker().changeClips(1) { List(5) { "only-features" } }
-        .copy(negatives = List(3) { "background" })
-    private val server = TrainingServer(LocalEndpoint(loopback, 8, 0), profile, { it.toByteArray() }, events::add)
+        .copy(similarPhrases = listOf("this-model-only"))
+    private val sounds = listOf("dishes", "fan", "background")
+    private val server = TrainingServer(LocalEndpoint(loopback, 8, 0), profile, sounds, { it.toByteArray() }, events::add)
     private lateinit var host: String
     private fun event() = events.poll(5, TimeUnit.SECONDS) ?: error("No server event")
 
@@ -70,6 +71,10 @@ class TrainingServerTest {
             assertTrue(data.toString().contains("only-features"))
             assertEquals(1, data.getInt("modelNumber"))
             assertEquals("モデル01", data.getString("name"))
+            assertEquals(3, data.getJSONArray("householdSounds").length())
+            assertEquals("background", data.getJSONArray("householdSounds").getString(2))
+            assertEquals("this-model-only", data.getJSONArray("similarPhrases").getString(0))
+            assertFalse(data.has("profiles"))
             request("/data", 409, token)
             request("/model", 400, token, "{}")
             request("/model", 400, token, "[".repeat(5000) + "]".repeat(5000))

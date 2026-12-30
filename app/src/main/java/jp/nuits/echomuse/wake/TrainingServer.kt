@@ -46,6 +46,7 @@ internal sealed interface TrainingEvent {
 internal class TrainingServer(
     private val endpoint: LocalEndpoint,
     private val profile: WakeProfile,
+    private val householdSounds: List<String>,
     private val asset: (String) -> ByteArray,
     private val event: (TrainingEvent) -> Unit,
 ) : Closeable {
@@ -196,7 +197,7 @@ internal class TrainingServer(
                     if (sentData) return@synchronized 409
                     sentData = true
                     lastAction = System.nanoTime()
-                    profile.trainingData().toString()
+                    profile.trainingData(householdSounds).toString()
                 }
                 !sentData -> 409
                 path == "/model" -> null

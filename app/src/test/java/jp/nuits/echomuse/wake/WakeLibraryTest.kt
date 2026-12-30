@@ -36,7 +36,7 @@ class WakeLibraryTest {
         val profile = restored.profile(1)
         assertEquals(listOf(2, 3), profile.speakers.map { it.number })
         assertEquals(listOf("clip"), profile.speakers.first().clips)
-        assertFalse(profile.ready)
+        assertFalse(restored.canTrain(profile))
         file.delete()
         dir.delete()
     }
@@ -45,9 +45,9 @@ class WakeLibraryTest {
         val lib = WakeLibrary().addModel("モデル01").update(1) { profile ->
             profile.addSpeaker().changeClips(1) { List(5) { "clip" } }
         }
-        assertFalse(lib.profile(1).ready)
-        val ready = lib.update(1) { it.copy(negatives = List(3) { "other" }) }
-        assertTrue(ready.profile(1).ready)
+        assertFalse(lib.canTrain(lib.profile(1)))
+        val ready = lib.copy(householdSounds = List(3) { "other" })
+        assertTrue(ready.canTrain(ready.profile(1)))
         val candidate = ready.profile(1).candidate(sampleModel())
         assertNull(ready.active)
         assertEquals("モデル01", ready.profile(1).name)
@@ -57,27 +57,69 @@ class WakeLibraryTest {
         assertEquals("家族A", restored.profile(1).speakers.single().alias)
         assertEquals(72, restored.profile(1).threshold)
         assertEquals("ねえ、ひまり", restored.active!!.name)
-        assertEquals("ねえ、ひまり", restored.profile(1).trainingData().getString("name"))
-        assertFalse(restored.profile(1).trainingData().has("model"))
+        val data = restored.profile(1).trainingData(restored.householdSounds)
+        assertEquals("ねえ、ひまり", data.getString("name"))
+        assertFalse(data.has("model"))
         assertNull(restored.select(null).active)
         assertNotNull(restored.select(null).profile(1).model)
+    }
+
+    @Test fun householdSoundsAreRequiredOnceAndSimilarPhrasesAreOptional() {
+        val lib = WakeLibrary(householdSounds = listOf("a", "b", "c")).addModel("モデル01")
+        assertFalse(lib.canTrain(lib.profile(1)))
+        val both = lib.addModel("モデル02")
+            .update(1) { it.addSpeaker().changeClips(1) { List(5) { "voice" } } }
+            .update(2) { it.addSpeaker().changeClips(1) { List(5) { "voice" } } }
+        assertTrue(both.profiles.all(both::canTrain))
+        val incomplete = both.update(2) { it.addSpeaker().changeClips(2) { List(4) { "voice" } } }
+        assertTrue(incomplete.canTrain(incomplete.profile(1)))
+        assertFalse(incomplete.canTrain(incomplete.profile(2)))
+        val short = both.copy(householdSounds = listOf("a", "b"))
+            .update(1) { it.copy(similarPhrases = List(3) { "similar" }) }
+        assertFalse(short.profiles.any(short::canTrain))
+    }
+
+    @Test fun editingSharedSoundsAffectsFutureTrainingWithoutChangingTrainedModels() {
+        val sounds = listOf("shared-a", "shared-b", "shared-c")
+        val lib = WakeLibrary(householdSounds = sounds).addModel("モデル01")
+            .update(1) { it.addSpeaker().changeClips(1) { List(5) { "voice" } }.copy(similarPhrases = listOf("phrase")) }
+        val trained = lib.applyCandidate(lib.profile(1).candidate(sampleModel()), 72)
+        val changed = trained.copy(householdSounds = sounds + "shared-d")
+        assertSame(trained.active, changed.active)
+        val stored = changed.json()
+        assertFalse(stored.getJSONArray("profiles").getJSONObject(0).has("householdSounds"))
+        val restored = WakeLibrary.parse(JSONObject(stored.toString()))
+        val data = restored.profile(1).trainingData(restored.householdSounds)
+        assertEquals("shared-d", data.getJSONArray("householdSounds").getString(3))
+        assertEquals("phrase", data.getJSONArray("similarPhrases").getString(0))
+        val cleared = restored.copy(householdSounds = emptyList())
+        assertFalse(cleared.canTrain(cleared.profile(1)))
+        assertSame(restored.active, cleared.active)
+        assertNotNull(cleared.active!!.model)
+        assertEquals(72, cleared.active!!.threshold)
+        val empty = WakeLibrary.parse(JSONObject(restored.removeModel(1).json().toString()))
+        assertTrue(empty.profiles.isEmpty())
+        assertEquals(changed.householdSounds, empty.householdSounds)
+        assertTrue(empty.addModel("モデル02").profile(2).similarPhrases.isEmpty())
     }
 
     @Test fun trainingSelectionAndDeletionAffectOnlyTheChosenModel() {
         fun enroll(profile: WakeProfile) = profile.addSpeaker()
             .changeClips(1) { List(5) { "voice-" + profile.number } }
-            .changeClips(null) { List(3) { "noise-" + profile.number } }
-        val one = WakeLibrary().addModel("モデル01").update(1, ::enroll)
+            .copy(similarPhrases = listOf("phrase-" + profile.number))
+        val one = WakeLibrary(householdSounds = listOf("a", "b", "c")).addModel("モデル01").update(1, ::enroll)
         val first = one.applyCandidate(one.profile(1).candidate(sampleModel()), 67)
         val both = first.addModel("モデル02").update(2, ::enroll)
         assertSame(first.active, both.active)
         assertThrows(IllegalArgumentException::class.java) { both.select(2) }
-        val data = both.profile(2).trainingData()
+        val data = both.profile(2).trainingData(both.householdSounds)
         assertEquals(2, data.getInt("modelNumber"))
         assertEquals("モデル02", data.getString("name"))
         assertEquals(1, data.getJSONArray("speakers").getJSONObject(0).getInt("number"))
         assertFalse(data.toString().contains("voice-1"))
-        assertFalse(data.toString().contains("noise-1"))
+        assertFalse(data.toString().contains("phrase-1"))
+        assertEquals("phrase-2", data.getJSONArray("similarPhrases").getString(0))
+        assertEquals(3, data.getJSONArray("householdSounds").length())
         assertFalse(data.toString().contains("家族A"))
         val transfer = sampleModel(2).put("name", "モデル02").put("aliases", JSONObject().put("1", "家族B"))
         val trained = both.applyCandidate(both.profile(2).candidate(transfer), 83)
@@ -90,6 +132,9 @@ class WakeLibraryTest {
         assertEquals(79, restored.active!!.threshold)
         assertEquals(67, restored.select(1).active!!.threshold)
         assertEquals("家族A", restored.profile(1).speakers.single().alias)
+        assertEquals(listOf("phrase-1"), restored.profile(1).similarPhrases)
+        assertEquals(listOf("phrase-2"), restored.profile(2).similarPhrases)
+        assertEquals(one.householdSounds, restored.householdSounds)
         assertEquals("ねえ、ひまり", restored.select(1).active!!.name)
         assertEquals("ミント", restored.removeModel(1).active!!.name)
         assertNull(restored.removeModel(2).active)

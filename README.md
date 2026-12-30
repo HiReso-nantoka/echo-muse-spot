@@ -119,12 +119,14 @@ If "Saved pairing data cannot be read" appears after an update, tap "Start re-pa
 “Hey Muse” is the default. In **Settings → Wake word**, tap the current name next to **Wake by voice**. You can keep a separate model for each family wake word and use one at a time. See the [Japanese guide](docs/custom-wake-word.md) for recording tips and data handling.
 
 1. Tap **Add model** to create “Model 01”, “Model 02”, and so on. Select an existing model to resume registration. Editing a model leaves the current wake word in use.
-2. Tap **Add member** for each person. Record the same phrase 5–8 times each, varying speed and distance. Under **Other sounds**, record at least three clips of similar phrases, conversation or household noise without the wake word.
-3. Tap **Train on PC**. Open the displayed HTTP address on a PC on the same trusted home subnet. Compare the codes, then tap **Allow** on the display. The local connection is unencrypted. The page receives only the selected model’s voice features, numbers and labels. No raw recordings are stored or transferred by the enrollment flow.
+2. Tap **Add member** for each person. Record the same phrase 5–8 times each, varying speed and distance. Under **Shared sounds**, record 3–20 four-second clips of household sounds without any wake words. Every model reuses these clips. Optionally record up to 20 four-second clips under **Similar phrases** for words that trigger just this model by mistake.
+3. Tap **Train on PC**. Open the displayed HTTP address on a PC on the same trusted home subnet. Compare the codes, then tap **Allow** on the display. The local connection is unencrypted. The page receives the shared sound features and the selected model’s voice and similar phrase features, numbers and labels. No raw recordings are stored or transferred by the enrollment flow.
 4. Optionally change the **Model name** or member aliases. A blank model name keeps its current value. Blank aliases use automatic labels such as “Member 01”. Train in the browser, review the scores, then select **Transfer to Echo Show**. No external training service or PC installation is needed.
 5. Test on the display. **Apply** becomes available after a successful test at the selected threshold and saves the name, aliases and training results together. **Discard** keeps the previous values.
 
-To switch, choose a trained model or **Hey Muse** and tap **Use selected**. Each model keeps its own sensitivity. **Delete model** removes the selected model and its registered samples after confirmation. Deleting the active model switches back to **Hey Muse**.
+To switch, choose a trained model or **Hey Muse** and tap **Use selected**. Each model keeps its own sensitivity. **Delete model** removes the selected model, its members and similar phrases after confirmation. Deleting the active model switches back to **Hey Muse**.
+
+Shared sounds remain available even after you delete all models. You can manage them under **Shared sounds** with **Hey Muse** selected. Changes take effect for each model the next time you train and apply it.
 
 The training server stops after transfer, when you leave the connection screen, or after five minutes without an approved connection or data exchange. To change the training examples, edit them on the display, retrain and apply the new model. Deleting a member does not erase the existing model. A wake word can also trigger for unregistered voices and should never be used to verify identity.
 
