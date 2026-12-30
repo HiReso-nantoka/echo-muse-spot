@@ -1580,9 +1580,11 @@ class MainActivity : Activity() {
         }
         chatButton.isEnabled = st.isPaired && st.chats != null
         wakeSwitch.isChecked = st.wakeWordEnabled
-        wakeName.text = getString(R.string.wake_choice, st.customWakeName ?: getString(R.string.wake_default))
-        wakeName.isEnabled = st.wakeWordEnabled
-        wakeName.alpha = if (st.wakeWordEnabled) 1f else 0.45f
+        wakeSwitch.isEnabled = !st.wakeDataError
+        wakeName.text = if (st.wakeDataError) getString(R.string.wake_data_error)
+            else getString(R.string.wake_choice, st.customWakeName ?: getString(R.string.wake_default))
+        wakeName.isEnabled = st.wakeWordEnabled || st.wakeDataError
+        wakeName.alpha = if (wakeName.isEnabled) 1f else 0.45f
         sensitivityRow.isEnabled = st.wakeWordEnabled
         sensitivityRow.alpha = if (st.wakeWordEnabled) 1f else 0.45f
         sensitivityValue.text = presets[st.wakeThreshold]?.takeIf { st.customWakeName == null }?.let { getString(it) }

@@ -1,8 +1,10 @@
 package jp.nuits.echomuse.wake
 
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 
@@ -12,6 +14,8 @@ internal const val MIN_HOUSEHOLD_SOUNDS = 3
 private fun JSONArray.strings() = List(length()) { getString(it) }
 
 internal data class Speaker(val number: Int, val alias: String = "", val clips: List<String> = emptyList())
+
+private fun numbered(number: Int, name: String) = "#${number.toString().padStart(2, '0')} · $name"
 
 internal data class Candidate(
     val modelNumber: Int,
@@ -31,6 +35,14 @@ internal data class WakeProfile(
     val threshold: Int = 85,
 ) {
     fun addSpeaker() = copy(nextMember = nextMember + 1, speakers = speakers + Speaker(nextMember))
+
+    fun memberLabel(member: Speaker, default: (Int) -> String): String {
+        fun label(s: Speaker) = s.alias.ifBlank { default(s.number) }
+        val name = label(member)
+        return if (speakers.any { it.number != member.number && label(it) == name }) {
+            numbered(member.number, name)
+        } else name
+    }
 
     fun changeClips(member: Int, update: (List<String>) -> List<String>) =
         copy(speakers = speakers.map { if (it.number == member) it.copy(clips = update(it.clips)) else it })
@@ -88,6 +100,10 @@ internal data class WakeLibrary(
     fun profile(number: Int) = profiles.first { it.number == number }
     val active get() = activeNumber?.let(::profile)
 
+    fun modelLabel(number: Int, standard: String, name: String = profile(number).name): String =
+        if (name == standard || profiles.any { it.number != number && it.name == name }) numbered(number, name)
+        else name
+
     fun canTrain(profile: WakeProfile) = householdSounds.size >= MIN_HOUSEHOLD_SOUNDS &&
         profile.speakers.isNotEmpty() && profile.speakers.all { it.clips.size >= MIN_SPEAKER_CLIPS }
 
@@ -130,26 +146,55 @@ internal data class WakeLibrary(
             return WakeLibrary(
                 json.getInt("nextModel"),
                 List(rows.length()) { WakeProfile.parse(rows.getJSONObject(it)) },
-                json.opt("activeNumber") as Int?,
+                if (json.has("activeNumber")) json.getInt("activeNumber") else null,
                 json.getJSONArray("householdSounds").strings(),
-            )
+            ).also { library ->
+                val profiles = library.profiles
+                require(profiles.map { it.number }.distinct().size == profiles.size)
+                require(library.nextModel > 0 && profiles.all { it.number in 1 until library.nextModel })
+                require(library.activeNumber == null || profiles.any { it.number == library.activeNumber && it.model != null })
+                for (profile in profiles) {
+                    require(profile.threshold in 5..99 && profile.nextMember > 0)
+                    require(profile.speakers.all { it.number in 1 until profile.nextMember })
+                    require(profile.speakers.map { it.number }.distinct().size == profile.speakers.size)
+                }
+            }
         }
     }
 }
 
 // Outside the gadget state directory. A transfer has no effect until Apply replaces this file.
 internal class WakeStore(private val file: File) {
-    @Volatile var library = if (file.isFile) WakeLibrary.parse(JSONObject(file.readText())) else WakeLibrary()
-        private set
+    // An unreadable file must never be treated as a new, writable library.
+    @Volatile private var loaded: WakeLibrary? = try {
+        if (Files.notExists(file.toPath())) WakeLibrary() else WakeLibrary.parse(JSONObject(file.readText()))
+    } catch (_: IOException) {
+        null
+    } catch (_: JSONException) {
+        null
+    } catch (_: IllegalArgumentException) {
+        null
+    }
+    val loadFailed get() = loaded == null
+    val library get() = checkNotNull(loaded)
 
     @Synchronized
     fun update(change: (WakeLibrary) -> WakeLibrary) {
-        val next = change(library)
+        write(change(library))
+    }
+
+    @Synchronized
+    fun resetUnreadable() {
+        check(loadFailed)
+        write(WakeLibrary())
+    }
+
+    private fun write(next: WakeLibrary) {
         val temp = File(file.parentFile, file.name + ".new")
         try {
             temp.writeText(next.json().toString())
             Files.move(temp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-            library = next
+            loaded = next
         } finally {
             temp.delete()
         }

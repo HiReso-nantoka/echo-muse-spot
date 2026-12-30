@@ -18,6 +18,7 @@ import android.widget.TextView
 import android.widget.Toast
 import jp.nuits.echomuse.R
 import jp.nuits.echomuse.service.EchoMuseRuntime
+import jp.nuits.echomuse.service.FamilyChecks
 import jp.nuits.echomuse.service.WakeTest
 import jp.nuits.echomuse.wake.Candidate
 import jp.nuits.echomuse.wake.LocalEndpoint
@@ -116,6 +117,7 @@ internal class FamilyWakePanel(context: Context, private val scope: CoroutineSco
             notice(R.string.tune_unavailable)
             return
         }
+        if (family.store.loadFailed) return recovery()
         editingNumber = library.activeNumber
         if (adjust && editingNumber != null) test(null) else list()
     }
@@ -143,7 +145,22 @@ internal class FamilyWakePanel(context: Context, private val scope: CoroutineSco
             .show()
     }
 
-    private fun save(change: (WakeLibrary) -> WakeLibrary, done: () -> Unit) {
+    private fun recovery() {
+        page(text(R.string.wake_manage), ::exit)
+        caption(text(R.string.wake_data_error), 30, 72, 102, 816, 68, mint)
+        caption(text(R.string.wake_data_help), 23, 72, 176, 816, 132)
+        button(text(R.string.dialog_cancel), 160, 356, 294, true, ::exit)
+        button(text(R.string.wake_reset), 506, 356, 294) {
+            confirm(text(R.string.wake_reset_confirm)) {
+                persist(family.store::resetUnreadable, ::exit)
+            }
+        }
+    }
+
+    private fun save(change: (WakeLibrary) -> WakeLibrary, done: () -> Unit) =
+        persist({ family.store.update(change) }, done)
+
+    private fun persist(write: () -> Unit, done: () -> Unit) {
         if (visibility != VISIBLE) return
         testUpdate = null
         back = {}
@@ -152,18 +169,20 @@ internal class FamilyWakePanel(context: Context, private val scope: CoroutineSco
         operation = scope.launch {
             try {
                 withContext(Dispatchers.IO) {
-                    family.store.update(change)
+                    write()
                     runtime.refreshFamilySettings()
                 }
                 done()
             } catch (_: IOException) {
                 notice(R.string.wake_save_failed)
-                list()
+                if (family.store.loadFailed) recovery() else list()
             }
         }
     }
 
-    private fun Speaker.label() = alias.ifBlank { text(R.string.wake_member, number) }
+    private fun Speaker.label() = editingProfile.memberLabel(this) { text(R.string.wake_member, it) }
+    private fun WakeProfile.label(displayName: String = name) =
+        library.modelLabel(number, text(R.string.wake_default), displayName)
 
     private fun saveProfile(change: (WakeProfile) -> WakeProfile, done: () -> Unit) {
         val number = checkNotNull(editingNumber)
@@ -219,7 +238,7 @@ internal class FamilyWakePanel(context: Context, private val scope: CoroutineSco
             if (data != null) saveProfile(WakeProfile::addSpeaker) { samples(Samples.Member(data.nextMember)) }
         }.enable(data != null)
 
-        caption(text(R.string.wake_current, all.active?.name ?: standard), 21, 30, 81, 342, 46, mint, true)
+        caption(text(R.string.wake_current, all.active?.label() ?: standard), 21, 30, 81, 342, 46, mint, true)
         val index = all.profiles.indexOfFirst { it.number == selected } + 1
         val models = rows(24, 134, 350, 171, index)
         models.row(standard, "", selected == null) {
@@ -228,7 +247,7 @@ internal class FamilyWakePanel(context: Context, private val scope: CoroutineSco
         }
         for (profile in all.profiles) {
             val detail = if (profile.model == null) text(R.string.wake_untrained) else ""
-            models.row(profile.name, detail, selected == profile.number) {
+            models.row(profile.label(), detail, selected == profile.number) {
                 editingNumber = profile.number
                 list()
             }
@@ -241,7 +260,7 @@ internal class FamilyWakePanel(context: Context, private val scope: CoroutineSco
             if (data != null) {
                 val message = if (selected == all.activeNumber) R.string.wake_remove_active_confirm
                     else R.string.wake_remove_model_confirm
-                confirm(text(message, data.name)) {
+                confirm(text(message, data.label())) {
                     save({ it.removeModel(data.number) }) {
                         editingNumber = library.activeNumber
                         list()
@@ -260,7 +279,7 @@ internal class FamilyWakePanel(context: Context, private val scope: CoroutineSco
         }
         val members = rows(400, 84, 536, 230)
         if (data.speakers.isEmpty()) {
-            caption(text(R.string.wake_register, data.name), 26, 400, 124, 536, 60, mint)
+            caption(text(R.string.wake_register, data.label()), 26, 400, 124, 536, 60, mint)
             caption(text(R.string.wake_empty), 20, 400, 182, 536, 78, muted)
         }
         for (member in data.speakers) {
@@ -297,7 +316,7 @@ internal class FamilyWakePanel(context: Context, private val scope: CoroutineSco
         val member = target is Samples.Member
         val shared = target == Samples.Household
         val goal = target.goal
-        page(if (shared) name else "$name  ·  ${editingProfile.name}", ::list)
+        page(if (shared) name else "$name  ·  ${editingProfile.label()}", ::list)
         val remove = if (member) R.string.wake_remove_member else R.string.wake_clear
         button(text(remove), 700, 12, 236) {
             val message = if (shared) text(R.string.wake_clear_sounds_confirm) else text(R.string.wake_remove_confirm, name)
@@ -383,7 +402,7 @@ internal class FamilyWakePanel(context: Context, private val scope: CoroutineSco
             post { if (server === listener) handle(event) }
         }
         server = listener
-        page(text(R.string.wake_connect, profile.name), ::list)
+        page(text(R.string.wake_connect, profile.label()), ::list)
         scope.launch {
             try {
                 listener.serve()
@@ -397,7 +416,7 @@ internal class FamilyWakePanel(context: Context, private val scope: CoroutineSco
     }
 
     private fun handle(event: TrainingEvent) {
-        page(text(R.string.wake_connect, editingProfile.name), ::list)
+        page(text(R.string.wake_connect, editingProfile.label()), ::list)
         when (event) {
             is TrainingEvent.Listening -> {
                 caption(text(R.string.wake_open), 23, 48, 104, 864, 64)
@@ -434,58 +453,84 @@ internal class FamilyWakePanel(context: Context, private val scope: CoroutineSco
         val profile = editingProfile
         val model = candidate?.model ?: profile.model ?: return exit()
         val preview = candidate != null
-        var cutoff = if (preview) model.threshold else profile.threshold
+        var checks = FamilyChecks(if (preview) model.threshold else profile.threshold)
         val cancel = if (preview) ::list else ::exit
         page(text(if (preview) R.string.wake_preview else R.string.settings_row_sensitivity), cancel)
         family.trial = model
-        caption(candidate?.name ?: profile.name, 27, 32, 88, 414, 60, mint)
-        val status = caption("", 23, 32, 153, 414, 70)
-        val hint = if (preview) R.string.wake_preview_prompt else R.string.wake_custom_help
-        val info = caption(text(hint), 19, 54, 218, 370, 112, muted)
+        caption(profile.label(candidate?.name ?: profile.name), 26, 32, 83, 414, 54, mint)
+        val call = button(text(R.string.wake_call_test), 32, 148, 250, true) {
+            runtime.startWakeTest(checks.threshold, WakeTest.Kind.CALL)
+        }
+        val other = button(text(R.string.wake_other_test), 32, 220, 250) {
+            runtime.startWakeTest(checks.threshold, WakeTest.Kind.OTHER)
+        }
+        val callStatus = caption("", 19, 285, 148, 170, 56)
+        val otherStatus = caption("", 19, 285, 220, 170, 56)
+        val info = caption("", 19, 32, 283, 422, 95, muted)
         val chart = WakeScoreChart(context)
         put(chart, 486, 116, 424, 132)
         val score = caption("", 19, 466, 248, 464, 46, muted)
         caption(text(R.string.tune_threshold), 20, 458, 303, 190, 56)
         val value = caption("", 24, 715, 302, 108, 56, mint)
         fun adjust(delta: Int) {
-            cutoff = (cutoff + delta).coerceIn(5, 99)
-            render(runtime.state.value.wakeTest)
+            checks = FamilyChecks((checks.threshold + delta).coerceIn(5, 99))
+            runtime.clearWakeMeasurement()
+            render(null)
         }
         val minus = button("−", 652, 302, 62) { adjust(-1) }
         val plus = button("+", 824, 302, 62) { adjust(1) }
         minus.contentDescription = text(R.string.tune_decrease)
         plus.contentDescription = text(R.string.tune_increase)
-        val run = button(text(R.string.tune_start), 302, 389, 356, true) { runtime.startWakeTest(cutoff) }
+        caption(text(R.string.wake_test_duration), 18, 280, 389, 390, 56, muted)
         button(text(if (preview) R.string.wake_discard else R.string.dialog_cancel), 40, 389, 238, click = cancel)
         val apply = button(text(if (preview) R.string.wake_apply else R.string.tune_save), 682, 389, 238, true) {
+            val cutoff = checks.threshold
             if (candidate != null) save({ it.applyCandidate(candidate, cutoff) }, ::exit)
             else saveProfile({ it.copy(threshold = cutoff) }, ::exit)
         }
         testUpdate = { trial ->
+            val cutoff = checks.threshold
+            checks.record(trial)
             val busy = trial?.running == true
-            info.setText(when {
-                trial?.failed == true -> R.string.tune_failed_hint
-                trial?.detected == true && trial.threshold == cutoff && preview -> R.string.wake_confirm_apply
-                trial?.detected == false && !busy -> R.string.wake_custom_help
-                else -> hint
-            })
-            status.text = when {
-                busy -> text(R.string.wake_testing)
-                trial == null -> text(R.string.tune_ready)
-                trial.failed -> text(R.string.tune_failed)
-                trial.threshold != cutoff -> text(R.string.tune_changed)
-                trial.detected -> text(R.string.tune_hit)
-                else -> text(R.string.tune_miss)
+            fun status(view: TextView, kind: WakeTest.Kind, result: WakeTest?) {
+                val running = busy && trial?.kind == kind
+                val ok = result?.passed == true
+                view.setText(when {
+                    running -> R.string.tune_testing
+                    result == null -> R.string.wake_untested
+                    result.failed -> R.string.wake_interrupted
+                    ok -> R.string.wake_passed
+                    result.detected -> R.string.wake_false_hit
+                    else -> R.string.wake_missed
+                })
+                view.setTextColor(when {
+                    running || result == null -> muted
+                    ok -> mint
+                    else -> 0xFFFFCF87.toInt()
+                })
             }
+            status(callStatus, WakeTest.Kind.CALL, checks.call)
+            status(otherStatus, WakeTest.Kind.OTHER, checks.other)
+            info.setText(when {
+                busy && trial?.kind == WakeTest.Kind.OTHER -> R.string.wake_testing_other
+                busy -> R.string.wake_testing
+                trial?.failed == true -> R.string.tune_failed_hint
+                checks.other?.detected == true -> R.string.wake_false_hit_help
+                checks.call?.detected == false -> R.string.wake_custom_help
+                checks.passed && preview -> R.string.wake_confirm_apply
+                checks.passed -> R.string.wake_adjust_done
+                checks.call != null -> R.string.wake_testing_other
+                else -> R.string.wake_preview_prompt
+            })
             score.text = text(R.string.wake_decision,
                 trial?.takeUnless { busy || it.failed }?.let { String.format(Locale.ROOT, "%.3f", it.peakMean) } ?: "—")
             chart.show(trial?.means.orEmpty(), trial?.threshold ?: cutoff)
             value.text = String.format(Locale.ROOT, "%.2f", cutoff / 100f)
             minus.enable(!busy && cutoff > 5)
             plus.enable(!busy && cutoff < 99)
-            run.enable(!busy)
-            run.setText(if (trial == null) R.string.tune_start else if (busy) R.string.tune_testing else R.string.tune_retry)
-            apply.enable(!busy && (!preview || trial?.detected == true && trial.threshold == cutoff && !trial.failed))
+            call.enable(!busy)
+            other.enable(!busy)
+            apply.enable(!busy && checks.passed)
         }
         render(null)
     }

@@ -277,10 +277,9 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                     ctx.assets.open("wake/$name").use { it.readBytes() }
                 }
                 appContext = ctx
-                val threshold = ctx.getSharedPreferences("wake", Context.MODE_PRIVATE)
-                    .getInt("threshold", WakeTest.DEFAULT)
-                val active = familyWake.store.library.active
-                _state.update { it.copy(wakeThreshold = active?.threshold ?: threshold, customWakeName = active?.name) }
+                if (familyWake.store.loadFailed) {
+                    _state.update { it.copy(wakeDataError = true, wakeWordEnabled = false) }
+                } else refreshFamilySettings()
                 val dir = File(ctx.filesDir, "musegadget")
                 storeDir = dir
                 store = GadgetStateStore(dir)
@@ -452,6 +451,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
     }
 
     fun setWakeWordEnabled(enabled: Boolean) {
+        if (_state.value.wakeDataError) return
         if (enabled) pendingEndCalls.resumeListening()
         val stop = synchronized(callLock) {
             _state.update {
@@ -467,7 +467,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
 
     fun beginWakeTuning(): Boolean = synchronized(callLock) {
         val state = _state.value
-        if (isCallActive || !state.wakeWordEnabled || state.effectiveStage != ScreenStage.STANDBY) {
+        if (isCallActive || (!state.wakeWordEnabled && !state.wakeDataError) || state.effectiveStage != ScreenStage.STANDBY) {
             return false
         }
         _state.update { it.copy(wakeTuning = true, wakeTest = null, wakeListeningActive = false) }
@@ -475,8 +475,8 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         true
     }
 
-    fun startWakeTest(threshold: Int) {
-        val request = WakeTest(threshold)
+    fun startWakeTest(threshold: Int, kind: WakeTest.Kind = WakeTest.Kind.STANDARD) {
+        val request = WakeTest(threshold, kind = kind)
         synchronized(callLock) {
             if (!_state.value.wakeTuning || _state.value.wakeTest?.running == true) return
             _state.update { it.copy(wakeTest = request) }
@@ -503,11 +503,14 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
     }
 
     internal fun refreshFamilySettings() {
-        val active = familyWake.store.library.active
+        val library = familyWake.store.library
+        val active = library.active
+        val label = active?.let { library.modelLabel(it.number, appContext!!.getString(R.string.wake_default)) }
         val cutoff = active?.threshold ?:
             appContext!!.getSharedPreferences("wake", Context.MODE_PRIVATE).getInt("threshold", WakeTest.DEFAULT)
         synchronized(callLock) {
-            _state.update { it.copy(customWakeName = active?.name, wakeThreshold = cutoff) }
+            _state.update { it.copy(customWakeName = label, wakeThreshold = cutoff,
+                wakeWordEnabled = it.wakeWordEnabled || it.wakeDataError, wakeDataError = false) }
             wakeCalls.reset()
         }
     }
@@ -515,8 +518,12 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
     internal fun clearFamilyTest() {
         familyWake.trial = null
         familyWake.recording.getAndSet(null)?.result?.cancel()
-        _state.update { it.copy(wakeTest = null) }
+        clearWakeMeasurement()
         wakeCalls.reset()
+    }
+
+    internal fun clearWakeMeasurement() {
+        _state.update { it.copy(wakeTest = null) }
     }
 
     fun toggleNightDim() {

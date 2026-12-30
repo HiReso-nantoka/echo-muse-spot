@@ -38,7 +38,8 @@ test('exports a fixed-size classifier and holds out entire recordings', async ()
   const negative = clip(50, 1)
   const speakers = [{clips: Array(5).fill(positive)}, {clips: Array(6).fill(positive)}]
   const householdSounds = Array(3).fill(negative)
-  const {model, hits, miss} = await train(speakers, householdSounds, [])
+  const {model, hits, miss, similar} = await train(speakers, householdSounds, [])
+  assert.equal(similar, null)
   assert.equal(model.version, 1)
   assert.equal(model.extractor, 'oww-0.5.1-24k-v1')
   assert.equal(hits.length, 2)
@@ -63,9 +64,20 @@ test('uses every model-specific phrase and holds out only the third household so
   const speakers = [{clips: Array(5).fill(clip(18, 0))}]
   const shared = [1, 3, 4, 5].map(c => clip(50, c))
   const phrases = [6, 7, 8].map(c => clip(50, c))
-  const {model} = await train(speakers, shared, phrases)
+  const {model, similar} = await train(speakers, shared, phrases)
+  assert.ok(Number.isFinite(similar) && similar <= model.threshold / 100)
   // Each recording has its own channel. The mean covers exactly the training recordings.
   const center = Buffer.from(model.center, 'base64')
   assert.equal(center.readFloatLE(4 * 4), 0)
   for (const c of [1, 3, 5, 6, 7, 8]) assert.ok(center.readFloatLE(c * 4) > 0)
+})
+
+test('reports a similar phrase that still triggers even when the held-out sound does not', async () => {
+  const speakers = [{clips: Array(5).fill(clip(18, 0))}]
+  const shared = Array(3).fill(clip(50, 1))
+  const phrases = [clip(50, 2), clip(50, 0), clip(50, 3)]
+  const {similar, hits, miss, model} = await train(speakers, shared, phrases)
+  assert.equal(similar, hits[0])
+  assert.ok(similar > model.threshold / 100)
+  assert.ok(miss <= model.threshold / 100)
 })

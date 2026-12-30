@@ -130,14 +130,24 @@ function review(data) {
     row.append(label, value)
     $('results').append(row)
   }
-  library.speakers.forEach((speaker, i) => {
+  const labels = library.speakers.map(speaker => {
     const alias = $('alias-' + speaker.number).value.trim()
     model.aliases[speaker.number] = alias
-    result(alias || member(speaker), data.hits[i], true)
+    return alias || member(speaker)
+  })
+  labels.forEach((label, i) => {
+    const duplicate = labels.indexOf(label) !== labels.lastIndexOf(label)
+    result(duplicate ? member(library.speakers[i]) + ' · ' + label : label, data.hits[i], true)
   })
   result(t('共通の生活音', 'Shared household sound'), data.miss, false)
+  if (data.similar !== null) {
+    result(t('似た言葉（学習に使用・最大値）', 'Similar phrases (training clips, peak)'), data.similar, false)
+  }
   $('details').textContent = t('各メンバーの5件目と、共通の生活音の3件目を学習から外して判定しました。検知ライン ',
     'Clip 5 per person and shared household sound 3 were held out for evaluation. Threshold ') + (model.threshold / 100).toFixed(2)
+  $('details').textContent += data.similar === null
+    ? t('。似た言葉は未確認です。端末で誤検知を試してください。', '. Similar phrases were not tested. Check for false triggers on the device.')
+    : t('。似た言葉は学習に使った録音での結果です。端末でも別の言葉を試してください。', '. Similar phrases were also used for training. Try other phrases on the device.')
   $('warning').hidden = !warn
   show('review', 2)
 }

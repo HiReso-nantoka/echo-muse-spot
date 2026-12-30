@@ -1,5 +1,9 @@
 <resources>
     <string name="wake_manage">Wake word</string>
+    <string name="wake_data_error">Cannot load wake words</string>
+    <string name="wake_data_help">Voice activation is paused because the wake word data could not be read.\nYour data will be kept unless you confirm a reset.</string>
+    <string name="wake_reset">Reset wake words</string>
+    <string name="wake_reset_confirm">Delete all custom models, members, similar phrases and shared sounds, then resume listening for Hey Muse? This cannot be undone.</string>
     <string name="wake_default">Hey Muse</string>
     <string name="wake_current">In use · %1$s</string>
     <string name="wake_none">Set up a family wake word</string>
@@ -44,7 +48,7 @@
     <string name="wake_undo">Undo last clip</string>
     <string name="wake_clear">Clear clips</string>
     <string name="wake_finish">Back to list</string>
-    <string name="wake_stopped">Could not record. Check the microphone and speak up.</string>
+    <string name="wake_stopped">Could not record. Check the microphone and say the phrase once in a quiet room.</string>
     <string name="wake_save_failed">Could not save. Check available device storage.</string>
     <string name="wake_connect">Connect to a PC · %1$s</string>
     <string name="wake_wifi">Connect to Wi-Fi and try again.</string>
@@ -60,10 +64,21 @@
     <string name="wake_wait">Train and transfer from the PC within 5 minutes. Keep this screen open until the transfer finishes.</string>
     <string name="wake_close">End connection</string>
     <string name="wake_preview">Test new wake word</string>
-    <string name="wake_preview_prompt">Start a test and say the wake word. A successful test enables Apply.</string>
+    <string name="wake_preview_prompt">Test the wake word and other sounds separately. Both tests must pass to save.</string>
+    <string name="wake_call_test">Test wake word</string>
+    <string name="wake_other_test">Test false triggers</string>
+    <string name="wake_untested">Not tested</string>
+    <string name="wake_interrupted">Interrupted</string>
+    <string name="wake_passed">Passed</string>
+    <string name="wake_false_hit">False trigger</string>
+    <string name="wake_missed">Missed</string>
+    <string name="wake_test_duration">3 seconds each · No calls</string>
+    <string name="wake_testing_other">For the false trigger test, say a similar phrase or make a household sound.</string>
+    <string name="wake_false_hit_help">Raise the threshold and retest, or add the phrase to Similar phrases and retrain.</string>
+    <string name="wake_adjust_done">Both tests passed. Tap Save to update sensitivity.</string>
     <string name="wake_discard">Discard</string>
     <string name="wake_apply">Apply</string>
     <string name="wake_testing">Say your recorded wake word</string>
     <string name="wake_decision">Lower of two scores · %1$s</string>
-    <string name="wake_custom_help">Lower values increase sensitivity. Tests never start calls.</string>
+    <string name="wake_custom_help">Try the wake word again, or lower the threshold slightly and repeat both tests.</string>
 </resources>

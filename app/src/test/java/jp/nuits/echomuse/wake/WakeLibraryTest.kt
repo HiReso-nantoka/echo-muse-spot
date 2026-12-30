@@ -20,6 +20,61 @@ internal fun sampleModel(number: Int = 1) = JSONObject().put("modelNumber", numb
     .put("aliases", JSONObject().put("1", "家族A"))
 
 class WakeLibraryTest {
+    @Test fun unreadableDataIsProtectedUntilExplicitReset() {
+        val dir = createTempDirectory().toFile()
+        val file = File(dir, "wake.json")
+        val empty = WakeLibrary().json()
+        for (data in listOf("{", "{}", empty.put("activeNumber", 99).toString(),
+            WakeLibrary().addModel("A").json().put("activeNumber", 1).toString(),
+            WakeLibrary().json().put("extractor", "invalid").toString())) {
+            file.writeText(data)
+            val broken = WakeStore(file)
+            assertTrue(broken.loadFailed)
+            assertThrows(IllegalStateException::class.java) { broken.update { WakeLibrary() } }
+            assertEquals(data, file.readText())
+            broken.resetUnreadable()
+            assertFalse(broken.loadFailed)
+            assertEquals(WakeLibrary(), WakeStore(file).library)
+            assertThrows(IllegalStateException::class.java) { broken.resetUnreadable() }
+        }
+        file.delete()
+        dir.delete()
+    }
+
+    @Test fun duplicateNamesAreNumberedOnlyForDisplay() {
+        val library = WakeLibrary().addModel("Hey Muse").addModel("A").addModel("A").addModel("B")
+        assertEquals(listOf("#01 · Hey Muse", "#02 · A", "#03 · A", "B"),
+            library.profiles.map { library.modelLabel(it.number, "Hey Muse") })
+        assertEquals("#04 · A", library.modelLabel(4, "Hey Muse", "A"))
+        assertEquals("A", library.removeModel(2).modelLabel(3, "Hey Muse"))
+        val model = WakeProfile(1, "A", speakers = listOf(
+            Speaker(1, "家族"), Speaker(2, "家族"), Speaker(3, "メンバー04"), Speaker(4), Speaker(5)))
+        assertEquals(listOf("#01 · 家族", "#02 · 家族", "#03 · メンバー04", "#04 · メンバー04", "メンバー05"),
+            model.speakers.map { s -> model.memberLabel(s) { "メンバー0$it" } })
+        assertEquals("家族", model.speakers.first().alias)
+    }
+
+    @Test fun speechNeedsOneSustainedGroupAndCanIncludeShortPauses() = runBlocking {
+        fun record(active: List<Int>, noise: List<Int> = emptyList()): Enrollment {
+            val speech = Enrollment(false)
+            repeat(38) { i ->
+                speech.append(FloatArray(96) { i.toFloat() }, when (i) {
+                    in active -> 5000f
+                    in noise -> 9_000_000f
+                    else -> 100f
+                })
+            }
+            return speech
+        }
+        val voice = listOf(9, 10, 11, 14, 15, 16)
+        assertEquals(record(voice).result.await(), record(voice, listOf(33, 34)).result.await())
+        assertEquals(19f, record(voice).result.await().floats(18 * 96).last(), 0f)
+        val paused = (4..8).toList() + (17..22).toList()
+        assertEquals(25f, record(paused, listOf(36)).result.await().floats(18 * 96).last(), 0f)
+        assertTrue(record(voice + listOf(30, 31, 32)).result.isCancelled)
+        assertTrue(record(listOf(5, 15, 25)).result.isCancelled)
+    }
+
     @Test fun deletionDoesNotReuseNumbersAndPartialRegistrationSurvivesRestart() {
         val dir = createTempDirectory().toFile()
         val file = File(dir, "wake.json")

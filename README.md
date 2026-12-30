@@ -122,11 +122,15 @@ If "Saved pairing data cannot be read" appears after an update, tap "Start re-pa
 2. Tap **Add member** for each person. Record the same phrase 5–8 times each, varying speed and distance. Under **Shared sounds**, record 3–20 four-second clips of household sounds without any wake words. Every model reuses these clips. Optionally record up to 20 four-second clips under **Similar phrases** for words that trigger just this model by mistake.
 3. Tap **Train on PC**. Open the displayed HTTP address on a PC on the same trusted home subnet. Compare the codes, then tap **Allow** on the display. The local connection is unencrypted. The page receives the shared sound features and the selected model’s voice and similar phrase features, numbers and labels. No raw recordings are stored or transferred by the enrollment flow.
 4. Optionally change the **Model name** or member aliases. A blank model name keeps its current value. Blank aliases use automatic labels such as “Member 01”. Train in the browser, review the scores, then select **Transfer to Echo Show**. No external training service or PC installation is needed.
-5. Test on the display. **Apply** becomes available after a successful test at the selected threshold and saves the name, aliases and training results together. **Discard** keeps the previous values.
+5. On the display, tap **Test wake word** and say the recorded phrase. Then tap **Test false triggers** and try a different phrase or a household sound. You can run the tests in either order. **Apply** becomes available when the wake word is detected and the other sound is ignored at the same threshold. **Discard** keeps the previous values.
+
+The browser reports the highest response to any similar phrase used for training. Check for false triggers on the device even when no similar phrases were recorded. If two models or members have the same name, the display adds their registration numbers to distinguish them.
 
 To switch, choose a trained model or **Hey Muse** and tap **Use selected**. Each model keeps its own sensitivity. **Delete model** removes the selected model, its members and similar phrases after confirmation. Deleting the active model switches back to **Hey Muse**.
 
 Shared sounds remain available even after you delete all models. You can manage them under **Shared sounds** with **Hey Muse** selected. Changes take effect for each model the next time you train and apply it.
+
+If the saved data cannot be read, voice activation pauses. Tap **Cannot load wake words** in Settings. Cancel to keep the data. Confirming **Reset wake words** permanently deletes all custom models, member samples, similar phrases and shared sounds, then resumes listening for **Hey Muse**.
 
 The training server stops after transfer, when you leave the connection screen, or after five minutes without an approved connection or data exchange. To change the training examples, edit them on the display, retrain and apply the new model. Deleting a member does not erase the existing model. A wake word can also trigger for unregistered voices and should never be used to verify identity.
 
@@ -144,7 +148,7 @@ The local name is used only on this device and is separate from the title in Mus
 
 Voice and tap activation use the same silence timer. To pick up quiet speech after the wake word as well, the app does not use the SDK's separate 5-second false-wake check. If there is no speech or response, the call ends about 7 seconds after connecting.
 
-In **Settings → Wake word → Adjust sensitivity**, start a three-second test and say the active phrase once. The device keeps the audio local and pauses wake calls while this screen is open. “Hey Muse” uses the highest eligible five-inference average. A custom phrase requires two consecutive scores above the threshold. Lowering the threshold makes detection easier and may cause accidental calls. Retest after adjusting, then save to keep the setting across restarts or go back to discard it.
+In **Settings → Wake word → Adjust sensitivity**, start a three-second test and say the active phrase once. The device keeps the audio local and pauses wake calls while this screen is open. “Hey Muse” uses the highest eligible five-inference average. A custom phrase requires two consecutive scores above the threshold. Lowering the threshold makes detection easier and may cause accidental calls. Changing the threshold for a custom model clears both test results. Pass both tests again to save, or go back to discard the change.
 
 You can view the 48 most recent diagnostic entries from a PC connected over USB. They are held in the app's memory and disappear when the process ends. Times are in UTC.
 

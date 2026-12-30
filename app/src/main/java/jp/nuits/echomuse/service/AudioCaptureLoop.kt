@@ -106,7 +106,7 @@ internal class AudioCaptureLoop(
                             enrollment = enrollmentRequest
                             // Between samples keep the loaded networks idle. Reset on the next
                             // recording, test or return to standby, without reloading for every clip.
-                            if (!curState.wakeTuning || request != null || enrollment != null) {
+                            if (!curState.wakeDataError && (!curState.wakeTuning || request != null || enrollment != null)) {
                                 val model = family.trial?.takeIf { request != null } ?: family.store.library.active?.model
                                 val threshold = (request?.threshold ?: curState.wakeThreshold) / 100f
                                 detector.select(model, threshold, enrollment != null)
@@ -116,7 +116,7 @@ internal class AudioCaptureLoop(
                         }
 
                         val inCooldown = nowElapsed < curState.postHangupGuardUntilElapsedMs
-                        val shouldDetect = !curState.wakeTuning && !callActive && canListen() &&
+                        val shouldDetect = !curState.wakeDataError && !curState.wakeTuning && !callActive && canListen() &&
                             !inCooldown &&
                             curState.wakeWordEnabled &&
                             curState.suspendedVmId == null &&

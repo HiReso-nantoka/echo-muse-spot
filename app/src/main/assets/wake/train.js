@@ -84,7 +84,7 @@ async function train({speakers, householdSounds, similarPhrases, extractor}) {
 
   function score(clip) {
     const rows = windows(clip)
-    const outputs = model.predict(tf.tensor2d(rows.map(normalize), [rows.length, width])).dataSync()
+    const outputs = tf.tidy(() => model.predict(tf.tensor2d(rows.map(normalize), [rows.length, width])).dataSync())
     const scores = rows.map((row, index) => {
       const similarity = unit(scaled(row)).reduce((sum, v, i) => sum + v * reference[i], 0)
       return Math.min(outputs[index], Math.max(0, similarity) ** 4)
@@ -95,7 +95,12 @@ async function train({speakers, householdSounds, similarPhrases, extractor}) {
   }
   const hits = speakers.map(s => score(s.clips[4]))
   const miss = score(householdSounds[2])
-  if (![...hits, miss].every(Number.isFinite)) throw new Error('Invalid evaluation')
+  // These clips were used for training. Report the strongest response separately
+  // from the held-out sound so the browser can flag a known false trigger.
+  const similar = similarPhrases.length ? Math.max(...similarPhrases.map(score)) : null
+  if (![...hits, miss].every(Number.isFinite) || (similar !== null && !Number.isFinite(similar))) {
+    throw new Error('Invalid evaluation')
+  }
   // Leave some headroom below the lower quartile of family scores. Keep the
   // threshold above the held-out background score whenever possible.
   const sorted = [...hits].sort((a, b) => a - b)
@@ -107,7 +112,7 @@ async function train({speakers, householdSounds, similarPhrases, extractor}) {
   const [w1, b1, w2, b2] = model.getWeights().map(t => pack(t.dataSync()))
   self.postMessage({
     model: {version: 1, extractor, threshold, center: pack(mean), scale: pack(scale), reference: pack(reference), w1, b1, w2, b2},
-    hits, miss
+    hits, miss, similar
   })
 }
 

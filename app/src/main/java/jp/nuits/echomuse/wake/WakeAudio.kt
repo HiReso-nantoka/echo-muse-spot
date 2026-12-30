@@ -22,10 +22,12 @@ internal class FamilyWake(val store: WakeStore, val load: (String) -> ByteArray)
     }
 }
 
+internal const val CALL_STEPS = 38
+
 /** Single-use recording. Only features leave the audio thread. */
 internal class Enrollment(private val negative: Boolean, private val onStart: () -> Unit = {}) {
     val result = CompletableDeferred<String>()
-    private val power = FloatArray(if (negative) 50 else 38)
+    private val power = FloatArray(if (negative) 50 else CALL_STEPS)
     private val features = FloatArray(power.size * CHANNELS)
     private var size = 0
 
@@ -40,17 +42,37 @@ internal class Enrollment(private val negative: Boolean, private val onStart: ()
             result.complete(features.packed())
             return
         }
-        // Three overlapping training windows around the end of the utterance.
-        // Estimate the room floor from quiet blocks, so steady fan noise does
-        // not extend the utterance to the end of the three-second capture.
-        val floor = power.sortedArray()[power.size / 10]
-        val gate = maxOf(20f * 20f, floor * 4, power.max() * 0.012f)
-        if (power.count { it > gate } < 3) {
-            result.completeExceptionally(IllegalArgumentException("No speech"))
+        val last = speechEnd()
+        if (last == null) {
+            result.completeExceptionally(IllegalArgumentException("Expected one utterance"))
             return
         }
-        val end = (power.indexOfLast { it > gate } + 4).coerceIn(STEPS + 2, size)
+        val end = (last + 4).coerceIn(STEPS + 2, size)
         result.complete(features.copyOfRange((end - STEPS - 2) * CHANNELS, end * CHANNELS).packed())
+    }
+
+    // An impact can straddle a block boundary. Require three active blocks
+    // close together before letting a new group extend the speech endpoint.
+    private fun speechEnd(): Int? {
+        val sorted = power.sortedArray()
+        val gate = maxOf(400f, sorted[size / 10] * 4, sorted[size - 3] * 0.012f)
+        var last = -1
+        var start = 0
+        var count = 0
+        var end: Int? = null
+        for (i in power.indices) {
+            if (power[i] <= gate) continue
+            if (last == -1 || i - last > 3) {
+                count = 0
+                start = i
+            }
+            last = i
+            if (++count < 3) continue
+            // Allow a pause of up to 640 ms between words, e.g. ねえ、ひまり.
+            if (end != null && start - end - 1 > 8) return null
+            end = i
+        }
+        return end
     }
 }
 

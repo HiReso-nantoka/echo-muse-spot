@@ -1,5 +1,6 @@
 package jp.nuits.echomuse.wake
 
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.File
@@ -9,6 +10,26 @@ import kotlin.math.sin
 internal fun hostFeatures() = SpeechFeatures { File("build/generated/wakeAssets/wake", it).readBytes() }
 
 class SpeechFeaturesTest {
+    @Test fun isolatedNoiseAtTheEndCannotReplaceTheUtterance() = runBlocking {
+        hostFeatures().use { pipeline ->
+            fun record(voice: Boolean, click: Boolean): Enrollment {
+                val pcm = ShortArray(1920 * 38)
+                if (voice) for (i in 4 * 1920 until 10 * 1920) {
+                    pcm[i] = (5000 * sin(i * .071) + 4000 * sin(i * .040)).toInt().toShort()
+                }
+                if (click) for (i in 36 * 1920 until 36 * 1920 + 600) {
+                    pcm[i] = (5000 * sin(i * .3)).toInt().toShort()
+                }
+                val request = Enrollment(false)
+                pipeline.reset()
+                pipeline.feed(pcm, pcm.size, request::append)
+                return request
+            }
+            assertTrue(record(false, true).result.isCancelled)
+            assertEquals(record(true, false).result.await(), record(true, true).result.await())
+        }
+    }
+
     @Test fun chunksGiveSameSpeechFeaturesAfterReset() {
         val audio = ShortArray(24_000 * 2) { (9000 * sin(0.13 * it)).toInt().toShort() }
         hostFeatures().use { pipeline ->

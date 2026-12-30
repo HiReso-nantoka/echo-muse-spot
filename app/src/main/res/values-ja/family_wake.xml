@@ -1,5 +1,9 @@
 <resources>
     <string name="wake_manage">ウェイクワード</string>
+    <string name="wake_data_error">登録データ読込エラー</string>
+    <string name="wake_data_help">ウェイクワードのデータを読み込めないため、\n声での呼び出しを停止しました。\n初期化するまで登録データはそのまま残ります。</string>
+    <string name="wake_reset">登録データを初期化</string>
+    <string name="wake_reset_confirm">すべてのカスタムモデル、メンバーの登録データ、似た言葉、共通の生活音を削除し、Hey Muse での呼び出しを再開します。元に戻せません。削除しますか？</string>
     <string name="wake_default">Hey Muse</string>
     <string name="wake_current">使用中　%1$s</string>
     <string name="wake_none">家族の声で呼び出すには</string>
@@ -44,7 +48,7 @@
     <string name="wake_undo">最後の1件を削除</string>
     <string name="wake_clear">すべて消す</string>
     <string name="wake_finish">一覧に戻る</string>
-    <string name="wake_stopped">録音できませんでした。マイクや声の大きさを確認してください。</string>
+    <string name="wake_stopped">録音できませんでした。マイクを確認し、静かな場所で1回だけ話してください。</string>
     <string name="wake_save_failed">保存できませんでした。端末の空き容量を確認してください。</string>
     <string name="wake_connect">PCと接続　%1$s</string>
     <string name="wake_wifi">Wi-Fi に接続してからもう一度お試しください。</string>
@@ -60,10 +64,21 @@
     <string name="wake_wait">PCで学習し、5分以内に結果を転送してください。\nこの画面を閉じると接続は終了します。</string>
     <string name="wake_close">接続を終了</string>
     <string name="wake_preview">新しい呼び名のテスト</string>
-    <string name="wake_preview_prompt">テスト中に呼びかけてください。\n検知に成功すると適用できます。</string>
+    <string name="wake_preview_prompt">呼び名と、似た言葉や生活音を\n別々に試してください。\n両方に合格すると保存できます。</string>
+    <string name="wake_call_test">呼び名をテスト</string>
+    <string name="wake_other_test">誤検知をテスト</string>
+    <string name="wake_untested">未確認</string>
+    <string name="wake_interrupted">中断</string>
+    <string name="wake_passed">合格</string>
+    <string name="wake_false_hit">誤検知</string>
+    <string name="wake_missed">聞き逃し</string>
+    <string name="wake_test_duration">各3秒・通話は始まりません</string>
+    <string name="wake_testing_other">誤検知のテストでは、呼び名に似た\n別の言葉や生活音を聞かせてください。</string>
+    <string name="wake_false_hit_help">検知ラインを上げて再テストするか、\n誤検知した言葉を「似た言葉」に登録して\n再学習してください。</string>
+    <string name="wake_adjust_done">両方に合格しました。\n「保存」で感度を変更できます。</string>
     <string name="wake_discard">破棄</string>
     <string name="wake_apply">適用</string>
     <string name="wake_testing">登録した呼び名を話してください</string>
     <string name="wake_decision">判定スコア（連続2回の低い方） %1$s</string>
-    <string name="wake_custom_help">値を下げると反応しやすくなります。テストでは通話は始まりません。</string>
+    <string name="wake_custom_help">呼び名をもう一度試すか、\n検知ラインを少し下げてから\n両方を再テストしてください。</string>
 </resources>
