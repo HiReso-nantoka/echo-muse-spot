@@ -47,8 +47,8 @@ class CustomWakeStoreAndModelTest {
         val window = FloatArray(WAKE_INPUTS).apply { this[lastIndex] = 1f }
         assertEquals(0.952574f, v2.score(window), 0.00001f)
 
-        // 2. New v3 3-head ensemble JSON round-trip and averaged scoring
-        val headA = v2.heads.single()
+        // 2. New v3 4-head ensemble JSON round-trip and upper-trimmed mean (drops highest outlier head)
+        val headA = v2.heads.single() // ~0.952574 on window
         val headB = BottleneckHead(
             pw = FloatArray(96 * 16),
             pb = FloatArray(16),
@@ -65,24 +65,33 @@ class CustomWakeStoreAndModelTest {
             w2 = FloatArray(32),
             b2 = -10f, // sigmoid(-10) ~ 0.000045
         )
+        val headD = BottleneckHead(
+            pw = FloatArray(96 * 16),
+            pb = FloatArray(16),
+            w1 = FloatArray(256 * 32),
+            b1 = FloatArray(32),
+            w2 = FloatArray(32),
+            b2 = -10f, // sigmoid(-10) ~ 0.000045
+        )
         val v3 = CustomWakeModel(
             threshold = 78,
             center = FloatArray(96),
             scale = FloatArray(96) { 1f },
-            heads = listOf(headA, headB, headC),
+            heads = listOf(headA, headB, headC, headD),
         )
         val jsonV3 = v3.toJson()
         assertEquals(MODEL_VERSION_ENSEMBLE, jsonV3.getInt("version"))
-        assertEquals(3, jsonV3.getJSONArray("heads").length())
+        assertEquals(4, jsonV3.getJSONArray("heads").length())
 
         val parsedV3 = CustomWakeModel.parse(JSONObject(jsonV3.toString()))
-        assertEquals(3, parsedV3.heads.size)
-        val expectedMean = (0.95257413f + 0.5f + 0.00004540f) / 3f
-        assertEquals(expectedMean, parsedV3.score(window), 0.0001f)
+        assertEquals(4, parsedV3.heads.size)
+        // Upper-trimmed mean drops the single highest outlier (headA ~0.9526), averaging the remaining 3
+        val expectedTrimmed = (0.5f + 0.00004540f + 0.00004540f) / 3f
+        assertEquals(expectedTrimmed, parsedV3.score(window), 0.0001f)
 
         val scorerV3 = EnsembleScorer(parsedV3)
         repeat(WAKE_STEPS) { assertEquals(0f, scorerV3.append(frame), 0f) }
-        assertEquals(expectedMean, scorerV3.append(frame), 0.0001f)
+        assertEquals(expectedTrimmed, scorerV3.append(frame), 0.0001f)
     }
 
     @Test fun unreadableDataIsProtectedUntilExplicitReset() {
@@ -232,13 +241,28 @@ class CustomWakeStoreAndModelTest {
         out1.zeroPcm()
         assertTrue(out1.slice16k!!.all { it == 0.toShort() })
 
-        // Two separate utterances or pure silence/clicks must fail
+        // Two separate utterances, pure silence/clicks, boundary-truncated speech, or clipped audio must fail
         assertTrue(capture(voice + listOf(30, 31, 32)).result.isCompleted)
         assertThrows(UtteranceNotDetectedException::class.java) {
             runBlocking { capture(voice + listOf(30, 31, 32)).result.await() }
         }
         assertThrows(UtteranceNotDetectedException::class.java) {
             runBlocking { capture(emptyList()).result.await() }
+        }
+        assertThrows(UtteranceNotDetectedException::class.java) {
+            runBlocking { capture(listOf(41, 42, 43, 44)).result.await() }
+        }
+        val clippedReq = CaptureRequest(negative = false, totalSteps = ENROLL_POSITIVE_STEPS)
+        val clippedBlock = FloatArray(PCM_BLOCK_16K) { 32767f }
+        repeat(ENROLL_POSITIVE_STEPS) { i ->
+            clippedReq.append(
+                FloatArray(96) { i.toFloat() },
+                if (i in voice) 5000f else 100f,
+                if (i in voice) clippedBlock else FloatArray(PCM_BLOCK_16K) { 200f },
+            )
+        }
+        assertThrows(UtteranceNotDetectedException::class.java) {
+            runBlocking { clippedReq.result.await() }
         }
 
         // Negative 4s capture stores 50 * 96 floats without allocating PCM slice

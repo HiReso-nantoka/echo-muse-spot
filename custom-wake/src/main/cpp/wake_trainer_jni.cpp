@@ -97,6 +97,7 @@ struct SynthSpec {
     int coreIdx;
     uint32_t negHandle;
     int cut;
+    int cut2;
 };
 
 constexpr int kShuffleOrders[4][4] = {
@@ -149,7 +150,7 @@ struct TopKHeap {
 };
 
 // Extract compact 768-byte (96*2 floats) dequant-norm affine transform from the 96 KB LUT
-// so quantized reads stay 100% L1-cache-resident instead of striding across 96 KB.
+// using the full [0..254] span so float32 ULP rounding is not amplified 254x.
 static inline void extractAffineFromLut(
     const float* __restrict lut,
     float* __restrict normBias,
@@ -157,7 +158,7 @@ static inline void extractAffineFromLut(
 ) {
     for (int c = 0; c < kChannels; ++c) {
         float b = lut[c << 8];
-        float s = lut[(c << 8) + 1] - b;
+        float s = (lut[(c << 8) + 254] - b) * (1.0f / 254.0f);
         normBias[c] = b;
         normScale[c] = s;
     }
@@ -419,11 +420,18 @@ struct TrainerContext {
                 int cutFloats = sp.cut * kChannels;
                 std::memcpy(dst, p, cutFloats * sizeof(float));
                 std::memcpy(dst + cutFloats, tmp + cutFloats, (kInputs - cutFloats) * sizeof(float));
-            } else {
+            } else if (sp.op == 6) {
                 readHandle(sp.negHandle, tmp, dst);
                 int suffFloats = (kSteps - sp.cut) * kChannels;
                 std::memcpy(dst, tmp, suffFloats * sizeof(float));
                 std::memcpy(dst + suffFloats, p + suffFloats, (kInputs - suffFloats) * sizeof(float));
+            } else {
+                // op == 7: internal 1-mora substitution [cut .. cut2) replaced with speech/noise
+                readHandle(sp.negHandle, tmp, dst);
+                std::memcpy(dst, p, kInputs * sizeof(float));
+                int a = sp.cut * kChannels;
+                int len = (sp.cut2 - sp.cut) * kChannels;
+                std::memcpy(dst + a, tmp + a, len * sizeof(float));
             }
         }
     }
@@ -438,8 +446,17 @@ struct TrainerContext {
         }
         bool stretch = rng.nextFloat() < 0.55f;
         float rate = stretch ? (0.86f + rng.nextFloat() * 0.28f) : 1.0f;
-        const float* b = speakerWins + (startW + rng.nextInt(countW)) * kInputs;
-        float mixPos = (rng.nextFloat() < 0.5f) ? 0.0f : (rng.nextFloat() * 0.32f);
+        // Mild cross-speaker mixup (18% prob, 12-27% mix) regularizes toward speaker-invariant phonetics.
+        int spB = speakerIdx;
+        if (numSpeakers > 1 && rng.nextFloat() < 0.18f) {
+            spB = (speakerIdx + 1 + rng.nextInt(numSpeakers - 1)) % numSpeakers;
+        }
+        int startB = speakerStartIdx[spB];
+        int countB = speakerCounts[spB];
+        const float* b = speakerWins + (startB + rng.nextInt(countB)) * kInputs;
+        float mixPos = (spB != speakerIdx)
+            ? (0.12f + rng.nextFloat() * 0.15f)
+            : ((rng.nextFloat() < 0.5f) ? 0.0f : (rng.nextFloat() * 0.32f));
         bool useHh = !hhHandles.empty() && (genHandles.empty() || rng.nextFloat() < 0.5f);
         bool hasBg = useHh || !genHandles.empty();
         float mixBg = 0.0f;
@@ -909,8 +926,10 @@ struct TrainerContext {
         b2 -= lr * ((mB2 * invBc1) / (std::sqrt(vB2 * invBc2) + 1e-8f));
     }
 
-    std::vector<uint32_t> mineTopHardNegatives(int topK) {
-        TopKHeap heap(std::min(topK, totalNegPoolSize));
+    std::vector<uint32_t> mineTopHardNegatives(int realQuota, int synthQuota) {
+        int realPoolSize = totalNegPoolSize - static_cast<int>(synthSpecs.size());
+        TopKHeap realHeap(std::min(realQuota, realPoolSize));
+        TopKHeap synthHeap(std::min(synthQuota, static_cast<int>(synthSpecs.size())));
         float* buf = clipProjBuf.data();
 
         // 1. Streaming NEON projection on all negPack train clips (stride 2) using L1-hot 768-byte affine decode
@@ -922,7 +941,7 @@ struct TrainerContext {
             }
             for (int s = 0; s + kSteps <= steps; s += 2) {
                 float sc = scoreProjected(buf + s * kProjDim, w1, b1, w2, b2);
-                heap.offer(packHandle(kKindNegPack, static_cast<uint32_t>(ci), static_cast<uint32_t>(s)), sc);
+                realHeap.offer(packHandle(kKindNegPack, static_cast<uint32_t>(ci), static_cast<uint32_t>(s)), sc);
             }
         }
 
@@ -935,11 +954,11 @@ struct TrainerContext {
             }
             for (int s = 0; s + kSteps <= steps; ++s) {
                 float sc = scoreProjected(buf + s * kProjDim, w1, b1, w2, b2);
-                heap.offer(packHandle(kKindLocal, static_cast<uint32_t>(ci), static_cast<uint32_t>(s)), sc);
+                realHeap.offer(packHandle(kKindLocal, static_cast<uint32_t>(ci), static_cast<uint32_t>(s)), sc);
             }
         }
 
-        // 3. Virtual synthetic hard negatives
+        // 3. Stratified quota for virtual synthetic 1-mora / internal-swap hard negatives
         int synthN = static_cast<int>(synthSpecs.size());
         for (int si = 0; si < synthN; ++si) {
             uint32_t h = packHandle(kKindSynth, static_cast<uint32_t>(si));
@@ -948,11 +967,14 @@ struct TrainerContext {
                 projectFloatFrame(mbX[0] + s * kChannels, pw, pb, mbProj[0] + s * kProjDim);
             }
             float sc = scoreProjected(mbProj[0], w1, b1, w2, b2);
-            heap.offer(h, sc);
+            synthHeap.offer(h, sc);
         }
 
-        heap.handles.resize(heap.size);
-        return heap.handles;
+        std::vector<uint32_t> merged;
+        merged.reserve(realHeap.size + synthHeap.size);
+        merged.insert(merged.end(), realHeap.handles.begin(), realHeap.handles.begin() + realHeap.size);
+        merged.insert(merged.end(), synthHeap.handles.begin(), synthHeap.handles.begin() + synthHeap.size);
+        return merged;
     }
 
     std::vector<uint32_t> buildStageNegatives(
@@ -1210,14 +1232,30 @@ Java_jp_nuits_echomuse_customwake_NativeWakeTrainer_nativeTrainSingleHead(
         int ci = (coreCount <= kMaxSynthCore)
             ? idx
             : std::min(coreCount - 1, static_cast<int>(idx * static_cast<float>(coreCount) / static_cast<float>(synthCores)));
-        ctx.synthSpecs.push_back({0, ci, 0, 0});
-        for (int op = 1; op <= 4; ++op) ctx.synthSpecs.push_back({op, ci, 0, 0});
+        ctx.synthSpecs.push_back({0, ci, 0, 0, 0});
+        for (int op = 1; op <= 4; ++op) ctx.synthSpecs.push_back({op, ci, 0, 0, 0});
         if (!splicePool.empty()) {
-            for (int k = 0; k < 6; ++k) {
+            // Balanced 3-way mora splicing (17 total/core):
+            // 3 half-word pairs (5..8) + 2 deep near-miss pairs (9..10) + 3 internal 1-mora swaps (4 frames)
+            for (int k = 0; k < 3; ++k) {
                 uint32_t nh = splicePool[ctx.rng.nextInt(static_cast<int>(splicePool.size()))];
                 int cut = 5 + ctx.rng.nextInt(4);
-                ctx.synthSpecs.push_back({5, ci, nh, cut});
-                ctx.synthSpecs.push_back({6, ci, nh, cut});
+                ctx.synthSpecs.push_back({5, ci, nh, cut, 0});
+                ctx.synthSpecs.push_back({6, ci, nh, cut, 0});
+            }
+            int deepMax = std::min(10, alignedSpeechEnd - 2);
+            int deepMin = std::max(9, deepMax - 1);
+            for (int k = 0; k < 2; ++k) {
+                uint32_t nh = splicePool[ctx.rng.nextInt(static_cast<int>(splicePool.size()))];
+                int cut = deepMin + ctx.rng.nextInt(std::max(1, deepMax - deepMin + 1));
+                ctx.synthSpecs.push_back({5, ci, nh, cut, 0});
+                ctx.synthSpecs.push_back({6, ci, nh, cut, 0});
+            }
+            for (int k = 0; k < 3; ++k) {
+                uint32_t nh = splicePool[ctx.rng.nextInt(static_cast<int>(splicePool.size()))];
+                int c1 = 5 + ctx.rng.nextInt(3); // 5..7
+                int c2 = std::min(kSteps - 2, c1 + 4);
+                ctx.synthSpecs.push_back({7, ci, nh, c1, c2});
             }
         }
     }
@@ -1234,13 +1272,13 @@ Java_jp_nuits_echomuse_customwake_NativeWakeTrainer_nativeTrainSingleHead(
             resultCode = 1;
             break;
         }
-        auto hard1 = ctx.mineTopHardNegatives(520);
+        auto hard1 = ctx.mineTopHardNegatives(500, 180);
         auto s2Neg = ctx.buildStageNegatives(&hard1, 0, false);
         if (!ctx.fitStage(posTarget + 60, s2Neg, 0.0011f, 0.00055f, stage2Epochs, env, jCancelFlag, progressCallback, onEpochMethod)) {
             resultCode = 1;
             break;
         }
-        auto hard2 = ctx.mineTopHardNegatives(520);
+        auto hard2 = ctx.mineTopHardNegatives(500, 180);
         auto s3Neg = ctx.buildStageNegatives(&hard2, 0, false);
         if (!ctx.fitStage(posTarget + 60, s3Neg, 0.00050f, 0.00015f, stage3Epochs, env, jCancelFlag, progressCallback, onEpochMethod)) {
             resultCode = 1;

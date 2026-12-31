@@ -164,7 +164,7 @@ class SpeechFeaturesAndTrainerTest {
         )
 
         assertEquals("へいくろすけ", candidate.name)
-        assertEquals(3, candidate.model.heads.size)
+        assertEquals(4, candidate.model.heads.size)
         assertEquals(100, progresses.last())
         assertTrue("Expected minSpeakerHit > 0.75, got ${candidate.evaluation.minSpeakerHit}", candidate.evaluation.minSpeakerHit > 0.75f)
         assertTrue("Expected householdMax < 0.35, got ${candidate.evaluation.householdMax}", candidate.evaluation.householdMax < 0.35f)

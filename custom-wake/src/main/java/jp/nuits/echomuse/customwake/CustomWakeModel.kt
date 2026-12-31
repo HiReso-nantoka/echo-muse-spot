@@ -148,9 +148,15 @@ class CustomWakeModel(
     }
 
     internal fun scoreNormalizedWindow(normWindow: FloatArray): Float {
+        if (heads.size == 1) return heads[0].scoreNormalizedWindow(normWindow)
         var sum = 0f
-        for (head in heads) sum += head.scoreNormalizedWindow(normWindow)
-        return sum / heads.size
+        var maxScore = -1f
+        for (head in heads) {
+            val s = head.scoreNormalizedWindow(normWindow)
+            sum += s
+            if (s > maxScore) maxScore = s
+        }
+        return aggregateScores(sum, maxScore, heads.size)
     }
 
     fun score(features: FloatArray): Float {
@@ -184,6 +190,13 @@ class CustomWakeModel(
     }
 
     companion object {
+        /**
+         * Aggregates ensemble head probabilities using upper-trimmed mean (dropping the single
+         * highest outlier head when >= 3 heads are present) to suppress single-seed false spikes.
+         */
+        internal fun aggregateScores(sum: Float, maxScore: Float, count: Int): Float =
+            if (count >= 3) (sum - maxScore) / (count - 1) else sum / count
+
         fun parse(json: JSONObject): CustomWakeModel {
             val version = json.opt("version")
             require(
@@ -251,8 +264,13 @@ class EnsembleScorer(val model: CustomWakeModel) {
         }
         if (filled < WAKE_STEPS && ++filled < WAKE_STEPS) return 0f
         var sum = 0f
-        for (h in heads.indices) sum += heads[h].scoreProjected(projected[h])
-        val raw = sum / heads.size
+        var maxScore = -1f
+        for (h in heads.indices) {
+            val s = heads[h].scoreProjected(projected[h])
+            sum += s
+            if (s > maxScore) maxScore = s
+        }
+        val raw = CustomWakeModel.aggregateScores(sum, maxScore, heads.size)
         peak = maxOf(peak, raw)
         score = min(raw, previous)
         previous = raw

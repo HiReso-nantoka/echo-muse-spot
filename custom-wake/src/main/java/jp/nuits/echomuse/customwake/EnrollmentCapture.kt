@@ -82,6 +82,10 @@ class CaptureRequest internal constructor(
             val windowBlocks = WAKE_STEPS + 2 // 18 blocks (1.44s)
             val end = (last + 4).coerceIn(windowBlocks, size)
             val start = end - windowBlocks
+            if (rawBuf != null && block16k != null && isClipped(rawBuf, start, end)) {
+                result.completeExceptionally(UtteranceNotDetectedException("Audio clipped during enrollment"))
+                return
+            }
             val primary = features.copyOfRange(start * WAKE_CHANNELS, end * WAKE_CHANNELS).packedBase64()
 
             val warmupBlocks = minOf(10, start)
@@ -139,6 +143,23 @@ class CaptureRequest internal constructor(
             // Allow a pause of up to 640 ms between words, e.g. ねえ、ひまり.
             if (speech[k].start - speech[k - 1].end - 1 > 8) return null
         }
-        return speech.last().end
+        val speechEnd = speech.last().end
+        // Reject recordings still peaking at the very end of the capture window (cut-off utterance).
+        if (speechEnd >= size - 1 && power[size - 1] >= strongest * 0.25f) return null
+        return speechEnd
+    }
+
+    private fun isClipped(pcm: ShortArray, startBlock: Int, endBlock: Int): Boolean {
+        val from = (startBlock * PCM_BLOCK_16K).coerceIn(0, pcm.size)
+        val to = (endBlock * PCM_BLOCK_16K).coerceIn(from, pcm.size)
+        var clipped = 0
+        for (i in from until to) {
+            val v = pcm[i].toInt()
+            if (v >= 32700 || v <= -32700) {
+                clipped++
+                if (clipped >= 128) return true
+            }
+        }
+        return false
     }
 }

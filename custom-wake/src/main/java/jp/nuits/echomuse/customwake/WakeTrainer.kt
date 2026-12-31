@@ -44,7 +44,7 @@ internal object WakeTrainer {
     private const val HIDDEN_DROPOUT_INT = (HIDDEN_DROPOUT * 16_777_216f).toInt()
     private const val WEIGHT_DECAY = 0.003f
     private const val BATCH_SIZE = 32
-    private const val ENSEMBLE_SEEDS = 3
+    private const val ENSEMBLE_SEEDS = 4
     private const val MAX_SYNTH_CORE = 22
 
     private const val KIND_NEG_PACK = 0
@@ -266,6 +266,7 @@ internal object WakeTrainer {
         val coreIdx: Int,
         val negHandle: Int,
         val cut: Int,
+        val cut2: Int = 0,
     )
 
     private val shuffleOrders = arrayOf(
@@ -326,11 +327,18 @@ internal object WakeTrainer {
                             p.copyInto(dst, 0, 0, cutIdx)
                             tmpNeg.copyInto(dst, cutIdx, cutIdx, WAKE_INPUTS)
                         }
-                        else -> {
+                        6 -> {
                             readHandle(spec.negHandle, tmpNeg, dst)
                             val suffIdx = (WAKE_STEPS - spec.cut) * WAKE_CHANNELS
                             tmpNeg.copyInto(dst, 0, 0, suffIdx)
                             p.copyInto(dst, suffIdx, suffIdx, WAKE_INPUTS)
+                        }
+                        else -> {
+                            readHandle(spec.negHandle, tmpNeg, dst)
+                            p.copyInto(dst)
+                            val startIdx = spec.cut * WAKE_CHANNELS
+                            val endIdx = spec.cut2 * WAKE_CHANNELS
+                            tmpNeg.copyInto(dst, startIdx, startIdx, endIdx)
                         }
                     }
                 }
@@ -345,6 +353,7 @@ internal object WakeTrainer {
         normTalks: List<FloatArray>,
         normSimilar: List<FloatArray>,
         corePos: List<FloatArray>,
+        alignedSpeechEnd: Int,
         rng: MulberryRng,
     ): NegativePool {
         val localClips = ArrayList<FloatArray>(normHousehold.size + normTalks.size + normSimilar.size)
@@ -414,11 +423,25 @@ internal object WakeTrainer {
             synthSpecs.add(SynthSpec(0, ci, 0, 0))
             for (op in 1..4) synthSpecs.add(SynthSpec(op, ci, 0, 0))
             if (splicePool.isNotEmpty()) {
-                repeat(6) {
+                repeat(3) {
                     val nh = splicePool[rng.nextInt(splicePool.size)]
                     val cut = 5 + rng.nextInt(4)
                     synthSpecs.add(SynthSpec(5, ci, nh, cut))
                     synthSpecs.add(SynthSpec(6, ci, nh, cut))
+                }
+                val deepMax = min(10, alignedSpeechEnd - 2)
+                val deepMin = max(9, deepMax - 1)
+                repeat(2) {
+                    val nh = splicePool[rng.nextInt(splicePool.size)]
+                    val cut = deepMin + rng.nextInt((deepMax - deepMin + 1).coerceAtLeast(1))
+                    synthSpecs.add(SynthSpec(5, ci, nh, cut))
+                    synthSpecs.add(SynthSpec(6, ci, nh, cut))
+                }
+                repeat(3) {
+                    val nh = splicePool[rng.nextInt(splicePool.size)]
+                    val c1 = 5 + rng.nextInt(3)
+                    val c2 = min(WAKE_STEPS - 2, c1 + 4)
+                    synthSpecs.add(SynthSpec(7, ci, nh, c1, c2))
                 }
             }
         }
@@ -456,8 +479,20 @@ internal object WakeTrainer {
         }
         val stretch = rng.nextFloat() < 0.55f
         val rate = if (stretch) 0.86f + rng.nextFloat() * 0.28f else 1f
-        val b = wins[rng.nextInt(wins.size)]
-        val mixPos = if (rng.nextFloat() < 0.5f) 0f else rng.nextFloat() * 0.32f
+        val spB = if (bySpeaker.size > 1 && rng.nextFloat() < 0.18f) {
+            (speakerIdx + 1 + rng.nextInt(bySpeaker.size - 1)) % bySpeaker.size
+        } else {
+            speakerIdx
+        }
+        val winsB = bySpeaker[spB]
+        val b = winsB[rng.nextInt(winsB.size)]
+        val mixPos = if (spB != speakerIdx) {
+            0.12f + rng.nextFloat() * 0.15f
+        } else if (rng.nextFloat() < 0.5f) {
+            0f
+        } else {
+            rng.nextFloat() * 0.32f
+        }
         val useHh = negPool.hhHandles.isNotEmpty() && (negPool.genHandles.isEmpty() || rng.nextFloat() < 0.5f)
         val hasBg = useHh || negPool.genHandles.isNotEmpty()
         val mixBg = if (hasBg) {
@@ -936,8 +971,10 @@ internal object WakeTrainer {
             }
         }
 
-        suspend fun mineTopHardNegatives(pool: NegativePool, topK: Int): IntArray {
-            val heap = TopKHeap(min(topK, pool.totalSize))
+        suspend fun mineTopHardNegatives(pool: NegativePool, realQuota: Int, synthQuota: Int): IntArray {
+            val realPoolSize = pool.totalSize - pool.synthSpecs.size
+            val realHeap = TopKHeap(min(realQuota, realPoolSize))
+            val synthHeap = TopKHeap(min(synthQuota, pool.synthSpecs.size))
             val negPack = pool.negPack
             val lut = pool.lut
             val pw = this.pw
@@ -950,7 +987,7 @@ internal object WakeTrainer {
                 var s = 0
                 while (s + WAKE_STEPS <= steps) {
                     val score = scoreProjectedInBuf(buf, s * PROJ_DIM)
-                    heap.offer(packHandle(KIND_NEG_PACK, ci, s), score)
+                    realHeap.offer(packHandle(KIND_NEG_PACK, ci, s), score)
                     s += 2
                 }
             }
@@ -959,7 +996,7 @@ internal object WakeTrainer {
                 val steps = projectLocalClip(pool.localClips[ci])
                 for (s in 0..steps - WAKE_STEPS) {
                     val score = scoreProjectedInBuf(buf, s * PROJ_DIM)
-                    heap.offer(packHandle(KIND_LOCAL, ci, s), score)
+                    realHeap.offer(packHandle(KIND_LOCAL, ci, s), score)
                 }
             }
 
@@ -971,10 +1008,13 @@ internal object WakeTrainer {
                     projectOneLocalFrame(xBuf, s * WAKE_CHANNELS, proj, s * PROJ_DIM)
                 }
                 val score = scoreProjectedInBuf(proj, 0)
-                heap.offer(h, score)
+                synthHeap.offer(h, score)
             }
 
-            return if (heap.size == heap.handles.size) heap.handles else heap.handles.copyOf(heap.size)
+            val merged = IntArray(realHeap.size + synthHeap.size)
+            realHeap.handles.copyInto(merged, 0, 0, realHeap.size)
+            synthHeap.handles.copyInto(merged, realHeap.size, 0, synthHeap.size)
+            return merged
         }
 
         suspend fun fitStage(
@@ -1209,6 +1249,7 @@ internal object WakeTrainer {
             normTalks = normTalks,
             normSimilar = normSimilar,
             corePos = aligned.core,
+            alignedSpeechEnd = aligned.alignedSpeechEnd,
             rng = rng,
         )
 
@@ -1245,7 +1286,7 @@ internal object WakeTrainer {
         val stages = arrayOf(0.0010f to 8, 0.00045f to 6)
         for ((lr, epochs) in stages) {
             coroutineContext.ensureActive()
-            val hard = trainer.mineTopHardNegatives(negPool, topK = 440)
+            val hard = trainer.mineTopHardNegatives(negPool, realQuota = 400, synthQuota = 160)
             val negBatch = buildStageNegatives(
                 hardHandles = hard,
                 pool = negPool,
@@ -1305,8 +1346,13 @@ internal object WakeTrainer {
         for (w in 0 until numWins) {
             val pOff = w * PROJ_DIM
             var sum = 0f
-            for (h in heads.indices) sum += heads[h].scoreProjectedAt(projBufs[h], pOff)
-            val raw = sum / heads.size
+            var maxScore = -1f
+            for (h in heads.indices) {
+                val s = heads[h].scoreProjectedAt(projBufs[h], pOff)
+                sum += s
+                if (s > maxScore) maxScore = s
+            }
+            val raw = CustomWakeModel.aggregateScores(sum, maxScore, heads.size)
             if (numWins == 1) return raw
             if (w > 0) best = max(best, min(prev, raw))
             prev = raw
@@ -1507,7 +1553,7 @@ internal object WakeTrainer {
             }
         }
 
-        val ensembleSeeds = intArrayOf(4201, 7331, 9973)
+        val ensembleSeeds = intArrayOf(4201, 7331, 9973, 13337)
         val ensembleDeferreds = (0 until ENSEMBLE_SEEDS).map { idx ->
             async(dispatcher) {
                 workerLimit.withPermit {
