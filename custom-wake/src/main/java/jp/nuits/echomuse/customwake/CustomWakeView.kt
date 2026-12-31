@@ -3,9 +3,9 @@ package jp.nuits.echomuse.customwake
 import android.annotation.SuppressLint
 import android.app.AlertDialog
 import android.content.Context
-import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.SystemClock
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
@@ -14,6 +14,7 @@ import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import kotlinx.coroutines.CancellationException
@@ -23,28 +24,32 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.IOException
+import java.util.Locale
+import kotlin.math.ceil
 import kotlin.math.roundToInt
 
 interface CustomWakeHost {
     val standardWakeName: String
     fun beginTuningSession(): Boolean
     fun endTuningSession()
+
     /**
-     * Starts a Muse-guided confirmation call for [mode].
-     * Returns true if the call started (caller exits this view so the dialog screen shows);
+     * Starts a Muse-guided voice wizard for [mode].
+     * Returns true if the wizard started (caller closes this view so [WakeDialogView] renders);
      * returns false when offline/unavailable so this view falls back to direct local enrollment.
      */
     fun startMuseSetup(mode: WakeDialogMode): Boolean
 }
 
 /**
- * Zero-based Echo Show 5 wake-word UI matching the v5 Muse-scenario design:
- * 1. Top (Empty or Ready single-slot card layout)
- * 2. Hands-free local recording (Room 12s -> Voice 5/3/2 -> Similar 4s -> Auto Train ~33s)
- * 3. Live continuous test & 5-level responsiveness adjustment (no decimal scores)
+ * 5.5-inch Echo Show 5 (960x480) glanceable custom wake-word UI (v6):
+ * - Large minimum typography (16sp+ body, 28-42sp actions, 44-52sp ring timers) with minimal prose
+ * - Smooth circular ProgressRingView + full-width bottom remaining-time bar on every prep/recording/training step
+ * - Single-slot top screen + dedicated Edit/Delete & Family Management screens
  */
 @SuppressLint("ViewConstructor")
 class CustomWakeView(
@@ -54,28 +59,32 @@ class CustomWakeView(
     private val host: CustomWakeHost,
 ) : FrameLayout(context) {
 
-    // Palette aligned with Echo Show 5 v5 mockup
-    private val bgDark = 0xFF0A1022.toInt()
-    private val surface = 0xFF141F38.toInt()
-    private val surface2 = 0xFF1D2D4F.toInt()
+    private val bgDark = 0xFF090F21.toInt()
+    private val surface = 0xFF131E36.toInt()
+    private val surface2 = 0xFF1B2B4B.toInt()
     private val surfaceCyan = 0xFF112640.toInt()
     private val surfaceAmber = 0xFF282018.toInt()
-    private val surfaceMint = 0xFF112B2C.toInt()
-    private val borderDim = 0xFF2A3E63.toInt()
-    private val textPrimary = 0xFFF3F7FF.toInt()
-    private val textMuted = 0xFFA2B5D4.toInt()
+    private val surfaceMint = 0xFF112C2D.toInt()
+    private val borderDim = 0xFF2A3F66.toInt()
+    private val borderBtn = 0xFF324973.toInt()
+    private val textPrimary = 0xFFF5F9FF.toInt()
+    private val textBody = 0xFFBDD0EC.toInt()
+    private val textMuted = 0xFF9FB5D6.toInt()
     private val mint = 0xFF9AF4E3.toInt()
     private val cyan = 0xFF38BDF8.toInt()
+    private val cyanLight = 0xFF7DD3FC.toInt()
     private val amber = 0xFFFBBF24.toInt()
-    private val dangerBg = 0xFF3A1824.toInt()
-    private val dangerBorder = 0xFF9F2D45.toInt()
-    private val dangerText = 0xFFFECDD3.toInt()
-    private val ink = 0xFF06252C.toInt()
+    private val amberLight = 0xFFFDE68A.toInt()
+    private val dangerBg = 0xFF4A1826.toInt()
+    private val dangerBorder = 0xFFB93855.toInt()
+    private val dangerText = 0xFFFFE4E6.toInt()
+    private val ink = 0xFF05262E.toInt()
 
     private val library: WakeLibrary get() = engine.store.library
 
     private var operation: Job? = null
     private var liveHitJob: Job? = null
+    private var countdownTickerJob: Job? = null
     private var dialog: AlertDialog? = null
     private var backAction: () -> Unit = ::exit
 
@@ -105,24 +114,18 @@ class CustomWakeView(
         if (strokeDp > 0f && strokeColor != 0) setStroke(dp(strokeDp).coerceAtLeast(1), strokeColor)
     }
 
-    private fun oval(fill: Int, strokeColor: Int, strokeDp: Float = 4f) = GradientDrawable().apply {
-        shape = GradientDrawable.OVAL
-        setColor(fill)
-        setStroke(dp(strokeDp).coerceAtLeast(2), strokeColor)
-    }
-
     private fun View.setReady(ready: Boolean) {
         isEnabled = ready
-        alpha = if (ready) 1f else 0.40f
+        alpha = if (ready) 1f else 0.36f
     }
 
     private fun makeText(
         value: String,
-        sp: Float = 15f,
+        sp: Float = 18f,
         color: Int = textPrimary,
         bold: Boolean = false,
         center: Boolean = false,
-        maxLines: Int = 3,
+        maxLines: Int = 2,
     ) = TextView(context).apply {
         text = value
         setTextSize(TypedValue.COMPLEX_UNIT_SP, sp)
@@ -138,7 +141,7 @@ class CustomWakeView(
         label: String,
         bgColor: Int,
         fgColor: Int,
-        sp: Float = 12f,
+        sp: Float = 15.5f,
     ) = TextView(context).apply {
         text = label
         setTextSize(TypedValue.COMPLEX_UNIT_SP, sp)
@@ -148,7 +151,7 @@ class CustomWakeView(
         maxLines = 1
         ellipsize = TextUtils.TruncateAt.END
         background = rounded(bgColor, 99f)
-        setPadding(dp(10f), dp(3f), dp(10f), dp(3f))
+        setPadding(dp(12f), dp(5f), dp(12f), dp(5f))
     }
 
     private fun makeButton(
@@ -156,9 +159,9 @@ class CustomWakeView(
         bg: Int,
         fg: Int,
         stroke: Int = 0,
-        sp: Float = 15f,
-        heightDp: Float = 44f,
-        radiusDp: Float = 12f,
+        sp: Float = 20f,
+        heightDp: Float = 54f,
+        radiusDp: Float = 14f,
         onClick: () -> Unit,
     ) = TextView(context).apply {
         text = title
@@ -169,10 +172,60 @@ class CustomWakeView(
         maxLines = 1
         ellipsize = TextUtils.TruncateAt.END
         setTextColor(fg)
-        background = rounded(bg, radiusDp, stroke, if (stroke != 0) 1.2f else 0f)
+        background = rounded(bg, radiusDp, stroke, if (stroke != 0) 1.5f else 0f)
         minHeight = dp(heightDp)
-        setPadding(dp(14f), dp(6f), dp(14f), dp(6f))
+        setPadding(dp(16f), dp(6f), dp(16f), dp(6f))
         setOnClickListener { onClick() }
+    }
+
+    /** Full-width bottom time/progress bar paired with a crisp right-aligned time label. */
+    private inner class TimeBarRow(leftAction: View? = null) {
+        val root = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        private val track = FrameLayout(context).apply {
+            background = rounded(0xFF1B2C4D.toInt(), 99f)
+        }
+        private val fill = View(context).apply {
+            background = rounded(cyan, 99f)
+        }
+        private val label = makeText("", sp = 17f, color = cyanLight, bold = true, maxLines = 1).apply {
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            setPadding(dp(12f), 0, 0, 0)
+        }
+
+        init {
+            if (leftAction != null) {
+                root.addView(leftAction, LinearLayout.LayoutParams(WRAP_CONTENT, dp(38f)).apply {
+                    marginEnd = dp(12f)
+                })
+            }
+            track.addView(fill, LayoutParams(0, MATCH_PARENT))
+            root.addView(track, LinearLayout.LayoutParams(0, dp(14f), 1f))
+            root.addView(label, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        }
+
+        fun update(fraction: Float, color: Int, text: String, labelColor: Int = color) {
+            val clamped = fraction.coerceIn(0f, 1f)
+            fill.background = rounded(color, 99f)
+            label.text = text
+            label.setTextColor(labelColor)
+            val w = track.width
+            if (w > 0) {
+                val target = (w * clamped).roundToInt()
+                if (fill.layoutParams.width != target) {
+                    fill.layoutParams = fill.layoutParams.apply { width = target }
+                }
+            } else {
+                track.post { update(clamped, color, text, labelColor) }
+            }
+        }
+    }
+
+    private fun stopTicker() {
+        countdownTickerJob?.cancel()
+        countdownTickerJob = null
     }
 
     private fun buildScaffold(
@@ -180,17 +233,21 @@ class CustomWakeView(
         backLabel: String,
         onBack: () -> Unit,
         rightPill: String? = null,
+        pillColor: Int = mint,
+        pillBg: Int = surface2,
+        pillBorder: Int = borderBtn,
         headerExtra: View? = null,
     ): LinearLayout {
         liveHitJob?.cancel()
         liveHitJob = null
+        stopTicker()
         engine.stopContinuousTest()
         backAction = onBack
         removeAllViews()
 
         val root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20f), dp(14f), dp(20f), dp(14f))
+            setPadding(dp(18f), dp(14f), dp(18f), dp(14f))
         }
 
         val header = LinearLayout(context).apply {
@@ -201,24 +258,24 @@ class CustomWakeView(
             title = "← $backLabel",
             bg = surface2,
             fg = textPrimary,
-            stroke = borderDim,
-            sp = 13.5f,
-            heightDp = 38f,
-            radiusDp = 10f,
+            stroke = borderBtn,
+            sp = 17f,
+            heightDp = 42f,
+            radiusDp = 12f,
             onClick = { goBack() },
         )
-        header.addView(backBtn, LinearLayout.LayoutParams(WRAP_CONTENT, dp(38f)))
+        header.addView(backBtn, LinearLayout.LayoutParams(WRAP_CONTENT, dp(42f)))
 
-        val titleView = makeText(title, sp = 20f, bold = true, maxLines = 1).apply {
+        val titleView = makeText(title, sp = 24f, bold = true, maxLines = 1).apply {
             setPadding(dp(12f), 0, dp(8f), 0)
         }
         header.addView(titleView, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
 
         if (!rightPill.isNullOrBlank()) {
             header.addView(
-                makeBadge(rightPill, surface2, mint, sp = 12.5f).apply {
-                    background = rounded(surface2, 99f, borderDim, 1f)
-                    setPadding(dp(12f), dp(5f), dp(12f), dp(5f))
+                makeBadge(rightPill, pillBg, pillColor, sp = 16f).apply {
+                    background = rounded(pillBg, 99f, pillBorder, 1.5f)
+                    setPadding(dp(14f), dp(6f), dp(14f), dp(6f))
                 },
             )
         }
@@ -258,7 +315,6 @@ class CustomWakeView(
         }
     }
 
-    /** Opens local hands-free enrollment immediately after Muse completes confirmation dialogue. */
     fun openForEnrollment(request: WakeEnrollmentRequest) {
         visibility = VISIBLE
         if (!host.beginTuningSession()) {
@@ -270,7 +326,7 @@ class CustomWakeView(
             recoveryPage()
             return
         }
-        // Wait for the call end chime and echo guard to clear before opening the first mic capture.
+        engine.clearDialogDraft()
         startLocalEnrollment(request, initialSettleMs = 950L)
     }
 
@@ -281,6 +337,7 @@ class CustomWakeView(
         visibility = GONE
         liveHitJob?.cancel()
         liveHitJob = null
+        stopTicker()
         dialog?.dismiss()
         dialog = null
         operation?.cancel()
@@ -298,16 +355,6 @@ class CustomWakeView(
             3 -> R.string.cw_sens_3_name
             4 -> R.string.cw_sens_4_name
             else -> R.string.cw_sens_5_name
-        },
-    )
-
-    private fun sensitivityDesc(level: Int): String = str(
-        when (level.coerceIn(WakeSensitivity.MIN_LEVEL, WakeSensitivity.MAX_LEVEL)) {
-            1 -> R.string.cw_sens_1_desc
-            2 -> R.string.cw_sens_2_desc
-            3 -> R.string.cw_sens_3_desc
-            4 -> R.string.cw_sens_4_desc
-            else -> R.string.cw_sens_5_desc
         },
     )
 
@@ -331,10 +378,10 @@ class CustomWakeView(
     private fun recoveryPage() {
         val body = buildScaffold(str(R.string.cw_title), str(R.string.cw_back), ::exit)
         body.gravity = Gravity.CENTER
-        body.addView(makeText(str(R.string.cw_data_error), sp = 21f, color = mint, bold = true, center = true))
+        body.addView(makeText(str(R.string.cw_data_error), sp = 28f, color = mint, bold = true, center = true))
         body.addView(
-            makeText(str(R.string.cw_data_help), sp = 14.5f, color = textMuted, center = true, maxLines = 4).apply {
-                setPadding(dp(20f), dp(10f), dp(20f), dp(18f))
+            makeText(str(R.string.cw_data_help), sp = 18f, color = textBody, center = true, maxLines = 2).apply {
+                setPadding(dp(16f), dp(10f), dp(16f), dp(22f))
             },
         )
         val actions = LinearLayout(context).apply {
@@ -343,29 +390,34 @@ class CustomWakeView(
         }
         actions.addView(
             makeButton(str(R.string.cw_cancel), bg = mint, fg = ink) { exit() },
-            LinearLayout.LayoutParams(dp(170f), dp(44f)).apply { marginEnd = dp(12f) },
+            LinearLayout.LayoutParams(dp(190f), dp(54f)).apply { marginEnd = dp(14f) },
         )
         actions.addView(
             makeButton(str(R.string.cw_reset), bg = dangerBg, fg = dangerText, stroke = dangerBorder) {
-                dialog?.dismiss()
-                dialog = AlertDialog.Builder(context, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                    .setMessage(str(R.string.cw_reset_confirm, host.standardWakeName))
-                    .setNegativeButton(R.string.cw_cancel, null)
-                    .setPositiveButton(R.string.cw_reset) { _, _ ->
-                        persist(engine::resetUnreadableLibrary, ::homePage)
-                    }
-                    .show()
+                confirmDialog(str(R.string.cw_reset_confirm, host.standardWakeName), str(R.string.cw_reset)) {
+                    persist(engine::resetUnreadableLibrary, ::homePage)
+                }
             },
-            LinearLayout.LayoutParams(dp(190f), dp(44f)),
+            LinearLayout.LayoutParams(dp(200f), dp(54f)),
         )
         body.addView(actions)
     }
 
+    private fun confirmDialog(message: String, positiveText: String, onConfirm: () -> Unit) {
+        dialog?.dismiss()
+        dialog = AlertDialog.Builder(context, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setMessage(message)
+            .setNegativeButton(R.string.cw_cancel, null)
+            .setPositiveButton(positiveText) { _, _ -> onConfirm() }
+            .show()
+    }
+
     // -------------------------------------------------------------------------
-    // Screen ①: Top (Empty / Ready)
+    // Screen ①: Top (Empty / Ready — 5.5" full-bleed 2-column grid)
     // -------------------------------------------------------------------------
     private fun homePage() {
         operation?.cancel()
+        stopTicker()
         engine.clearActiveSessionState()
         val all = library
         val custom = all.primaryProfile
@@ -375,39 +427,37 @@ class CustomWakeView(
         if (custom == null) {
             val row = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
 
-            // Left: Hey Muse card
             val leftCard = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
-                background = rounded(surfaceMint, 16f, mint, 1.5f)
-                setPadding(dp(18f), dp(16f), dp(18f), dp(16f))
+                background = rounded(surfaceMint, 18f, mint, 1.8f)
+                setPadding(dp(20f), dp(18f), dp(20f), dp(18f))
             }
             leftCard.addView(makeBadge(str(R.string.cw_badge_active), mint, ink), LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
             leftCard.addView(
-                makeText(stdName, sp = 25f, bold = true, maxLines = 1).apply { setPadding(0, dp(12f), 0, dp(6f)) },
+                makeText(stdName, sp = 36f, bold = true, maxLines = 1).apply { setPadding(0, dp(18f), 0, dp(10f)) },
             )
             leftCard.addView(
-                makeText(str(R.string.cw_std_active_desc), sp = 14f, color = textMuted, maxLines = 3),
+                makeText(str(R.string.cw_std_short_desc), sp = 19f, color = textBody, maxLines = 1),
                 LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f),
             )
-            leftCard.addView(makeText(str(R.string.cw_std_return_note), sp = 12f, color = textMuted, maxLines = 1))
+            leftCard.addView(makeText(str(R.string.cw_std_return_note), sp = 16.5f, color = textMuted, maxLines = 1))
 
-            // Right: Create custom wake word with Muse
             val rightCard = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
-                background = rounded(surfaceCyan, 16f, cyan, 1.5f)
-                setPadding(dp(18f), dp(16f), dp(18f), dp(16f))
+                background = rounded(surfaceCyan, 18f, cyan, 1.8f)
+                setPadding(dp(20f), dp(18f), dp(20f), dp(18f))
             }
             rightCard.addView(
-                makeBadge(str(R.string.cw_new_badge), 0x2E38BDF8, 0xFF7DD3FC.toInt()),
+                makeBadge(str(R.string.cw_new_badge), 0x3638BDF8, cyanLight),
                 LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT),
             )
             rightCard.addView(
-                makeText(str(R.string.cw_new_title), sp = 22f, bold = true, maxLines = 1).apply {
-                    setPadding(0, dp(10f), 0, dp(6f))
+                makeText(str(R.string.cw_new_title), sp = 30f, bold = true, maxLines = 1).apply {
+                    setPadding(0, dp(14f), 0, dp(8f))
                 },
             )
             rightCard.addView(
-                makeText(str(R.string.cw_new_desc), sp = 13.5f, color = textMuted, maxLines = 3),
+                makeText(str(R.string.cw_new_desc), sp = 19f, color = textBody, maxLines = 1),
                 LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f),
             )
             rightCard.addView(
@@ -415,21 +465,20 @@ class CustomWakeView(
                     title = str(R.string.cw_new_cta),
                     bg = cyan,
                     fg = ink,
-                    sp = 16f,
-                    heightDp = 46f,
-                    radiusDp = 12f,
+                    sp = 21f,
+                    heightDp = 64f,
+                    radiusDp = 14f,
                 ) { launchMuseOrLocal(WakeDialogMode.NEW) },
-                LinearLayout.LayoutParams(MATCH_PARENT, dp(46f)),
+                LinearLayout.LayoutParams(MATCH_PARENT, dp(64f)),
             )
 
-            row.addView(leftCard, LinearLayout.LayoutParams(0, MATCH_PARENT, 0.9f).apply { marginEnd = dp(12f) })
-            row.addView(rightCard, LinearLayout.LayoutParams(0, MATCH_PARENT, 1.1f))
-            body.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f).apply { bottomMargin = dp(8f) })
-            body.addView(makeHintStrip(str(R.string.cw_hint_empty)))
+            row.addView(leftCard, LinearLayout.LayoutParams(0, MATCH_PARENT, 0.86f).apply { marginEnd = dp(14f) })
+            row.addView(rightCard, LinearLayout.LayoutParams(0, MATCH_PARENT, 1.14f))
+            body.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             return
         }
 
-        // Ready state (custom wake word exists)
+        // Ready state
         val isStdActive = all.activeNumber == null
         val customLabel = all.modelLabel(custom.number, stdName)
         val memberNames = custom.speakers.joinToString("・") { sp ->
@@ -443,15 +492,15 @@ class CustomWakeView(
         val leftCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
 
         val stdCard = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
+            orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             background = rounded(
                 if (isStdActive) surfaceMint else surface,
-                16f,
+                18f,
                 if (isStdActive) mint else borderDim,
-                1.5f,
+                1.8f,
             )
-            setPadding(dp(16f), dp(12f), dp(16f), dp(12f))
+            setPadding(dp(18f), dp(14f), dp(18f), dp(14f))
             setOnClickListener {
                 if (!isStdActive) {
                     saveLibrary({ it.select(null) }) {
@@ -461,38 +510,24 @@ class CustomWakeView(
                 }
             }
         }
-        val stdTop = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        stdTop.addView(makeText(stdName, sp = 18f, bold = true, maxLines = 1), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        stdTop.addView(
+        stdCard.addView(makeText(stdName, sp = 24f, bold = true, maxLines = 1), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        stdCard.addView(
             makeBadge(
-                str(if (isStdActive) R.string.cw_badge_active else R.string.cw_badge_standard),
+                str(if (isStdActive) R.string.cw_badge_active else R.string.cw_badge_switch),
                 if (isStdActive) mint else surface2,
                 if (isStdActive) ink else textMuted,
             ),
         )
-        stdCard.addView(stdTop, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        stdCard.addView(
-            makeText(
-                str(if (isStdActive) R.string.cw_std_active_short else R.string.cw_badge_tap_switch),
-                sp = 12f,
-                color = textMuted,
-                maxLines = 1,
-            ).apply { setPadding(0, dp(4f), 0, 0) },
-        )
 
         val customCard = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_VERTICAL
             background = rounded(
                 if (!isStdActive) surfaceMint else surface,
-                16f,
+                18f,
                 if (!isStdActive) mint else borderDim,
-                1.5f,
+                1.8f,
             )
-            setPadding(dp(16f), dp(12f), dp(16f), dp(12f))
+            setPadding(dp(18f), dp(14f), dp(18f), dp(14f))
             setOnClickListener {
                 if (custom.model != null && isStdActive) {
                     saveLibrary({ it.select(custom.number) }) {
@@ -510,39 +545,29 @@ class CustomWakeView(
         }
         customTop.addView(
             makeBadge(
-                str(if (!isStdActive) R.string.cw_badge_active else R.string.cw_badge_tap_switch),
+                str(if (!isStdActive) R.string.cw_badge_active else R.string.cw_badge_switch),
                 if (!isStdActive) mint else surface2,
                 if (!isStdActive) ink else textMuted,
             ),
         )
         customTop.addView(View(context), LinearLayout.LayoutParams(0, 1, 1f))
-        customTop.addView(
-            makeText(str(R.string.cw_family_count, custom.speakers.size), sp = 12.5f, color = mint, bold = true, maxLines = 1),
-        )
+        customTop.addView(makeText(str(R.string.cw_family_count, custom.speakers.size), sp = 16.5f, color = mint, bold = true, maxLines = 1))
         customCard.addView(customTop, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        customCard.addView(
-            makeText(customLabel, sp = 22f, bold = true, maxLines = 1).apply { setPadding(0, dp(8f), 0, dp(3f)) },
-        )
-        customCard.addView(
-            makeText(
-                if (memberNames.isNotEmpty()) "$memberNames ／ $sensLabel" else sensLabel,
-                sp = 12f,
-                color = textMuted,
-                maxLines = 1,
-            ),
-        )
+        customCard.addView(View(context), LinearLayout.LayoutParams(1, 0, 1f))
+        customCard.addView(makeText(customLabel, sp = 32f, bold = true, maxLines = 1))
+        customCard.addView(View(context), LinearLayout.LayoutParams(1, 0, 0.4f))
+        customCard.addView(makeText(memberNames.ifEmpty { sensLabel }, sp = 16.5f, color = textMuted, maxLines = 1))
 
-        leftCol.addView(stdCard, LinearLayout.LayoutParams(MATCH_PARENT, 0, 0.85f).apply { bottomMargin = dp(9f) })
-        leftCol.addView(customCard, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1.15f))
+        leftCol.addView(stdCard, LinearLayout.LayoutParams(MATCH_PARENT, 0, 0.78f).apply { bottomMargin = dp(12f) })
+        leftCol.addView(customCard, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1.22f))
 
-        // Right column: Test & Adjust + Add family / Reset
+        // Right column: Test & Adjust + Add family / Edit & Delete
         val rightCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
 
         val testCard = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = rounded(surfaceCyan, 16f, cyan, 1.5f)
-            setPadding(dp(16f), dp(12f), dp(16f), dp(12f))
+            background = rounded(surfaceCyan, 18f, cyan, 1.8f)
+            setPadding(dp(20f), dp(16f), dp(20f), dp(16f))
             setOnClickListener {
                 if (custom.model != null) {
                     testPage(custom.number)
@@ -558,136 +583,243 @@ class CustomWakeView(
             gravity = Gravity.CENTER_VERTICAL
         }
         testHead.addView(
-            makeText(str(R.string.cw_card_test_title), sp = 18.5f, color = 0xFFE0F2FE.toInt(), bold = true, maxLines = 1),
+            makeText(str(R.string.cw_card_test_title), sp = 27f, color = 0xFFE0F2FE.toInt(), bold = true, maxLines = 1),
             LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f),
         )
-        testHead.addView(makeText("→", sp = 20f, color = cyan, bold = true, maxLines = 1))
+        testHead.addView(makeText("→", sp = 28f, color = cyan, bold = true, maxLines = 1))
         testCard.addView(testHead, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        testCard.addView(
-            makeText(str(R.string.cw_card_test_desc), sp = 13f, color = textMuted, maxLines = 2).apply {
-                setPadding(0, dp(4f), 0, 0)
+        testCard.addView(View(context), LinearLayout.LayoutParams(1, 0, 1f))
+
+        val miniRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        for (lv in 1..5) {
+            miniRow.addView(
+                View(context).apply {
+                    background = rounded(if (lv <= custom.sensitivityLevel) mint else 0xFF23375E.toInt(), 4f)
+                },
+                LinearLayout.LayoutParams(dp(22f), dp(9f)).apply { marginEnd = dp(5f) },
+            )
+        }
+        miniRow.addView(
+            makeText(sensLabel, sp = 18.5f, color = mint, bold = true, maxLines = 1).apply {
+                setPadding(dp(8f), 0, 0, 0)
             },
         )
+        testCard.addView(miniRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
         val bottomCards = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
 
         val addCard = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            background = rounded(surface, 16f, borderDim, 1.5f)
-            setPadding(dp(14f), dp(11f), dp(14f), dp(11f))
+            background = rounded(surface, 18f, borderDim, 1.8f)
+            setPadding(dp(16f), dp(14f), dp(16f), dp(14f))
             setOnClickListener { launchMuseOrLocal(WakeDialogMode.ADD_MEMBER) }
         }
-        addCard.addView(
-            makeBadge(str(R.string.cw_card_add_badge), 0x2E38BDF8, 0xFF7DD3FC.toInt(), sp = 11.5f),
-            LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT),
-        )
+        addCard.addView(makeBadge(str(R.string.cw_card_add_badge), 0x3638BDF8, cyanLight, sp = 14.5f), LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
         addCard.addView(View(context), LinearLayout.LayoutParams(1, 0, 1f))
-        addCard.addView(makeText(str(R.string.cw_card_add_title), sp = 15.5f, bold = true, maxLines = 1))
-        addCard.addView(
-            makeText(str(R.string.cw_card_add_desc), sp = 11.5f, color = textMuted, maxLines = 1).apply {
-                setPadding(0, dp(2f), 0, 0)
-            },
-        )
+        addCard.addView(makeText(str(R.string.cw_card_add_title), sp = 22f, bold = true, maxLines = 1))
 
-        val resetCard = LinearLayout(context).apply {
+        val manageCard = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            background = rounded(surface, 16f, borderDim, 1.5f)
-            setPadding(dp(14f), dp(11f), dp(14f), dp(11f))
-            setOnClickListener { showResetOverlay() }
+            background = rounded(surface, 18f, borderDim, 1.8f)
+            setPadding(dp(16f), dp(14f), dp(16f), dp(14f))
+            setOnClickListener { managePage(custom.number) }
         }
-        resetCard.addView(
-            makeBadge(str(R.string.cw_card_reset_badge), surface2, textMuted, sp = 11.5f),
-            LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT),
-        )
-        resetCard.addView(View(context), LinearLayout.LayoutParams(1, 0, 1f))
-        resetCard.addView(makeText(str(R.string.cw_card_reset_title), sp = 15.5f, bold = true, maxLines = 1))
-        resetCard.addView(
-            makeText(str(R.string.cw_card_reset_desc), sp = 11.5f, color = textMuted, maxLines = 1).apply {
-                setPadding(0, dp(2f), 0, 0)
-            },
-        )
+        manageCard.addView(makeBadge(str(R.string.cw_card_manage_badge), surface2, textMuted, sp = 14.5f), LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        manageCard.addView(View(context), LinearLayout.LayoutParams(1, 0, 1f))
+        manageCard.addView(makeText(str(R.string.cw_card_manage_title), sp = 22f, bold = true, maxLines = 1))
 
-        bottomCards.addView(addCard, LinearLayout.LayoutParams(0, MATCH_PARENT, 1.1f).apply { marginEnd = dp(9f) })
-        bottomCards.addView(resetCard, LinearLayout.LayoutParams(0, MATCH_PARENT, 0.9f))
+        bottomCards.addView(addCard, LinearLayout.LayoutParams(0, MATCH_PARENT, 1.0f).apply { marginEnd = dp(12f) })
+        bottomCards.addView(manageCard, LinearLayout.LayoutParams(0, MATCH_PARENT, 1.0f))
 
-        rightCol.addView(testCard, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1.05f).apply { bottomMargin = dp(9f) })
-        rightCol.addView(bottomCards, LinearLayout.LayoutParams(MATCH_PARENT, 0, 0.95f))
+        rightCol.addView(testCard, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1.06f).apply { bottomMargin = dp(12f) })
+        rightCol.addView(bottomCards, LinearLayout.LayoutParams(MATCH_PARENT, 0, 0.94f))
 
-        cols.addView(leftCol, LinearLayout.LayoutParams(0, MATCH_PARENT, 0.39f).apply { marginEnd = dp(12f) })
-        cols.addView(rightCol, LinearLayout.LayoutParams(0, MATCH_PARENT, 0.61f))
-
-        body.addView(cols, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f).apply { bottomMargin = dp(8f) })
-        body.addView(makeHintStrip(str(R.string.cw_hint_ready)))
+        cols.addView(leftCol, LinearLayout.LayoutParams(0, MATCH_PARENT, 0.88f).apply { marginEnd = dp(14f) })
+        cols.addView(rightCol, LinearLayout.LayoutParams(0, MATCH_PARENT, 1.12f))
+        body.addView(cols, LinearLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
     }
 
-    private fun makeHintStrip(text: String): View = FrameLayout(context).apply {
-        background = rounded(0x1638BDF8, 10f, 0x3D38BDF8, 1f)
-        setPadding(dp(12f), dp(7f), dp(12f), dp(7f))
-        addView(makeText(text, sp = 12f, color = 0xFFCBD9F0.toInt(), maxLines = 1))
-    }
+    // -------------------------------------------------------------------------
+    // Screen ①-B: Edit & Delete (2x2 large 5.5" cards) + Family Management
+    // -------------------------------------------------------------------------
+    private fun managePage(modelNumber: Int) {
+        val profile = library.profileOrNull(modelNumber) ?: return homePage()
+        val label = library.modelLabel(profile.number, host.standardWakeName)
+        val body = buildScaffold(
+            title = str(R.string.cw_manage_title),
+            backLabel = str(R.string.cw_back),
+            onBack = ::homePage,
+            rightPill = label,
+        )
 
-    private fun showResetOverlay() {
-        val scrim = FrameLayout(context).apply {
-            setBackgroundColor(0xD0060A16.toInt())
-            isClickable = true
-        }
-        val card = LinearLayout(context).apply {
+        fun makeActionCard(
+            badge: String,
+            badgeBg: Int,
+            badgeFg: Int,
+            title: String,
+            cardBg: Int,
+            cardBorder: Int,
+            onClick: () -> Unit,
+        ) = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            background = rounded(0xFF17233E.toInt(), 18f, borderDim, 1.5f)
-            setPadding(dp(22f), dp(18f), dp(22f), dp(18f))
+            background = rounded(cardBg, 18f, cardBorder, 1.8f)
+            setPadding(dp(18f), dp(14f), dp(18f), dp(14f))
+            setOnClickListener { onClick() }
+            addView(makeBadge(badge, badgeBg, badgeFg, sp = 15f), LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+            addView(View(context), LinearLayout.LayoutParams(1, 0, 1f))
+            addView(makeText(title, sp = 24f, bold = true, maxLines = 1))
         }
-        card.addView(makeText(str(R.string.cw_card_reset_title), sp = 19f, bold = true))
-        card.addView(
-            makeText(str(R.string.cw_modal_reset_desc), sp = 13.5f, color = textMuted, maxLines = 2).apply {
-                setPadding(0, dp(6f), 0, dp(12f))
-            },
+
+        val topRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        topRow.addView(
+            makeActionCard(
+                badge = str(R.string.cw_manage_edit_badge),
+                badgeBg = 0x3638BDF8,
+                badgeFg = cyanLight,
+                title = str(R.string.cw_manage_edit_title),
+                cardBg = surfaceCyan,
+                cardBorder = cyan,
+            ) { launchMuseOrLocal(WakeDialogMode.EDIT) },
+            LinearLayout.LayoutParams(0, MATCH_PARENT, 1f).apply { marginEnd = dp(12f) },
         )
-        card.addView(
-            makeButton(str(R.string.cw_modal_recreate), bg = amber, fg = ink, sp = 15f, heightDp = 44f) {
-                removeView(scrim)
-                launchMuseOrLocal(WakeDialogMode.NEW)
-            },
-            LinearLayout.LayoutParams(MATCH_PARENT, dp(44f)).apply { bottomMargin = dp(8f) },
+        topRow.addView(
+            makeActionCard(
+                badge = str(R.string.cw_manage_members_badge, profile.speakers.size),
+                badgeBg = 0x2E9AF4E3,
+                badgeFg = mint,
+                title = str(R.string.cw_manage_members_title),
+                cardBg = surface,
+                cardBorder = borderDim,
+            ) { membersPage(modelNumber) },
+            LinearLayout.LayoutParams(0, MATCH_PARENT, 1f),
         )
-        card.addView(
-            makeButton(
-                str(R.string.cw_modal_erase_all, host.standardWakeName),
-                bg = dangerBg,
-                fg = dangerText,
-                stroke = dangerBorder,
-                sp = 15f,
-                heightDp = 44f,
+
+        val bottomRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        bottomRow.addView(
+            makeActionCard(
+                badge = str(R.string.cw_manage_recreate_badge),
+                badgeBg = 0x36FBBF24,
+                badgeFg = amberLight,
+                title = str(R.string.cw_manage_recreate_title),
+                cardBg = surfaceAmber,
+                cardBorder = amber,
+            ) { launchMuseOrLocal(WakeDialogMode.NEW) },
+            LinearLayout.LayoutParams(0, MATCH_PARENT, 1f).apply { marginEnd = dp(12f) },
+        )
+        bottomRow.addView(
+            makeActionCard(
+                badge = str(R.string.cw_manage_erase_badge),
+                badgeBg = 0x44B93855,
+                badgeFg = dangerText,
+                title = str(R.string.cw_manage_erase_title),
+                cardBg = dangerBg,
+                cardBorder = dangerBorder,
             ) {
-                removeView(scrim)
-                saveLibrary({ WakeLibrary() }) {
-                    toastRes(R.string.cw_toast_erased, host.standardWakeName)
-                    homePage()
+                confirmDialog(
+                    str(R.string.cw_erase_confirm_title, host.standardWakeName),
+                    str(R.string.cw_delete),
+                ) {
+                    saveLibrary({ WakeLibrary() }) {
+                        toastRes(R.string.cw_toast_erased, host.standardWakeName)
+                        homePage()
+                    }
                 }
             },
-            LinearLayout.LayoutParams(MATCH_PARENT, dp(44f)).apply { bottomMargin = dp(8f) },
+            LinearLayout.LayoutParams(0, MATCH_PARENT, 1f),
         )
-        card.addView(
-            makeButton(str(R.string.cw_cancel), bg = surface2, fg = textPrimary, stroke = borderDim, sp = 14f, heightDp = 40f) {
-                removeView(scrim)
-            },
-            LinearLayout.LayoutParams(MATCH_PARENT, dp(40f)),
+
+        body.addView(topRow, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f).apply { bottomMargin = dp(12f) })
+        body.addView(bottomRow, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+    }
+
+    private fun membersPage(modelNumber: Int) {
+        val profile = library.profileOrNull(modelNumber) ?: return homePage()
+        val label = library.modelLabel(profile.number, host.standardWakeName)
+        val body = buildScaffold(
+            title = str(R.string.cw_members_title),
+            backLabel = str(R.string.cw_back),
+            onBack = { managePage(modelNumber) },
+            rightPill = label,
         )
-        scrim.addView(card, LayoutParams(dp(460f), WRAP_CONTENT, Gravity.CENTER))
-        addView(scrim, LayoutParams(MATCH_PARENT, MATCH_PARENT))
+
+        val list = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        for (speaker in profile.speakers) {
+            val spName = speaker.alias.ifBlank { str(R.string.cw_member_default, speaker.number) }
+            val row = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = rounded(surface, 16f, borderDim, 1.5f)
+                setPadding(dp(20f), dp(14f), dp(16f), dp(14f))
+            }
+            val info = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+            info.addView(makeText(spName, sp = 24f, bold = true, maxLines = 1))
+            info.addView(
+                makeText(str(R.string.cw_members_clips, speaker.clips.size), sp = 16f, color = textMuted, maxLines = 1)
+                    .apply { setPadding(0, dp(3f), 0, 0) },
+            )
+            row.addView(info, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            row.addView(
+                makeButton(
+                    title = str(R.string.cw_delete),
+                    bg = dangerBg,
+                    fg = dangerText,
+                    stroke = dangerBorder,
+                    sp = 18f,
+                    heightDp = 46f,
+                    radiusDp = 12f,
+                ) {
+                    val isLast = profile.speakers.size <= 1
+                    val msg = if (isLast) {
+                        str(R.string.cw_member_remove_last_confirm, spName, host.standardWakeName)
+                    } else {
+                        str(R.string.cw_member_remove_confirm, spName)
+                    }
+                    confirmDialog(msg, str(R.string.cw_delete)) {
+                        saveLibrary({ lib ->
+                            val after = lib.update(modelNumber) { it.removeSpeaker(speaker.number) }
+                            if (after.profile(modelNumber).speakers.isEmpty()) after.removeModel(modelNumber) else after
+                        }) {
+                            val updated = library.profileOrNull(modelNumber)
+                            if (updated == null) {
+                                homePage()
+                            } else if (library.canTrain(updated)) {
+                                startTraining(modelNumber)
+                            } else {
+                                membersPage(modelNumber)
+                            }
+                        }
+                    }
+                },
+                LinearLayout.LayoutParams(dp(120f), dp(46f)),
+            )
+            list.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(10f) })
+        }
+
+        val scroll = ScrollView(context).apply {
+            isScrollbarFadingEnabled = false
+            addView(list, LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        }
+        body.addView(scroll, LinearLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
     }
 
     private fun launchMuseOrLocal(mode: WakeDialogMode) {
         if (host.startMuseSetup(mode)) {
-            // Close this view cleanly without clobbering the just-started voice call
             visibility = GONE
             liveHitJob?.cancel()
             liveHitJob = null
+            stopTicker()
             operation?.cancel()
             operation = null
             removeAllViews()
             return
         }
-        // Offline / disconnected fallback: proceed directly into local hands-free enrollment
+        if (mode == WakeDialogMode.EDIT) {
+            toastRes(R.string.cw_unavailable)
+            return
+        }
         val enrollMode = if (mode == WakeDialogMode.ADD_MEMBER) WakeEnrollmentMode.ADD_MEMBER else WakeEnrollmentMode.NEW
         val existingName = if (enrollMode == WakeEnrollmentMode.ADD_MEMBER) library.primaryProfile?.name.orEmpty() else ""
         startLocalEnrollment(
@@ -702,10 +834,11 @@ class CustomWakeView(
     }
 
     // -------------------------------------------------------------------------
-    // Screen ③: Local Hands-Free Enrollment Router
+    // Local Hands-Free Enrollment Router
     // -------------------------------------------------------------------------
     private fun startLocalEnrollment(request: WakeEnrollmentRequest, initialSettleMs: Long = 0L) {
         operation?.cancel()
+        stopTicker()
         engine.clearActiveSessionState()
 
         when (request.mode) {
@@ -745,11 +878,10 @@ class CustomWakeView(
                     val cleared = lib.clearCustomProfiles()
                     val modelNum = cleared.nextModel
                     createdModelNum = modelNum
-                    val added = cleared.addModel(storedName).update(modelNum) { p ->
+                    cleared.addModel(storedName).update(modelNum) { p ->
                         createdMemberNum = p.nextMember
                         p.addSpeaker(alias)
                     }
-                    added
                 }) {
                     if (library.householdSounds.size < MIN_HOUSEHOLD_SOUNDS) {
                         roomNoisePage(createdModelNum, createdMemberNum, chosenWake, initialSettleMs)
@@ -761,8 +893,76 @@ class CustomWakeView(
         }
     }
 
+    /** Runs a smooth 60ms countdown on the ring + bottom bar (draining 1 -> 0). */
+    private suspend fun runPrepCountdown(
+        durationMs: Long,
+        ring: ProgressRingView,
+        timeBar: TimeBarRow,
+        playTicks: Boolean = false,
+    ) {
+        val totalSec = (durationMs / 1000f).coerceAtLeast(0.5f)
+        val start = SystemClock.elapsedRealtime()
+        var lastCeil = Int.MAX_VALUE
+        while (true) {
+            val elapsed = SystemClock.elapsedRealtime() - start
+            val remMs = (durationMs - elapsed).coerceAtLeast(0L)
+            val remSec = remMs / 1000f
+            val secInt = ceil(remSec).toInt().coerceAtLeast(1)
+            val frac = (remMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+            ring.configure(
+                progress = frac,
+                ringColor = amber,
+                trackColor = 0xFF2A251B.toInt(),
+                primaryText = secInt.toString(),
+                secondaryText = str(R.string.cw_ring_start_in),
+                primarySp = 48f,
+                secondarySp = 15.5f,
+            )
+            timeBar.update(frac, amber, str(R.string.cw_bar_start_in, secInt), amberLight)
+            if (playTicks && secInt < lastCeil && lastCeil != Int.MAX_VALUE) {
+                WakeCuePlayer.playTick()
+            }
+            lastCeil = secInt
+            if (remMs <= 0L) break
+            delay(65L)
+        }
+    }
+
+    /** Starts an async 65ms live countdown ticker synced to an active mic capture window. */
+    private fun startCaptureTicker(
+        durationMs: Long,
+        ring: ProgressRingView,
+        timeBar: TimeBarRow,
+        color: Int,
+        trackColor: Int,
+        labelColor: Int,
+    ) {
+        stopTicker()
+        val start = SystemClock.elapsedRealtime()
+        countdownTickerJob = scope.launch {
+            while (isActive) {
+                val elapsed = SystemClock.elapsedRealtime() - start
+                val remMs = (durationMs - elapsed).coerceAtLeast(0L)
+                val frac = (remMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+                val remStr = String.format(Locale.ROOT, "%.1f", remMs / 1000f)
+                ring.configure(
+                    progress = frac,
+                    ringColor = color,
+                    trackColor = trackColor,
+                    primaryText = remStr,
+                    secondaryText = str(R.string.cw_ring_sec),
+                    primarySp = 46f,
+                    secondarySp = 16f,
+                )
+                timeBar.update(frac, color, str(R.string.cw_bar_remaining, remStr), labelColor)
+                if (remMs <= 0L) break
+                delay(65L)
+            }
+        }
+    }
+
     // -------------------------------------------------------------------------
-    // Screen ③-A: Room Noise (3 x 4s automatic hands-free)
+    // Screen ③: Room Noise (Prep countdown -> 3 x 4.0s live ring + timebar)
     // -------------------------------------------------------------------------
     private fun roomNoisePage(
         modelNumber: Int,
@@ -774,106 +974,104 @@ class CustomWakeView(
         val total = MIN_HOUSEHOLD_SOUNDS
         val startCount = library.householdSounds.size.coerceIn(0, total)
         if (startCount >= total) {
-            voiceEnrollmentPage(modelNumber, memberNumber, displayWakeName)
+            voiceEnrollmentPage(modelNumber, memberNumber, displayWakeName, initialSettleMs)
             return
         }
 
-        val pillView = makeBadge("", surface2, mint, sp = 12.5f).apply {
-            background = rounded(surface2, 99f, borderDim, 1f)
-            setPadding(dp(12f), dp(5f), dp(12f), dp(5f))
+        val pillView = makeBadge("1 / $total", surface2, mint, sp = 16f).apply {
+            background = rounded(surface2, 99f, borderBtn, 1.5f)
+            setPadding(dp(14f), dp(6f), dp(14f), dp(6f))
         }
         val body = buildScaffold(
             title = str(R.string.cw_room_title),
             backLabel = str(R.string.cw_stop),
             onBack = {
                 operation?.cancel()
+                stopTicker()
                 engine.clearActiveSessionState()
                 homePage()
             },
             headerExtra = pillView,
         )
-        body.gravity = Gravity.CENTER_HORIZONTAL
 
-        val segRow = LinearLayout(context).apply {
+        val card = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(surfaceCyan, 18f, cyan, 1.8f)
+            setPadding(dp(26f), dp(16f), dp(26f), dp(16f))
         }
+        val ring = ProgressRingView(context)
+        val rightCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        val mainPrompt = makeText(str(R.string.cw_room_prep_prompt), sp = 34f, bold = true, maxLines = 2)
+        val segRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
         val segs = List(total) {
-            View(context).apply { background = rounded(surface2, 99f) }
+            View(context).apply { background = rounded(0xFF1F3156.toInt(), 99f) }
         }
-        segs.forEachIndexed { i, v ->
+        segs.forEachIndexed { idx, v ->
             segRow.addView(
                 v,
-                LinearLayout.LayoutParams(dp(76f), dp(8f)).apply {
-                    if (i < total - 1) marginEnd = dp(10f)
+                LinearLayout.LayoutParams(0, dp(11f), 1f).apply {
+                    if (idx < total - 1) marginEnd = dp(10f)
                 },
             )
         }
-        body.addView(segRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(16f) })
+        rightCol.addView(mainPrompt, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(18f) })
+        rightCol.addView(segRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
-        val centerRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-        }
-        val orb = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            background = oval(0x2238BDF8, cyan, 4f)
-        }
-        val orbBig = makeText("", sp = 28f, bold = true, center = true, maxLines = 1)
-        val orbSub = makeText(str(R.string.cw_room_orb_sub), sp = 12f, color = textMuted, center = true, maxLines = 1)
-        orb.addView(orbBig)
-        orb.addView(orbSub)
+        card.addView(ring, LinearLayout.LayoutParams(dp(190f), dp(190f)).apply { marginEnd = dp(28f) })
+        card.addView(rightCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
 
-        val textCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-        val mainPrompt = makeText(str(R.string.cw_room_prompt), sp = 22f, bold = true, maxLines = 3)
-        val descView = makeText(str(R.string.cw_room_desc), sp = 13.5f, color = textMuted, maxLines = 3).apply {
-            setPadding(0, dp(8f), 0, 0)
-        }
-        textCol.addView(mainPrompt)
-        textCol.addView(descView)
+        val timeBar = TimeBarRow()
+        body.addView(card, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f).apply { bottomMargin = dp(10f) })
+        body.addView(timeBar.root, LinearLayout.LayoutParams(MATCH_PARENT, dp(34f)))
 
-        centerRow.addView(orb, LinearLayout.LayoutParams(dp(120f), dp(120f)).apply { marginEnd = dp(26f) })
-        centerRow.addView(textCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        body.addView(centerRow, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
-        body.addView(makeText(str(R.string.cw_room_footer), sp = 12f, color = textMuted, center = true, maxLines = 1))
-
-        fun renderStep(stepOneBased: Int, warn: Boolean) {
-            pillView.text = if (displayWakeName.isNotBlank()) "$displayWakeName · $stepOneBased / $total" else "$stepOneBased / $total"
+        fun updateSegments(stepOneBased: Int, color: Int) {
+            pillView.text = "$stepOneBased / $total"
             segs.forEachIndexed { idx, v ->
-                val color = when {
+                val c = when {
                     idx + 1 < stepOneBased -> mint
-                    idx + 1 == stepOneBased -> if (warn) amber else cyan
-                    else -> surface2
+                    idx + 1 == stepOneBased -> color
+                    else -> 0xFF1F3156.toInt()
                 }
-                v.background = rounded(color, 99f)
+                v.background = rounded(c, 99f)
             }
-            orb.background = oval(if (warn) 0x22FBBF24 else 0x2238BDF8, if (warn) amber else cyan, 4f)
-            orbBig.text = "$stepOneBased/$total"
-            orbSub.text = str(if (warn) R.string.cw_room_orb_retry else R.string.cw_room_orb_sub)
-            mainPrompt.setTextColor(if (warn) amber else textPrimary)
-            mainPrompt.text = str(if (warn) R.string.cw_room_retry_prompt else R.string.cw_room_prompt)
         }
 
         operation = scope.launch {
-            if (initialSettleMs > 0L) delay(initialSettleMs)
             var collected = startCount
+            // Visible amber prep countdown so the user knows exactly when recording begins
+            card.background = rounded(surfaceAmber, 18f, amber, 1.8f)
+            mainPrompt.setTextColor(amberLight)
+            mainPrompt.text = str(R.string.cw_room_prep_prompt)
+            updateSegments(collected + 1, amber)
+            runPrepCountdown(maxOf(1_500L, initialSettleMs), ring, timeBar)
+
             while (collected < total) {
                 val step = collected + 1
-                renderStep(step, warn = false)
-                delay(280L)
+                card.background = rounded(surfaceCyan, 18f, cyan, 1.8f)
+                mainPrompt.setTextColor(textPrimary)
+                mainPrompt.text = str(R.string.cw_room_prompt)
+                updateSegments(step, cyan)
+
                 val clip = try {
-                    engine.recordNegativeClip()
+                    engine.recordNegativeClip {
+                        post { startCaptureTicker(4_000L, ring, timeBar, cyan, 0xFF1C2D4F.toInt(), cyanLight) }
+                    }
                 } catch (e: CancellationException) {
+                    stopTicker()
                     if (e !is TimeoutCancellationException) throw e
                     null
                 } catch (_: Exception) {
+                    stopTicker()
                     null
                 }
+                stopTicker()
                 if (clip == null) {
-                    renderStep(step, warn = true)
+                    card.background = rounded(surfaceAmber, 18f, amber, 1.8f)
+                    mainPrompt.setTextColor(amberLight)
+                    mainPrompt.text = str(R.string.cw_room_retry_prompt)
                     WakeCuePlayer.playRetry()
-                    delay(900L)
+                    runPrepCountdown(1_500L, ring, timeBar)
                     continue
                 }
                 withContext(Dispatchers.IO) {
@@ -888,7 +1086,7 @@ class CustomWakeView(
     }
 
     // -------------------------------------------------------------------------
-    // Screen ③-B: Voice Enrollment (Hands-Free 5 near -> 3 far -> 2 talk)
+    // Screen ④: Voice Enrollment (Prep Countdown + Live Remaining Ring & Bar)
     // -------------------------------------------------------------------------
     private fun voiceEnrollmentPage(
         modelNumber: Int,
@@ -905,28 +1103,33 @@ class CustomWakeView(
         } else {
             str(R.string.cw_voice_title_generic)
         }
+        val statusPill = makeBadge(displayWakeName.ifBlank { str(R.string.cw_pill_recording) }, surface2, mint, sp = 16f).apply {
+            background = rounded(surface2, 99f, borderBtn, 1.5f)
+            setPadding(dp(14f), dp(6f), dp(14f), dp(6f))
+        }
         val body = buildScaffold(
             title = title,
             backLabel = str(R.string.cw_stop),
             onBack = {
                 operation?.cancel()
+                stopTicker()
                 engine.clearActiveSessionState()
                 homePage()
             },
-            rightPill = displayWakeName.takeIf { it.isNotBlank() },
+            headerExtra = statusPill,
         )
 
-        // 3-step top indicator bar
-        val stepBar = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        // 3 big step pills
+        val stepStrip = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
         fun makeSeg(label: String): Pair<LinearLayout, TextView> {
             val seg = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                background = rounded(surface, 10f, borderDim, 1.2f)
-                setPadding(dp(12f), dp(6f), dp(12f), dp(6f))
+                background = rounded(surface, 12f, borderDim, 1.5f)
+                setPadding(dp(14f), dp(6f), dp(14f), dp(6f))
             }
-            val nameV = makeText(label, sp = 12f, color = textMuted, bold = true, maxLines = 1)
-            val valV = makeText("", sp = 12f, color = textMuted, bold = true, maxLines = 1)
+            val nameV = makeText(label, sp = 16.5f, color = textMuted, bold = true, maxLines = 1)
+            val valV = makeText("", sp = 16.5f, color = textMuted, bold = true, maxLines = 1)
             seg.addView(nameV, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             seg.addView(valV)
             return seg to valV
@@ -934,74 +1137,54 @@ class CustomWakeView(
         val (segNear, segNearVal) = makeSeg(str(R.string.cw_step_near))
         val (segFar, segFarVal) = makeSeg(str(R.string.cw_step_far))
         val (segTalk, segTalkVal) = makeSeg(str(R.string.cw_step_talk))
-        stepBar.addView(segNear, LinearLayout.LayoutParams(0, dp(32f), 1f).apply { marginEnd = dp(8f) })
-        stepBar.addView(segFar, LinearLayout.LayoutParams(0, dp(32f), 1f).apply { marginEnd = dp(8f) })
-        stepBar.addView(segTalk, LinearLayout.LayoutParams(0, dp(32f), 1f))
-        body.addView(stepBar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(10f) })
+        stepStrip.addView(segNear, LinearLayout.LayoutParams(0, dp(38f), 1f).apply { marginEnd = dp(8f) })
+        stepStrip.addView(segFar, LinearLayout.LayoutParams(0, dp(38f), 1f).apply { marginEnd = dp(8f) })
+        stepStrip.addView(segTalk, LinearLayout.LayoutParams(0, dp(38f), 1f))
+        body.addView(stepStrip, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(10f) })
 
-        // Main container (swaps between recording card and 1-person-done card)
         val mainSlot = FrameLayout(context)
-        body.addView(mainSlot, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f).apply { bottomMargin = dp(8f) })
+        body.addView(mainSlot, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f).apply { bottomMargin = dp(10f) })
 
-        // Bottom controls
-        val bottomRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
         val undoBtn = makeButton(
             title = str(R.string.cw_voice_undo),
             bg = surface2,
             fg = textPrimary,
-            stroke = borderDim,
-            sp = 13f,
-            heightDp = 36f,
+            stroke = borderBtn,
+            sp = 15.5f,
+            heightDp = 38f,
             radiusDp = 10f,
         ) {}
-        val footerNote = makeText(str(R.string.cw_voice_footer), sp = 12f, color = textMuted, maxLines = 1).apply {
-            gravity = Gravity.END or Gravity.CENTER_VERTICAL
-        }
-        bottomRow.addView(undoBtn, LinearLayout.LayoutParams(WRAP_CONTENT, dp(36f)))
-        bottomRow.addView(footerNote, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        body.addView(bottomRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        val timeBar = TimeBarRow(leftAction = undoBtn)
+        body.addView(timeBar.root, LinearLayout.LayoutParams(MATCH_PARENT, dp(38f)))
 
-        // Build recording card inside mainSlot
+        // Recording card inside mainSlot
         val recCard = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = rounded(surfaceCyan, 16f, cyan, 1.5f)
-            setPadding(dp(22f), dp(16f), dp(22f), dp(16f))
+            background = rounded(surfaceCyan, 18f, cyan, 1.8f)
+            setPadding(dp(24f), dp(14f), dp(24f), dp(14f))
         }
-        val orb = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            background = oval(0x2238BDF8, cyan, 4f)
-        }
-        val orbBig = makeText("", sp = 28f, bold = true, center = true, maxLines = 1)
-        val orbSub = makeText(str(R.string.cw_orb_preparing), sp = 12f, color = textMuted, center = true, maxLines = 1)
-        orb.addView(orbBig)
-        orb.addView(orbSub)
-
-        val promptCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-        val promptTitle = makeText("", sp = 22f, bold = true, maxLines = 3)
-        val exampleChip = makeText("", sp = 13.5f, color = mint, bold = true, maxLines = 1).apply {
-            background = rounded(0x209AF4E3, 10f, 0x559AF4E3, 1f)
-            setPadding(dp(12f), dp(6f), dp(12f), dp(6f))
-            visibility = GONE
-        }
-        val warnText = makeText("", sp = 13f, color = amber, bold = true, maxLines = 2).apply {
+        val ring = ProgressRingView(context)
+        val rightCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        val topTag = makeText("", sp = 18.5f, color = cyanLight, bold = true, maxLines = 1)
+        val mainPhrase = makeText("", sp = 38f, color = textPrimary, bold = true, maxLines = 2).apply {
             setPadding(0, dp(6f), 0, 0)
+        }
+        val subChip = makeText("", sp = 21f, color = textPrimary, bold = true, maxLines = 1).apply {
+            background = rounded(0x289AF4E3, 12f, 0x889AF4E3.toInt(), 1.5f)
+            setPadding(dp(14f), dp(8f), dp(14f), dp(8f))
             visibility = GONE
         }
-        val resumeBtn = makeButton(str(R.string.cw_voice_resume), bg = mint, fg = ink, sp = 14.5f, heightDp = 40f) {}.apply {
+        val resumeBtn = makeButton(str(R.string.cw_voice_resume), bg = mint, fg = ink, sp = 18f, heightDp = 46f) {}.apply {
             visibility = GONE
         }
-        promptCol.addView(promptTitle)
-        promptCol.addView(exampleChip, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = dp(8f) })
-        promptCol.addView(warnText)
-        promptCol.addView(resumeBtn, LinearLayout.LayoutParams(dp(180f), dp(40f)).apply { topMargin = dp(8f) })
+        rightCol.addView(topTag)
+        rightCol.addView(mainPhrase)
+        rightCol.addView(subChip, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = dp(10f) })
+        rightCol.addView(resumeBtn, LinearLayout.LayoutParams(dp(180f), dp(46f)).apply { topMargin = dp(10f) })
 
-        recCard.addView(orb, LinearLayout.LayoutParams(dp(116f), dp(116f)).apply { marginEnd = dp(24f) })
-        recCard.addView(promptCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        recCard.addView(ring, LinearLayout.LayoutParams(dp(174f), dp(174f)).apply { marginEnd = dp(26f) })
+        recCard.addView(rightCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         mainSlot.addView(recCard, LayoutParams(MATCH_PARENT, MATCH_PARENT))
 
         fun styleSeg(seg: LinearLayout, valView: TextView, state: String, rightText: String) {
@@ -1009,50 +1192,51 @@ class CustomWakeView(
             val labelView = seg.getChildAt(0) as TextView
             when (state) {
                 "cyan" -> {
-                    seg.background = rounded(0x2638BDF8, 10f, cyan, 1.3f)
+                    seg.background = rounded(0x3638BDF8, 12f, cyan, 1.8f)
                     labelView.setTextColor(textPrimary); valView.setTextColor(textPrimary)
                 }
                 "amber" -> {
-                    seg.background = rounded(0x26FBBF24, 10f, amber, 1.3f)
-                    labelView.setTextColor(amber); valView.setTextColor(amber)
+                    seg.background = rounded(0x36FBBF24, 12f, amber, 1.8f)
+                    labelView.setTextColor(amberLight); valView.setTextColor(amberLight)
                 }
                 "mint" -> {
-                    seg.background = rounded(0x229AF4E3, 10f, mint, 1.3f)
+                    seg.background = rounded(0x309AF4E3, 12f, mint, 1.8f)
                     labelView.setTextColor(mint); valView.setTextColor(mint)
                 }
                 "done" -> {
-                    seg.background = rounded(0x189AF4E3, 10f, 0x559AF4E3, 1f)
+                    seg.background = rounded(0x229AF4E3, 12f, 0x809AF4E3.toInt(), 1.5f)
                     labelView.setTextColor(mint); valView.setTextColor(mint)
                 }
                 else -> {
-                    seg.background = rounded(surface, 10f, borderDim, 1f)
+                    seg.background = rounded(surface, 12f, borderDim, 1.5f)
                     labelView.setTextColor(textMuted); valView.setTextColor(textMuted)
                 }
             }
         }
 
         fun showDoneCard() {
-            styleSeg(segNear, segNearVal, "done", str(R.string.cw_step_done))
-            styleSeg(segFar, segFarVal, "done", str(R.string.cw_step_done))
-            styleSeg(segTalk, segTalkVal, "done", str(R.string.cw_step_done))
-            bottomRow.visibility = GONE
+            stopTicker()
+            styleSeg(segNear, segNearVal, "done", "✓")
+            styleSeg(segFar, segFarVal, "done", "✓")
+            styleSeg(segTalk, segTalkVal, "done", "✓")
+            timeBar.root.visibility = GONE
             mainSlot.removeAllViews()
 
             val doneCard = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
-                background = rounded(surfaceMint, 16f, mint, 1.5f)
-                setPadding(dp(20f), dp(16f), dp(20f), dp(16f))
+                background = rounded(surfaceMint, 18f, mint, 1.8f)
+                setPadding(dp(22f), dp(18f), dp(22f), dp(18f))
             }
             val doneBadge = if (memberLabel.isNotBlank()) {
                 str(R.string.cw_voice_done_named, memberLabel)
             } else {
                 str(R.string.cw_voice_done_generic)
             }
-            doneCard.addView(makeBadge(doneBadge, mint, ink, sp = 13f))
+            doneCard.addView(makeBadge(doneBadge, mint, ink, sp = 17f))
             doneCard.addView(
-                makeText(str(R.string.cw_voice_done_question), sp = 21f, bold = true, center = true).apply {
-                    setPadding(0, dp(14f), 0, dp(16f))
+                makeText(str(R.string.cw_voice_done_question), sp = 28f, bold = true, center = true).apply {
+                    setPadding(0, dp(16f), 0, dp(18f))
                 },
             )
             val btnRow = LinearLayout(context).apply {
@@ -1064,28 +1248,29 @@ class CustomWakeView(
                     str(R.string.cw_voice_add_another),
                     bg = surface2,
                     fg = textPrimary,
-                    stroke = borderDim,
-                    sp = 14.5f,
-                    heightDp = 46f,
+                    stroke = borderBtn,
+                    sp = 19f,
+                    heightDp = 56f,
                 ) { launchMuseOrLocal(WakeDialogMode.ADD_MEMBER) },
-                LinearLayout.LayoutParams(WRAP_CONTENT, dp(46f)).apply { marginEnd = dp(12f) },
+                LinearLayout.LayoutParams(WRAP_CONTENT, dp(56f)).apply { marginEnd = dp(14f) },
             )
             btnRow.addView(
                 makeButton(
                     str(R.string.cw_voice_finish_train),
                     bg = mint,
                     fg = ink,
-                    sp = 15.5f,
-                    heightDp = 46f,
+                    sp = 20f,
+                    heightDp = 56f,
                 ) { startTraining(modelNumber) },
-                LinearLayout.LayoutParams(WRAP_CONTENT, dp(46f)),
+                LinearLayout.LayoutParams(WRAP_CONTENT, dp(56f)),
             )
             doneCard.addView(btnRow)
             mainSlot.addView(doneCard, LayoutParams(MATCH_PARENT, MATCH_PARENT))
         }
 
-        fun runLoop(initialWarn: String = "", settleMs: Long = 0L) {
+        fun runLoop(settleMs: Long = 0L) {
             operation?.cancel()
+            stopTicker()
             resumeBtn.visibility = GONE
             val currentSpeaker = library.profileOrNull(modelNumber)?.speakers?.firstOrNull { it.number == memberNumber }
                 ?: return homePage()
@@ -1098,6 +1283,7 @@ class CustomWakeView(
             undoBtn.setReady(currentSpeaker.clips.isNotEmpty() || currentSpeaker.talkClips.isNotEmpty())
             undoBtn.setOnClickListener {
                 operation?.cancel()
+                stopTicker()
                 engine.clearActiveSessionState()
                 saveLibrary({ lib ->
                     lib.update(modelNumber) { p ->
@@ -1106,118 +1292,110 @@ class CustomWakeView(
                         }
                     }
                 }) {
-                    runLoop(str(R.string.cw_voice_undo_done))
+                    runLoop()
                 }
             }
 
             operation = scope.launch {
-                if (settleMs > 0L) delay(settleMs)
-                var pendingWarn = initialWarn
+                if (settleMs > 0L) {
+                    recCard.background = rounded(surfaceAmber, 18f, amber, 1.8f)
+                    topTag.setTextColor(amberLight)
+                    topTag.text = str(R.string.cw_prep_badge)
+                    mainPhrase.setTextColor(amberLight)
+                    mainPhrase.text = str(R.string.cw_prep_start_title)
+                    subChip.visibility = GONE
+                    runPrepCountdown(maxOf(1_500L, settleMs), ring, timeBar)
+                }
+
                 for (step in steps) {
                     resumeBtn.visibility = GONE
                     when (step) {
                         is GuidedStep.Countdown -> {
-                            exampleChip.visibility = GONE
-                            warnText.visibility = GONE
+                            subChip.visibility = GONE
                             val isFar = step.kind == CountdownKind.MOVE_FAR
                             if (isFar) {
-                                styleSeg(segNear, segNearVal, "done", str(R.string.cw_step_done))
+                                styleSeg(segNear, segNearVal, "done", "✓")
                                 styleSeg(segFar, segFarVal, "amber", str(R.string.cw_step_times, GUIDED_FAR_CLIPS))
                                 styleSeg(segTalk, segTalkVal, "idle", str(R.string.cw_step_times, GUIDED_TALK_CLIPS))
-                                recCard.background = rounded(surfaceAmber, 16f, amber, 1.5f)
-                                orb.background = oval(0x22FBBF24, amber, 4f)
-                                promptTitle.setTextColor(amber)
                             } else {
-                                styleSeg(segNear, segNearVal, "done", str(R.string.cw_step_done))
-                                styleSeg(segFar, segFarVal, "done", str(R.string.cw_step_done))
+                                styleSeg(segNear, segNearVal, "done", "✓")
+                                styleSeg(segFar, segFarVal, "done", "✓")
                                 styleSeg(segTalk, segTalkVal, "mint", str(R.string.cw_step_times, GUIDED_TALK_CLIPS))
-                                recCard.background = rounded(surfaceMint, 16f, mint, 1.5f)
-                                orb.background = oval(0x229AF4E3, mint, 4f)
-                                promptTitle.setTextColor(mint)
                             }
+                            recCard.background = rounded(surfaceAmber, 18f, amber, 1.8f)
+                            topTag.setTextColor(amberLight)
+                            topTag.text = str(if (isFar) R.string.cw_prep_move_far_sub else R.string.cw_prep_talk_sub)
+                            mainPhrase.setTextColor(amberLight)
+                            mainPhrase.text = str(if (isFar) R.string.cw_prep_move_far_title else R.string.cw_prep_talk_title)
+                            statusPill.text = displayWakeName.ifBlank { str(R.string.cw_prep_badge) }
                             WakeCuePlayer.playStepBack()
-                            for (sec in step.seconds downTo 1) {
-                                orbBig.text = "${sec}s"
-                                orbSub.text = str(R.string.cw_orb_preparing)
-                                promptTitle.text = str(
-                                    if (isFar) R.string.cw_prompt_move_far else R.string.cw_prompt_switch_talk,
-                                    sec,
-                                )
-                                warnText.visibility = VISIBLE
-                                warnText.setTextColor(textMuted)
-                                warnText.text = str(if (isFar) R.string.cw_prompt_move_far_sub else R.string.cw_prompt_switch_talk_sub)
-                                if (sec < step.seconds) WakeCuePlayer.playTick()
-                                delay(950L)
-                            }
-                            warnText.visibility = GONE
+                            runPrepCountdown(step.seconds * 1_000L, ring, timeBar, playTicks = true)
                         }
                         is GuidedStep.RecordNear, is GuidedStep.RecordFar -> {
                             val isNear = step is GuidedStep.RecordNear
                             val cur = if (step is GuidedStep.RecordNear) step.index else (step as GuidedStep.RecordFar).index
                             val tot = if (step is GuidedStep.RecordNear) step.total else (step as GuidedStep.RecordFar).total
-                            exampleChip.visibility = GONE
+                            subChip.visibility = GONE
+                            val accent = if (isNear) cyan else amber
+                            val accentLight = if (isNear) cyanLight else amberLight
+                            val track = if (isNear) 0xFF1C2D4F.toInt() else 0xFF2A251B.toInt()
                             if (isNear) {
                                 styleSeg(segNear, segNearVal, "cyan", "$cur / $tot")
                                 styleSeg(segFar, segFarVal, "idle", str(R.string.cw_step_times, GUIDED_FAR_CLIPS))
                                 styleSeg(segTalk, segTalkVal, "idle", str(R.string.cw_step_times, GUIDED_TALK_CLIPS))
-                                recCard.background = rounded(surfaceCyan, 16f, cyan, 1.5f)
-                                orb.background = oval(0x2238BDF8, cyan, 4f)
-                                promptTitle.setTextColor(textPrimary)
-                                promptTitle.text = if (displayWakeName.isNotBlank()) {
-                                    str(R.string.cw_prompt_near_named, displayWakeName)
-                                } else {
-                                    str(R.string.cw_prompt_near_generic)
-                                }
+                                recCard.background = rounded(surfaceCyan, 18f, cyan, 1.8f)
+                                topTag.text = str(R.string.cw_near_sub)
                             } else {
-                                styleSeg(segNear, segNearVal, "done", str(R.string.cw_step_done))
+                                styleSeg(segNear, segNearVal, "done", "✓")
                                 styleSeg(segFar, segFarVal, "amber", "$cur / $tot")
                                 styleSeg(segTalk, segTalkVal, "idle", str(R.string.cw_step_times, GUIDED_TALK_CLIPS))
-                                recCard.background = rounded(surfaceAmber, 16f, amber, 1.5f)
-                                orb.background = oval(0x22FBBF24, amber, 4f)
-                                promptTitle.setTextColor(amber)
-                                promptTitle.text = if (displayWakeName.isNotBlank()) {
-                                    str(R.string.cw_prompt_far_named, displayWakeName)
-                                } else {
-                                    str(R.string.cw_prompt_far_generic)
-                                }
+                                recCard.background = rounded(surfaceAmber, 18f, amber, 1.8f)
+                                topTag.text = str(R.string.cw_far_sub)
                             }
-                            orbBig.text = "$cur/$tot"
-                            if (pendingWarn.isNotBlank()) {
-                                warnText.visibility = VISIBLE
-                                warnText.setTextColor(amber)
-                                warnText.text = pendingWarn
-                                pendingWarn = ""
+                            topTag.setTextColor(accentLight)
+                            mainPhrase.setTextColor(textPrimary)
+                            mainPhrase.text = if (displayWakeName.isNotBlank()) {
+                                str(R.string.cw_say_named, displayWakeName)
                             } else {
-                                warnText.visibility = GONE
+                                str(R.string.cw_say_generic)
                             }
+                            statusPill.text = str(R.string.cw_pill_recording)
+                            statusPill.setTextColor(accentLight)
+                            statusPill.background = rounded(if (isNear) 0x3638BDF8 else 0x36FBBF24, 99f, accent, 1.5f)
 
                             var captured: EnrolledUtterance? = null
                             var attempt = 0
                             while (captured == null && attempt <= GuidedEnrollment.MAX_AUTO_RETRIES_PER_STEP) {
-                                orbSub.text = str(R.string.cw_orb_preparing)
+                                // Show crisp 1-second amber prep before starting capture if retrying
+                                if (attempt > 0) {
+                                    topTag.setTextColor(amberLight)
+                                    topTag.text = str(R.string.cw_voice_retry)
+                                    WakeCuePlayer.playRetry()
+                                    runPrepCountdown(1_000L, ring, timeBar)
+                                    topTag.setTextColor(accentLight)
+                                    topTag.text = str(if (isNear) R.string.cw_near_sub else R.string.cw_far_sub)
+                                }
+                                ring.configure(1f, accent, "3.6", str(R.string.cw_ring_sec), track, 46f, 16f)
+                                timeBar.update(1f, accent, str(R.string.cw_bar_remaining, "3.6"), accentLight)
                                 WakeCuePlayer.playStartRecordAndSettle()
                                 try {
                                     captured = engine.recordUtterance {
-                                        post { orbSub.text = str(R.string.cw_orb_recording) }
+                                        post { startCaptureTicker(3_600L, ring, timeBar, accent, track, accentLight) }
                                     }
                                 } catch (e: CancellationException) {
+                                    stopTicker()
                                     if (e !is TimeoutCancellationException) throw e
                                     attempt++
                                 } catch (_: Exception) {
+                                    stopTicker()
                                     attempt++
                                 }
-                                if (captured == null && attempt <= GuidedEnrollment.MAX_AUTO_RETRIES_PER_STEP) {
-                                    warnText.visibility = VISIBLE
-                                    warnText.setTextColor(amber)
-                                    warnText.text = str(R.string.cw_voice_retry)
-                                    WakeCuePlayer.playRetry()
-                                    delay(900L)
-                                }
+                                stopTicker()
                             }
                             if (captured == null) {
-                                warnText.visibility = VISIBLE
-                                warnText.setTextColor(amber)
-                                warnText.text = str(R.string.cw_voice_paused)
+                                recCard.background = rounded(surfaceAmber, 18f, amber, 1.8f)
+                                topTag.setTextColor(amberLight)
+                                topTag.text = str(R.string.cw_voice_paused)
                                 WakeCuePlayer.playRetry()
                                 resumeBtn.visibility = VISIBLE
                                 resumeBtn.setOnClickListener { runLoop() }
@@ -1232,46 +1410,42 @@ class CustomWakeView(
                             }
                             undoBtn.setReady(true)
                             WakeCuePlayer.playCapturedOk()
-                            delay(280L)
+                            delay(260L)
                         }
                         is GuidedStep.RecordTalk -> {
-                            styleSeg(segNear, segNearVal, "done", str(R.string.cw_step_done))
-                            styleSeg(segFar, segFarVal, "done", str(R.string.cw_step_done))
+                            styleSeg(segNear, segNearVal, "done", "✓")
+                            styleSeg(segFar, segFarVal, "done", "✓")
                             styleSeg(segTalk, segTalkVal, "mint", "${step.index} / ${step.total}")
-                            recCard.background = rounded(surfaceMint, 16f, mint, 1.5f)
-                            orb.background = oval(0x229AF4E3, mint, 4f)
-                            promptTitle.setTextColor(mint)
-                            promptTitle.text = str(R.string.cw_prompt_talk)
-                            exampleChip.visibility = VISIBLE
-                            exampleChip.text = str(
-                                if (step.index % 2 == 1) R.string.cw_talk_example_1 else R.string.cw_talk_example_2,
-                            )
-                            orbBig.text = "${step.index}/${step.total}"
-                            orbSub.text = str(R.string.cw_orb_preparing)
-                            if (pendingWarn.isNotBlank()) {
-                                warnText.visibility = VISIBLE
-                                warnText.setTextColor(amber)
-                                warnText.text = pendingWarn
-                                pendingWarn = ""
-                            } else {
-                                warnText.visibility = GONE
-                            }
+                            recCard.background = rounded(surfaceMint, 18f, mint, 1.8f)
+                            topTag.setTextColor(mint)
+                            topTag.text = ""
+                            mainPhrase.setTextColor(mint)
+                            mainPhrase.text = str(R.string.cw_talk_title)
+                            subChip.visibility = VISIBLE
+                            subChip.text = str(if (step.index % 2 == 1) R.string.cw_talk_example_1 else R.string.cw_talk_example_2)
+                            statusPill.text = str(R.string.cw_pill_talk_4s)
+                            statusPill.setTextColor(mint)
+                            statusPill.background = rounded(0x309AF4E3, 99f, mint, 1.5f)
 
+                            ring.configure(1f, mint, "4.0", str(R.string.cw_ring_sec), 0xFF193136.toInt(), 46f, 16f)
+                            timeBar.update(1f, mint, str(R.string.cw_bar_remaining, "4.0"), mint)
                             WakeCuePlayer.playStartRecordAndSettle()
                             val talkClip = try {
                                 engine.recordNegativeClip {
-                                    post { orbSub.text = str(R.string.cw_orb_talk_4s) }
+                                    post { startCaptureTicker(4_000L, ring, timeBar, mint, 0xFF193136.toInt(), mint) }
                                 }
                             } catch (e: CancellationException) {
+                                stopTicker()
                                 if (e !is TimeoutCancellationException) throw e
                                 null
                             } catch (_: Exception) {
+                                stopTicker()
                                 null
                             }
+                            stopTicker()
                             if (talkClip == null) {
-                                warnText.visibility = VISIBLE
-                                warnText.setTextColor(amber)
-                                warnText.text = str(R.string.cw_voice_paused)
+                                topTag.setTextColor(amberLight)
+                                topTag.text = str(R.string.cw_voice_paused)
                                 resumeBtn.visibility = VISIBLE
                                 resumeBtn.setOnClickListener { runLoop() }
                                 return@launch
@@ -1285,12 +1459,12 @@ class CustomWakeView(
                             }
                             undoBtn.setReady(true)
                             WakeCuePlayer.playCapturedOk()
-                            delay(280L)
+                            delay(260L)
                         }
                     }
                 }
                 WakeCuePlayer.playComplete()
-                delay(350L)
+                delay(300L)
                 showDoneCard()
             }
         }
@@ -1299,7 +1473,7 @@ class CustomWakeView(
     }
 
     // -------------------------------------------------------------------------
-    // Screen ③-C: Similar Phrase (4s hands-free -> auto retrain -> live test)
+    // Screen ④-C: Similar Phrase (Prep countdown -> 4.0s live ring -> retrain)
     // -------------------------------------------------------------------------
     private fun similarPhrasePage(modelNumber: Int, phrase: String, initialSettleMs: Long = 0L) {
         operation?.cancel()
@@ -1308,57 +1482,54 @@ class CustomWakeView(
             backLabel = str(R.string.cw_stop),
             onBack = {
                 operation?.cancel()
+                stopTicker()
                 engine.clearActiveSessionState()
                 homePage()
             },
-            rightPill = str(R.string.cw_similar_pill),
+            rightPill = "4秒",
+            pillColor = amberLight,
+            pillBg = 0x36FBBF24,
+            pillBorder = amber,
         )
 
         val card = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            background = rounded(surfaceAmber, 16f, amber, 1.5f)
-            setPadding(dp(24f), dp(20f), dp(24f), dp(20f))
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(surfaceAmber, 18f, amber, 1.8f)
+            setPadding(dp(26f), dp(16f), dp(26f), dp(16f))
         }
-        val orb = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            background = oval(0x22FBBF24, amber, 4f)
-        }
-        val orbBig = makeText(str(R.string.cw_similar_pill), sp = 26f, color = amber, bold = true, center = true, maxLines = 1)
-        val orbSub = makeText(str(R.string.cw_orb_preparing), sp = 12f, color = textMuted, center = true, maxLines = 1)
-        orb.addView(orbBig)
-        orb.addView(orbSub)
-
+        val ring = ProgressRingView(context)
         val col = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-        val prompt = if (phrase.isNotBlank()) {
-            str(R.string.cw_similar_prompt_named, phrase)
-        } else {
-            str(R.string.cw_similar_prompt_generic)
-        }
-        col.addView(makeText(prompt, sp = 22f, color = amber, bold = true, maxLines = 3))
+        val prompt = if (phrase.isNotBlank()) str(R.string.cw_similar_prompt_named, phrase) else str(R.string.cw_similar_prompt_generic)
+        col.addView(makeText(prompt, sp = 34f, color = amberLight, bold = true, maxLines = 2))
         col.addView(
-            makeText(str(R.string.cw_similar_desc), sp = 13.5f, color = textMuted, maxLines = 3).apply {
-                setPadding(0, dp(8f), 0, 0)
+            makeText(str(R.string.cw_similar_sub), sp = 20f, color = textBody, maxLines = 1).apply {
+                setPadding(0, dp(10f), 0, 0)
             },
         )
-        card.addView(orb, LinearLayout.LayoutParams(dp(120f), dp(120f)).apply { marginEnd = dp(26f) })
+        card.addView(ring, LinearLayout.LayoutParams(dp(190f), dp(190f)).apply { marginEnd = dp(28f) })
         card.addView(col, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        body.addView(card, LinearLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+
+        val timeBar = TimeBarRow()
+        body.addView(card, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f).apply { bottomMargin = dp(10f) })
+        body.addView(timeBar.root, LinearLayout.LayoutParams(MATCH_PARENT, dp(34f)))
 
         operation = scope.launch {
-            if (initialSettleMs > 0L) delay(initialSettleMs)
+            runPrepCountdown(maxOf(1_500L, initialSettleMs), ring, timeBar)
             WakeCuePlayer.playStartRecordAndSettle()
             val clip = try {
                 engine.recordNegativeClip {
-                    post { orbSub.text = str(R.string.cw_orb_recording) }
+                    post { startCaptureTicker(4_000L, ring, timeBar, amber, 0xFF2A251B.toInt(), amberLight) }
                 }
             } catch (e: CancellationException) {
+                stopTicker()
                 if (e !is TimeoutCancellationException) throw e
                 null
             } catch (_: Exception) {
+                stopTicker()
                 null
             }
+            stopTicker()
             if (clip == null) {
                 toastRes(R.string.cw_record_failed)
                 homePage()
@@ -1378,77 +1549,54 @@ class CustomWakeView(
     }
 
     // -------------------------------------------------------------------------
-    // Screen ③-D: Preparing / On-Device Training (~33s -> auto save -> Test)
+    // Screen ⑤: Preparing / On-Device Training (~30s progress ring + bar)
     // -------------------------------------------------------------------------
     private fun startTraining(modelNumber: Int) {
         operation?.cancel()
         val profile = library.profileOrNull(modelNumber) ?: return homePage()
         val wakeLabel = profile.name.takeIf { it.isNotBlank() && it != str(R.string.cw_fallback_wake_name) }
-        val title = if (wakeLabel != null) {
-            str(R.string.cw_train_title_named, wakeLabel)
-        } else {
-            str(R.string.cw_train_title_generic)
-        }
-        val cancelBtn = makeButton(
-            title = str(R.string.cw_cancel),
-            bg = surface2,
-            fg = textPrimary,
-            stroke = borderDim,
-            sp = 13f,
-            heightDp = 36f,
-            radiusDp = 10f,
-        ) {
-            operation?.cancel()
-            homePage()
-        }
+        val title = if (wakeLabel != null) str(R.string.cw_train_title_named, wakeLabel) else str(R.string.cw_train_title_generic)
         val body = buildScaffold(
             title = title,
-            backLabel = str(R.string.cw_back),
+            backLabel = str(R.string.cw_cancel),
             onBack = {
                 operation?.cancel()
                 homePage()
             },
-            headerExtra = cancelBtn,
         )
 
         val card = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            background = rounded(surface, 16f, borderDim, 1.5f)
-            setPadding(dp(26f), dp(20f), dp(26f), dp(20f))
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(surface, 18f, borderDim, 1.8f)
+            setPadding(dp(26f), dp(16f), dp(26f), dp(16f))
         }
-        val orb = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            background = oval(0x209AF4E3, mint, 4f)
-        }
-        val pctView = makeText("0%", sp = 30f, color = mint, bold = true, center = true, maxLines = 1)
-        val remView = makeText(str(R.string.cw_train_rem, 33), sp = 12f, color = textMuted, center = true, maxLines = 1)
-        orb.addView(pctView)
-        orb.addView(remView)
+        val ring = ProgressRingView(context)
+        ring.configure(0.05f, mint, "0%", str(R.string.cw_train_rem, 30), 0xFF1C2D4F.toInt(), 44f, 15.5f)
 
         val col = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-        col.addView(
-            makeBadge(str(R.string.cw_train_badge), 0x2E38BDF8, 0xFF7DD3FC.toInt(), sp = 11.5f),
-            LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT),
-        )
-        val phaseView = makeText(str(R.string.cw_train_phase_1), sp = 21f, bold = true, maxLines = 2).apply {
-            setPadding(0, dp(10f), 0, dp(6f))
+        col.addView(makeBadge(str(R.string.cw_train_badge), 0x3638BDF8, cyanLight, sp = 15.5f), LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        val phaseView = makeText(str(R.string.cw_train_phase_1), sp = 30f, bold = true, maxLines = 2).apply {
+            setPadding(0, dp(12f), 0, dp(8f))
         }
         col.addView(phaseView)
-        col.addView(makeText(str(R.string.cw_train_footer), sp = 13.5f, color = textMuted, maxLines = 2))
+        col.addView(makeText(str(R.string.cw_train_footer), sp = 18.5f, color = textBody, maxLines = 1))
 
-        card.addView(orb, LinearLayout.LayoutParams(dp(128f), dp(128f)).apply { marginEnd = dp(28f) })
+        card.addView(ring, LinearLayout.LayoutParams(dp(190f), dp(190f)).apply { marginEnd = dp(28f) })
         card.addView(col, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        body.addView(card, LinearLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+
+        val timeBar = TimeBarRow()
+        timeBar.update(0.05f, mint, str(R.string.cw_train_bar_rem, 30), mint)
+        body.addView(card, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f).apply { bottomMargin = dp(10f) })
+        body.addView(timeBar.root, LinearLayout.LayoutParams(MATCH_PARENT, dp(34f)))
 
         operation = scope.launch {
             try {
                 val candidate = engine.trainOnDevice(modelNumber = modelNumber) { pct ->
                     post {
-                        pctView.text = "$pct%"
-                        val rem = ((100 - pct) * 0.33f).roundToInt().coerceAtLeast(1)
-                        remView.text = str(R.string.cw_train_rem, rem)
+                        val rem = ((100 - pct) * 0.30f).roundToInt().coerceAtLeast(1)
+                        ring.configure(pct / 100f, mint, "$pct%", str(R.string.cw_train_rem, rem), 0xFF1C2D4F.toInt(), 44f, 15.5f)
+                        timeBar.update(pct / 100f, mint, str(R.string.cw_train_bar_rem, rem), mint)
                         phaseView.text = str(
                             when {
                                 pct < 45 -> R.string.cw_train_phase_1
@@ -1475,7 +1623,7 @@ class CustomWakeView(
     }
 
     // -------------------------------------------------------------------------
-    // Screen ④: Live Continuous Test & 5-Level Responsiveness
+    // Screen ⑥: Live Continuous Test & 5-Level Responsiveness (5.5" v6)
     // -------------------------------------------------------------------------
     private fun testPage(modelNumber: Int) {
         operation?.cancel()
@@ -1500,92 +1648,69 @@ class CustomWakeView(
 
         val row = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
 
-        // Left card: Continuous Live Detection Orb
         val leftCard = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            background = rounded(surface, 16f, borderDim, 1.5f)
-            setPadding(dp(16f), dp(14f), dp(16f), dp(14f))
-        }
-        val statusBadge = makeBadge(str(R.string.cw_test_badge_idle), 0x2E38BDF8, 0xFF7DD3FC.toInt(), sp = 12f)
-        val orb = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            background = oval(0x2238BDF8, cyan, 4f)
+            background = rounded(surface, 18f, borderDim, 1.8f)
+            setPadding(dp(18f), dp(16f), dp(18f), dp(16f))
         }
-        val orbBig = makeText(str(R.string.cw_test_orb_idle), sp = 21f, bold = true, center = true, maxLines = 1)
-        val orbSub = makeText(str(R.string.cw_test_no_call), sp = 12f, color = textMuted, center = true, maxLines = 1)
-        orb.addView(orbBig)
-        orb.addView(orbSub)
-
+        val ring = ProgressRingView(context)
         val promptView = makeText(
             if (hasNamedWake) str(R.string.cw_test_prompt_named, initialProfile.name) else str(R.string.cw_test_prompt_generic),
-            sp = 14.5f,
+            sp = 21f,
             bold = true,
             center = true,
-            maxLines = 2,
+            maxLines = 1,
         )
-        val subPrompt = makeText(str(R.string.cw_test_sub), sp = 11.5f, color = textMuted, center = true, maxLines = 1)
-
-        leftCard.addView(statusBadge, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        leftCard.addView(ring, LinearLayout.LayoutParams(dp(178f), dp(178f)))
         leftCard.addView(View(context), LinearLayout.LayoutParams(1, 0, 1f))
-        leftCard.addView(orb, LinearLayout.LayoutParams(dp(120f), dp(120f)))
-        leftCard.addView(View(context), LinearLayout.LayoutParams(1, 0, 1f))
-        leftCard.addView(promptView)
-        leftCard.addView(subPrompt, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(3f) })
+        leftCard.addView(promptView, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
-        // Right card: 5-Level Sensitivity Control
         val rightCard = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            background = rounded(surface, 16f, borderDim, 1.5f)
-            setPadding(dp(16f), dp(14f), dp(16f), dp(14f))
+            background = rounded(surface, 18f, borderDim, 1.8f)
+            setPadding(dp(18f), dp(16f), dp(18f), dp(16f))
         }
         val sensTop = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        sensTop.addView(makeText(str(R.string.cw_sens_heading), sp = 15.5f, bold = true), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        val sensNameView = makeText("", sp = 15.5f, color = mint, bold = true, maxLines = 1)
+        sensTop.addView(makeText(str(R.string.cw_sens_heading), sp = 21f, bold = true), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        val sensNameView = makeText("", sp = 22f, color = mint, bold = true, maxLines = 1)
         sensTop.addView(sensNameView)
         rightCard.addView(sensTop, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
         val barsRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
         val barViews = List(5) { idx ->
-            View(context).apply {
-                background = rounded(surface2, 5f)
-            }.also { v ->
+            View(context).apply { background = rounded(surface2, 7f) }.also { v ->
                 barsRow.addView(
                     v,
-                    LinearLayout.LayoutParams(0, dp(12f), 1f).apply {
-                        if (idx < 4) marginEnd = dp(6f)
+                    LinearLayout.LayoutParams(0, dp(24f), 1f).apply {
+                        if (idx < 4) marginEnd = dp(8f)
                     },
                 )
             }
         }
         rightCard.addView(barsRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
             topMargin = dp(10f)
-            bottomMargin = dp(4f)
+            bottomMargin = dp(6f)
         })
 
         val scaleLabels = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
-        scaleLabels.addView(makeText(str(R.string.cw_sens_left), sp = 11f, color = textMuted), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        scaleLabels.addView(makeText(str(R.string.cw_sens_right), sp = 11f, color = textMuted))
+        scaleLabels.addView(makeText(str(R.string.cw_sens_left), sp = 15.5f, color = textMuted), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        scaleLabels.addView(makeText(str(R.string.cw_sens_right), sp = 15.5f, color = textMuted))
         rightCard.addView(scaleLabels, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
         val stepBtnRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
-        val minusBtn = makeButton("−", bg = surface2, fg = textPrimary, stroke = borderDim, sp = 22f, heightDp = 42f) {}
-        val plusBtn = makeButton("＋", bg = surface2, fg = textPrimary, stroke = borderDim, sp = 22f, heightDp = 42f) {}
-        stepBtnRow.addView(minusBtn, LinearLayout.LayoutParams(0, dp(42f), 1f).apply { marginEnd = dp(8f) })
-        stepBtnRow.addView(plusBtn, LinearLayout.LayoutParams(0, dp(42f), 1f))
-        rightCard.addView(stepBtnRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10f) })
+        val minusBtn = makeButton("−", bg = surface2, fg = textPrimary, stroke = borderBtn, sp = 28f, heightDp = 52f) {}
+        val plusBtn = makeButton("＋", bg = surface2, fg = textPrimary, stroke = borderBtn, sp = 28f, heightDp = 52f) {}
+        stepBtnRow.addView(minusBtn, LinearLayout.LayoutParams(0, dp(52f), 1f).apply { marginEnd = dp(10f) })
+        stepBtnRow.addView(plusBtn, LinearLayout.LayoutParams(0, dp(52f), 1f))
+        rightCard.addView(stepBtnRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(12f) })
 
-        val sensNoteView = makeText("", sp = 11.5f, color = textMuted, center = true, maxLines = 2).apply {
-            setPadding(0, dp(8f), 0, 0)
-        }
-        rightCard.addView(sensNoteView)
         rightCard.addView(View(context), LinearLayout.LayoutParams(1, 0, 1f))
 
-        val doneBtn = makeButton(str(R.string.cw_test_done_cta), bg = mint, fg = ink, sp = 16f, heightDp = 46f) {
+        val doneBtn = makeButton(str(R.string.cw_test_done_cta), bg = mint, fg = ink, sp = 21f, heightDp = 58f) {
             saveLibrary({ lib ->
                 lib.update(modelNumber) { it.withSensitivityLevel(currentLevel) }.select(modelNumber)
             }) {
@@ -1593,27 +1718,23 @@ class CustomWakeView(
                 exit()
             }
         }
-        rightCard.addView(doneBtn, LinearLayout.LayoutParams(MATCH_PARENT, dp(46f)))
-        rightCard.addView(
-            makeText(str(R.string.cw_test_voice_note), sp = 11f, color = textMuted, center = true, maxLines = 1).apply {
-                setPadding(0, dp(6f), 0, 0)
-            },
-        )
+        rightCard.addView(doneBtn, LinearLayout.LayoutParams(MATCH_PARENT, dp(58f)))
 
-        row.addView(leftCard, LinearLayout.LayoutParams(0, MATCH_PARENT, 1.02f).apply { marginEnd = dp(12f) })
-        row.addView(rightCard, LinearLayout.LayoutParams(0, MATCH_PARENT, 0.98f))
+        row.addView(leftCard, LinearLayout.LayoutParams(0, MATCH_PARENT, 0.96f).apply { marginEnd = dp(14f) })
+        row.addView(rightCard, LinearLayout.LayoutParams(0, MATCH_PARENT, 1.04f))
         body.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
 
         fun renderHitState(hit: WakeLiveHit?) {
             val isHit = hit != null && hit.count > 0
-            leftCard.background = rounded(if (isHit) surfaceMint else surface, 16f, if (isHit) mint else borderDim, 1.5f)
-            statusBadge.text = str(if (isHit) R.string.cw_test_badge_hit else R.string.cw_test_badge_idle)
-            statusBadge.setTextColor(if (isHit) ink else 0xFF7DD3FC.toInt())
-            statusBadge.background = rounded(if (isHit) mint else 0x2E38BDF8, 99f)
-            orb.background = oval(if (isHit) 0x229AF4E3 else 0x2238BDF8, if (isHit) mint else cyan, 4f)
-            orbBig.text = str(if (isHit) R.string.cw_test_orb_hit else R.string.cw_test_orb_idle)
-            orbBig.setTextColor(if (isHit) mint else textPrimary)
-            orbSub.text = if (isHit) str(R.string.cw_test_hits, hit!!.count) else str(R.string.cw_test_no_call)
+            leftCard.background = rounded(if (isHit) surfaceMint else surface, 18f, if (isHit) mint else borderDim, 1.8f)
+            ring.configure(
+                progress = if (isHit) 1f else 0.25f,
+                ringColor = if (isHit) mint else cyan,
+                primaryText = str(if (isHit) R.string.cw_test_orb_hit else R.string.cw_test_orb_idle),
+                secondaryText = if (isHit) str(R.string.cw_test_hits, hit!!.count) else str(R.string.cw_test_no_call),
+                primarySp = 32f,
+                secondarySp = 15.5f,
+            )
             promptView.setTextColor(if (isHit) mint else textPrimary)
             promptView.text = when {
                 isHit -> str(R.string.cw_test_prompt_hit)
@@ -1625,9 +1746,8 @@ class CustomWakeView(
         fun applyLevel(newLevel: Int) {
             currentLevel = newLevel.coerceIn(WakeSensitivity.MIN_LEVEL, WakeSensitivity.MAX_LEVEL)
             sensNameView.text = sensitivityName(currentLevel)
-            sensNoteView.text = str(R.string.cw_sens_live_note, sensitivityDesc(currentLevel))
             barViews.forEachIndexed { idx, v ->
-                v.background = rounded(if (idx + 1 <= currentLevel) mint else surface2, 5f)
+                v.background = rounded(if (idx + 1 <= currentLevel) mint else surface2, 7f)
             }
             minusBtn.setReady(currentLevel > WakeSensitivity.MIN_LEVEL)
             plusBtn.setReady(currentLevel < WakeSensitivity.MAX_LEVEL)

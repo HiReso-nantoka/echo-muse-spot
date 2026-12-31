@@ -68,6 +68,7 @@ import kotlinx.coroutines.withContext
 import jp.nuits.echomuse.customwake.CustomWakeHost
 import jp.nuits.echomuse.customwake.CustomWakeView
 import jp.nuits.echomuse.customwake.WakeDialogMode
+import jp.nuits.echomuse.customwake.WakeDialogPhase
 import jp.nuits.echomuse.customwake.WakeDialogView
 import jp.nuits.echomuse.customwake.WakeScoreChartView
 import jp.nuits.echomuse.customwake.R as CustomWakeR
@@ -1428,15 +1429,14 @@ class MainActivity : Activity() {
             }
             ScreenStage.CALL -> {
                 if (showWakeDialog) {
-                    val phaseLabel = when (st.callPhase) {
-                        CallPhase.CONNECTING -> getString(R.string.call_phase_connecting)
-                        CallPhase.WAKING_VM -> getString(R.string.call_phase_waking)
-                        CallPhase.LISTENING -> getString(R.string.call_phase_listening)
-                        CallPhase.THINKING -> getString(R.string.call_phase_thinking)
-                        CallPhase.SPEAKING -> getString(R.string.call_phase_speaking, st.museName)
-                        CallPhase.IDLE -> ""
+                    val dialogPhase = when (st.callPhase) {
+                        CallPhase.CONNECTING, CallPhase.WAKING_VM -> WakeDialogPhase.CALLING
+                        CallPhase.SPEAKING -> WakeDialogPhase.SPEAKING
+                        CallPhase.LISTENING -> WakeDialogPhase.LISTENING
+                        CallPhase.THINKING -> WakeDialogPhase.THINKING
+                        CallPhase.IDLE -> WakeDialogPhase.CALLING
                     }
-                    wakeDialogView.render(st.wakeDialogDraft!!, st.transcriptText, phaseLabel)
+                    wakeDialogView.render(st.wakeDialogDraft!!, st.transcriptText, dialogPhase, st.hangupSeconds)
                 } else {
                     renderCall(st)
                 }

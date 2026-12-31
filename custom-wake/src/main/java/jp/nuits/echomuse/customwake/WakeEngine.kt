@@ -59,12 +59,14 @@ class WakeCommandException(val code: String, override val message: String) : Run
 enum class WakeDialogMode(val wireName: String) {
     NEW("new"),
     ADD_MEMBER("add_member"),
+    EDIT("edit"),
     TROUBLESHOOT("troubleshoot");
 
     companion object {
         fun parse(raw: String?): WakeDialogMode? = when (raw?.trim()?.lowercase()) {
             "new" -> NEW
             "add_member" -> ADD_MEMBER
+            "edit" -> EDIT
             "troubleshoot" -> TROUBLESHOOT
             else -> null
         }
@@ -575,7 +577,7 @@ class WakeEngine(
         val prev = _dialogDraft.value
         val mode = if (params.has("mode") && !params.isNull("mode")) {
             WakeDialogMode.parse(params.opt("mode") as? String)
-                ?: throw WakeCommandException("invalid_params", "mode must be new, add_member, or troubleshoot")
+                ?: throw WakeCommandException("invalid_params", "mode must be new, add_member, edit, or troubleshoot")
         } else {
             prev?.mode ?: WakeDialogMode.NEW
         }
@@ -751,7 +753,7 @@ class WakeEngine(
                 name = "wakeword.set_draft",
                 description = "Display confirmed wake word and/or speaker name on the Echo Show 5 screen immediately during setup dialogue.",
                 optional = mapOf(
-                    "mode" to WakeCommandParam(WakeParamType.STRING, "One of: new, add_member, troubleshoot."),
+                    "mode" to WakeCommandParam(WakeParamType.STRING, "One of: new, add_member, edit, troubleshoot."),
                     "wake_name" to WakeCommandParam(WakeParamType.STRING, "Confirmed custom wake word label (up to 40 chars)."),
                     "member_name" to WakeCommandParam(WakeParamType.STRING, "Confirmed person's name whose voice will be enrolled."),
                     "detail" to WakeCommandParam(WakeParamType.STRING, "Optional short note (e.g. confusing word for troubleshoot)."),

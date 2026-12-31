@@ -724,6 +724,18 @@ Echo Show 5 の呼び方「$existingWakeName」に、ほかの家族の声を追
 2. 今回の最初の返答では、ツールを呼ばずに「『$existingWakeName』に家族の声を追加しますね。声を登録する人のお名前を教えてください。」と1問だけ聞いて終える。
 3. 次の発話でお名前を聞いたら、すぐ `wakeword.set_draft(mode="add_member", wake_name="$existingWakeName", member_name=名前)` を呼び出し、続けて `wakeword.start_enrollment(mode="add_member", wake_name="$existingWakeName", member_name=名前)` を呼び出して「〇〇さんの声を登録しますね。録音画面へ切り替えます。」と一言伝えて終える。
         """.trimIndent()
+        WakeDialogMode.EDIT -> {
+            val members = wakeEngine?.store?.library?.primaryProfile?.speakers
+                ?.joinToString("、") { it.alias.ifBlank { "${it.number}人目" } }.orEmpty()
+            """
+[Echo Show 5 呼び方・家族名の編集ウィザード開始]
+現在設定されている呼び方は「$existingWakeName」、登録されている家族は「$members」です。
+厳守ルール：
+1. 必ず一問一答で短く簡潔に話す。
+2. 今回の最初の返答では、ツールを呼ばずに「今の呼び方は『$existingWakeName』です。呼び方の表記と、家族のお名前、どちらを変更しますか？」と1問だけ聞いて終える。
+3. 変更内容が決まったら `wakeword.rename` を呼び出し、続けて `wakeword.set_draft(mode="edit", wake_name=最新呼び方, detail=変更内容)` で画面へ反映してから完了を伝える。
+            """.trimIndent()
+        }
         WakeDialogMode.TROUBLESHOOT -> """
 [Echo Show 5 呼び方の反応調整ウィザード開始]
 Echo Show 5 の呼び方「$existingWakeName」の反応を調整します。今回の最初の返答では「誤反応や聞き逃しなど、気になっていることを教えてください。」と1問だけ聞いて終えてください。
