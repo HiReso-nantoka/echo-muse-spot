@@ -2,6 +2,14 @@ package jp.nuits.echomuse.service
 
 import android.os.SystemClock
 import android.util.Log
+import jp.nuits.echomuse.customwake.CustomWakeAudioSession
+import jp.nuits.echomuse.customwake.CustomWakeModel
+import jp.nuits.echomuse.customwake.WakeEngine
+import jp.nuits.muse.audio.AndroidMic24kCapture
+import jp.nuits.muse.protocol.RealtimeVoiceCall
+import jp.nuits.muse.wakeword.PreRollFrameBuffer
+import jp.nuits.muse.wakeword.WakeWordBacklogException
+import jp.nuits.muse.wakeword.WakeWordDetector
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -10,15 +18,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import jp.nuits.echomuse.customwake.CaptureRequest
-import jp.nuits.echomuse.customwake.CustomWakeModel
-import jp.nuits.echomuse.customwake.ENROLL_SETTLE_MS
-import jp.nuits.echomuse.customwake.WakeAudioSession
-import jp.nuits.echomuse.customwake.WakeEngine
-import jp.nuits.muse.audio.AndroidMic24kCapture
-import jp.nuits.muse.protocol.RealtimeVoiceCall
-import jp.nuits.muse.wakeword.PreRollFrameBuffer
-import jp.nuits.muse.wakeword.WakeWordBacklogException
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 
@@ -28,7 +27,6 @@ internal class WakeCallGuard {
     val generation get() = revision.get()
     fun reset() { revision.incrementAndGet() }
 
-    // Both registration and the decision to hang up run under the service's call lock.
     private var wakeCall: Long? = null
 
     fun register(call: Long, detection: Long?, enabled: Boolean): Boolean {
@@ -93,6 +91,11 @@ internal fun stepWakeTestFrame(
     return null
 }
 
+/**
+ * Host application audio loop: reads 16/24 kHz PCM once via [AndroidMic24kCapture] and multiplexes
+ * between call input ([PreRollFrameBuffer]), standard "Hey Muse" detection ([WakeWordDetector]),
+ * and custom wake-word capture/test/standby ([CustomWakeAudioSession]).
+ */
 internal class AudioCaptureLoop(
     private val scope: CoroutineScope,
     private val _state: MutableStateFlow<EchoMuseUiState>,
@@ -123,9 +126,10 @@ internal class AudioCaptureLoop(
                 }
                 var record: AndroidMic24kCapture? = null
                 val engine = wakeEngine()
-                var detector: WakeAudioSession? = null
+                var standardDetector: WakeWordDetector? = null
+                var customSession: CustomWakeAudioSession? = null
                 try {
-                    detector = engine.createAudioSession()
+                    customSession = engine.createAudioSession()
                     record = AndroidMic24kCapture()
                     activeRecord = record
 
@@ -133,13 +137,18 @@ internal class AudioCaptureLoop(
                     val muteSamples = RealtimeVoiceCall.SAMPLE_RATE * 600 / 1000
                     var detectorGeneration = -1L
                     var measurement: WakeMeasurement? = null
-                    var enrollment: CaptureRequest? = null
-                    var selectedModel: CustomWakeModel? = null
-                    var selectedEnrolling = false
+                    var selectedCustomModel: CustomWakeModel? = null
+                    var wasUsingCustom = false
                     var wasFeedingDetector = false
                     var wasTuning = false
-                    var lastContinuousHitMs = 0L
-                    var lastContinuousCutoff = 0
+
+                    fun ensureStandardDetector(): WakeWordDetector =
+                        standardDetector ?: WakeWordDetector().also { standardDetector = it }
+
+                    fun closeStandardDetector() {
+                        standardDetector?.close()
+                        standardDetector = null
+                    }
 
                     while (isActive && _state.value.hasMicPermission) {
                         val generation = wakeCalls.generation
@@ -158,7 +167,6 @@ internal class AudioCaptureLoop(
                             (silentSamples + pcmBytes.size / 2).coerceAtMost(muteSamples)
                         } else 0
                         val hwMuted = silentSamples >= muteSamples
-                        // Backlog of unknown age is excluded for as long as it can still hold the sound.
                         val soundSuppressed = muteCallInput(
                             captured.earliestStartElapsedMs ?: captureStartElapsed,
                             nowElapsed,
@@ -176,26 +184,26 @@ internal class AudioCaptureLoop(
                             }
                         }
 
-                        detector.setSuppressed(soundSuppressed)
+                        customSession.setSuppressed(soundSuppressed)
+                        standardDetector?.setSuppressed(soundSuppressed)
 
                         val curState = _state.value
                         if (generation != wakeCalls.generation) continue
 
-                        val enrollmentRequest = engine.recording.get()?.takeIf { !curState.wakeDataError && curState.wakeTuning }
-                        if (enrollmentRequest != null && (hwMuted || callActive || soundSuppressed)) {
-                            enrollmentRequest.cancel(IllegalStateException("Microphone unavailable"))
-                            enrollment = null
+                        val customCaptureActive = !curState.wakeDataError && curState.wakeTuning && engine.isCaptureActive
+                        if (customCaptureActive && (hwMuted || callActive || soundSuppressed)) {
+                            engine.cancelActiveCapture(IllegalStateException("Microphone unavailable"))
                             wasFeedingDetector = false
                         }
-                        val activeEnrollment = if (hwMuted || callActive || soundSuppressed) null else enrollmentRequest
+                        val activeCustomCapture = customCaptureActive && !hwMuted && !callActive && !soundSuppressed
 
-                        val activeRequest = curState.wakeTest?.takeIf { !curState.wakeDataError && it.running }
-                        if (activeRequest != null && (hwMuted || callActive || soundSuppressed)) {
+                        val activeStandardTest = curState.wakeTest?.takeIf { !curState.wakeDataError && it.running }
+                        if (activeStandardTest != null && (hwMuted || callActive || soundSuppressed)) {
                             measurement = null
                             wasFeedingDetector = false
-                            _state.update { it.finishWakeTest(activeRequest, activeRequest.copy(running = false, failed = true)) }
+                            _state.update { it.finishWakeTest(activeStandardTest, activeStandardTest.copy(running = false, failed = true)) }
                         }
-                        val request = if (hwMuted || callActive || soundSuppressed) null else activeRequest
+                        val standardTestRequest = if (hwMuted || callActive || soundSuppressed) null else activeStandardTest
 
                         val inCooldown = nowElapsed < curState.postHangupGuardUntilElapsedMs
                         val canMonitorAudio = !curState.wakeDataError && !callActive && canListen() &&
@@ -207,37 +215,34 @@ internal class AudioCaptureLoop(
                             curState.effectiveStage == ScreenStage.STANDBY &&
                             !hwMuted
                         val shouldDetect = !curState.wakeTuning && canMonitorAudio
-                        val continuousCutoff = if (
-                            !curState.wakeDataError &&
+
+                        val activeCustomLiveTest = !curState.wakeDataError &&
                             curState.wakeTuning &&
-                            activeEnrollment == null &&
-                            request == null &&
+                            !activeCustomCapture &&
+                            standardTestRequest == null &&
+                            engine.isLiveTestActive &&
                             !hwMuted &&
                             !callActive &&
                             !soundSuppressed
-                        ) {
-                            engine.liveTestThreshold.get()
+
+                        val activeStandbyCustomModel = if (!curState.wakeDataError && !engine.store.loadFailed) {
+                            engine.store.library.active?.model
                         } else {
-                            0
-                        }
-                        val willFeed = shouldDetect || request != null || activeEnrollment != null || continuousCutoff > 0
-                        val desiredModel = if (activeEnrollment != null) {
                             null
-                        } else if (continuousCutoff > 0) {
-                            engine.trialModel ?: engine.store.library.primaryProfile?.model
-                        } else {
-                            engine.trialModel?.takeIf { request != null } ?: engine.store.library.active?.model
                         }
-                        val targetChanged = enrollment !== activeEnrollment ||
-                            selectedModel !== desiredModel ||
-                            selectedEnrolling != (activeEnrollment != null)
-                        val threshold = (
-                            when {
-                                request != null -> request.threshold
-                                continuousCutoff > 0 -> continuousCutoff
-                                else -> curState.wakeThreshold
-                            }
-                            ) / 100f
+
+                        val useCustom = activeCustomCapture ||
+                            activeCustomLiveTest ||
+                            (shouldDetect && activeStandbyCustomModel != null)
+                        val willFeed = shouldDetect || standardTestRequest != null || activeCustomCapture || activeCustomLiveTest
+
+                        val desiredCustomModel = if (shouldDetect && !activeCustomCapture && !activeCustomLiveTest) {
+                            activeStandbyCustomModel
+                        } else {
+                            null
+                        }
+                        val targetChanged = useCustom != wasUsingCustom || selectedCustomModel !== desiredCustomModel
+                        val thresholdPercent = standardTestRequest?.threshold ?: curState.wakeThreshold
 
                         val action = if (willFeed && targetChanged) {
                             WakeResetAction.COLD
@@ -248,7 +253,7 @@ internal class AudioCaptureLoop(
                                 detectorGeneration = detectorGeneration,
                                 currentGeneration = generation,
                                 previousRequest = measurement?.request,
-                                currentRequest = request,
+                                currentRequest = standardTestRequest,
                                 wasTuning = wasTuning,
                                 isTuning = curState.wakeTuning,
                             )
@@ -256,22 +261,33 @@ internal class AudioCaptureLoop(
 
                         when (action) {
                             WakeResetAction.COLD -> {
-                                detector.select(desiredModel, threshold, activeEnrollment != null)
-                                enrollment = activeEnrollment
-                                selectedModel = desiredModel
-                                selectedEnrolling = activeEnrollment != null
+                                if (useCustom) {
+                                    closeStandardDetector()
+                                    customSession.selectModel(desiredCustomModel, thresholdPercent)
+                                    customSession.reset()
+                                } else {
+                                    customSession.selectModel(null, thresholdPercent)
+                                    val std = ensureStandardDetector()
+                                    std.setSuppressed(soundSuppressed)
+                                    std.resetWithThreshold(thresholdPercent / 100f)
+                                }
+                                selectedCustomModel = desiredCustomModel
+                                wasUsingCustom = useCustom
                                 detectorGeneration = generation
-                                measurement = request?.let { WakeMeasurement(it) }
+                                measurement = standardTestRequest?.let { WakeMeasurement(it) }
                             }
                             WakeResetAction.WARM_WINDOW -> {
-                                detector.resetWindow(threshold)
+                                if (useCustom) {
+                                    customSession.resetWindow(thresholdPercent)
+                                } else {
+                                    ensureStandardDetector().resetWindow(thresholdPercent / 100f)
+                                }
                                 detectorGeneration = generation
-                                measurement = request?.let { WakeMeasurement(it) }
+                                measurement = standardTestRequest?.let { WakeMeasurement(it) }
                             }
                             WakeResetAction.NONE -> {
                                 if (!willFeed) {
                                     measurement = null
-                                    enrollment = null
                                 }
                             }
                         }
@@ -279,66 +295,49 @@ internal class AudioCaptureLoop(
                         wasTuning = curState.wakeTuning
 
                         var woke = false
+                        var decisionScore = 0f
+                        var peakScore = 0f
                         if (willFeed) {
-                            val test = measurement
-                            if (activeEnrollment != null) {
-                                val enrollReady = activeEnrollment.startedAtElapsedMs == 0L ||
-                                    (captureEndElapsed != null &&
-                                        captureStartElapsed >= activeEnrollment.startedAtElapsedMs + ENROLL_SETTLE_MS)
-                                detector.feedCaptured(
-                                    captured.nativePcm,
-                                    captured.nativeSampleRate,
-                                    pcmBytes,
-                                    activeEnrollment,
-                                    captureReady = enrollReady,
-                                )
-                            } else if (test != null) {
-                                val completed = stepWakeTestFrame(
-                                    test = test,
+                            if (useCustom) {
+                                val res = customSession.feedPcm(
+                                    nativePcm = captured.nativePcm,
+                                    nativeSampleRate = captured.nativeSampleRate,
+                                    pcm24k = pcmBytes,
+                                    captureStartElapsedMs = captureStartElapsed,
                                     captureEndElapsedMs = captureEndElapsed,
-                                    frameDurationMs = frameDurationMs,
-                                    resetWindow = detector::resetWindow,
-                                    onPrepared = { _state.update { it.markWakeTestReady(test.request) } },
-                                    feedAndMeasure = {
-                                        val hit = detector.feedCaptured(
-                                            captured.nativePcm,
-                                            captured.nativeSampleRate,
-                                            pcmBytes,
-                                            null,
-                                        )
-                                        hit to detector.takePeakWindowMean()
-                                    },
-                                    takePeakScore = detector::takePeakScore,
+                                    nowElapsedMs = nowElapsed,
                                 )
-                                if (completed != null) {
-                                    _state.update { it.finishWakeTest(test.request, completed) }
-                                }
-                            } else if (continuousCutoff > 0) {
-                                if (continuousCutoff != lastContinuousCutoff) {
-                                    detector.resetWindow(threshold)
-                                    lastContinuousCutoff = continuousCutoff
-                                }
-                                val hit = detector.feedCaptured(
-                                    captured.nativePcm,
-                                    captured.nativeSampleRate,
-                                    pcmBytes,
-                                    null,
-                                )
-                                if (hit && nowElapsed - lastContinuousHitMs >= 1400L) {
-                                    lastContinuousHitMs = nowElapsed
-                                    engine.reportLiveTestHit(detector.takePeakWindowMean())
-                                    detector.resetWindow(threshold)
+                                if (shouldDetect && res.detected) {
+                                    woke = true
+                                    decisionScore = res.decisionScore
+                                    peakScore = res.peakScore
                                 }
                             } else {
-                                lastContinuousCutoff = 0
-                                val hit = detector.feedCaptured(
-                                    captured.nativePcm,
-                                    captured.nativeSampleRate,
-                                    pcmBytes,
-                                    null,
-                                )
-                                if (shouldDetect) {
-                                    woke = hit
+                                val std = ensureStandardDetector()
+                                val test = measurement
+                                if (test != null) {
+                                    val completed = stepWakeTestFrame(
+                                        test = test,
+                                        captureEndElapsedMs = captureEndElapsed,
+                                        frameDurationMs = frameDurationMs,
+                                        resetWindow = std::resetWindow,
+                                        onPrepared = { _state.update { it.markWakeTestReady(test.request) } },
+                                        feedAndMeasure = {
+                                            val hit = std.feedPcm(captured.nativePcm, captured.nativeSampleRate)
+                                            hit to std.takePeakWindowMean()
+                                        },
+                                        takePeakScore = std::takePeakScore,
+                                    )
+                                    if (completed != null) {
+                                        _state.update { it.finishWakeTest(test.request, completed) }
+                                    }
+                                } else {
+                                    val hit = std.feedPcm(captured.nativePcm, captured.nativeSampleRate)
+                                    if (shouldDetect && hit) {
+                                        woke = true
+                                        decisionScore = std.takePeakWindowMean()
+                                        peakScore = std.takePeakScore()
+                                    }
                                 }
                             }
                         }
@@ -350,16 +349,14 @@ internal class AudioCaptureLoop(
                             cur.hardwareMicMuted != hwMuted ||
                             cur.soundEffectActive != soundEffectInCall
                         ) {
-                            val score = if (woke) detector.takePeakScore() else 0f
                             if (woke) {
-                                val decision = detector.takePeakWindowMean()
                                 Log.i(
                                     "EchoMuse",
                                     String.format(
                                         Locale.ROOT,
                                         "Wake triggered: score=%.3f peak=%.3f threshold=%.2f",
-                                        decision,
-                                        score,
+                                        decisionScore,
+                                        peakScore,
                                         curState.wakeThreshold / 100f,
                                     ),
                                 )
@@ -369,20 +366,20 @@ internal class AudioCaptureLoop(
                                     wakeListeningActive = shouldDetect,
                                     hardwareMicMuted = hwMuted,
                                     soundEffectActive = soundEffectInCall,
-                                    lastWakeScore = if (score > 0f) score else s.lastWakeScore,
+                                    lastWakeScore = if (woke && peakScore > 0f) peakScore else s.lastWakeScore,
                                 )
                             }
                         }
 
                         if (woke && !isCallActive()) {
-                            detector.reset()
+                            if (useCustom) customSession.reset() else standardDetector?.reset()
                             onWake(generation)
                         }
                     }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    engine.recording.get()?.cancel(e)
+                    engine.cancelActiveCapture(e)
                     Log.w("EchoMuse", "Audio capture loop restarting after error: ${e.message}")
                     _state.update { state ->
                         val test = state.wakeTest
@@ -402,7 +399,11 @@ internal class AudioCaptureLoop(
                     } catch (_: Exception) {
                     }
                     try {
-                        detector?.close()
+                        customSession?.close()
+                    } catch (_: Exception) {
+                    }
+                    try {
+                        standardDetector?.close()
                     } catch (_: Exception) {
                     }
                 }

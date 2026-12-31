@@ -155,7 +155,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ## 6. `nuitsjp/echo-muse-custom-wake`
 
 - **Repository**: <https://github.com/nuitsjp/echo-muse-custom-wake> (`com.github.nuitsjp:echo-muse-custom-wake`)
-- **Used for**: On-device custom wake-word guided enrollment, waveform augmentation, C++17 ARM NEON ensemble trainer (`libcustom_wake_trainer.so` for `armeabi-v7a` and `arm64-v8a`), streaming inference, `negatives.bin` quantized background embeddings, and smart display UI
+- **Used for**: Headless on-device custom wake-word engine (feature extraction, waveform augmentation, C++17 ARM NEON ensemble trainer `libcustom_wake_trainer.so` for `armeabi-v7a` and `arm64-v8a`, streaming inference, `negatives.bin` quantized background embeddings, and draft-safe profile store)
 - **License**: MIT License (quantized embeddings in `negatives.bin` are derived from CC BY 4.0 datasets listed in section 8)
 
 ---

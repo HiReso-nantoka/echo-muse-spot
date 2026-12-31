@@ -1,7 +1,5 @@
 package jp.nuits.echomuse.service
 
-import jp.nuits.echomuse.customwake.WakeDialogDraft
-import jp.nuits.echomuse.customwake.WakeEnrollmentRequest
 import jp.nuits.muse.protocol.AvatarAssets
 
 enum class ScreenStage {
@@ -52,6 +50,7 @@ data class EchoMuseUiState(
     val customWakeSensitivityLevel: Int? = null,
     val wakeDialogDraft: WakeDialogDraft? = null,
     val pendingWakeEnrollment: WakeEnrollmentRequest? = null,
+    val pendingWakeReturnTarget: WakeReturnTarget? = null,
     val wakeDataError: Boolean = false,
     val wakeTuning: Boolean = false,
     val wakeTest: WakeTest? = null,
@@ -80,7 +79,6 @@ data class EchoMuseUiState(
 ) {
     internal fun observeVm(owner: String, vmId: String, suspended: Boolean): EchoMuseUiState {
         if (!isPaired || pairedOwnerKey != owner || linkConnected) return this
-        // Keep the notice until the control link registers, even if the VM is already starting.
         if (suspendedVmId == vmId) return this
         if (!suspended) return copy(suspendedVmId = null)
         return copy(suspendedVmId = vmId, errorSeverity = ErrorSeverity.NONE, errorMessage = "")

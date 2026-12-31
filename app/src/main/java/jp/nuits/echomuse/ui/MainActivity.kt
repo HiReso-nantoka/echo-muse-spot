@@ -65,13 +65,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import jp.nuits.echomuse.customwake.CustomWakeHost
-import jp.nuits.echomuse.customwake.CustomWakeView
-import jp.nuits.echomuse.customwake.WakeDialogMode
-import jp.nuits.echomuse.customwake.WakeDialogPhase
-import jp.nuits.echomuse.customwake.WakeDialogView
-import jp.nuits.echomuse.customwake.WakeScoreChartView
-import jp.nuits.echomuse.customwake.R as CustomWakeR
 import jp.nuits.echomuse.service.CallPhase
 import jp.nuits.echomuse.service.CommandPermissions
 import jp.nuits.echomuse.service.EchoMuseRuntime
@@ -80,6 +73,8 @@ import jp.nuits.echomuse.service.EchoMuseUiState
 import jp.nuits.echomuse.service.ErrorSeverity
 import jp.nuits.echomuse.service.MediaAccessService
 import jp.nuits.echomuse.service.ScreenStage
+import jp.nuits.echomuse.service.WakeDialogMode
+import jp.nuits.echomuse.service.WakeReturnTarget
 import jp.nuits.echomuse.service.WakeTest
 import jp.nuits.muse.protocol.AvatarAssets
 import jp.nuits.muse.protocol.GadgetStateStore
@@ -341,6 +336,7 @@ class MainActivity : Activity() {
     private var userScrolledUp = false
     private var lastAutoScrollResetJob: Job? = null
     private var lastRenderedTranscript = ""
+    private var setupOpenedFromSettings = false
 
     companion object {
         private val TIME_FMT = DateTimeFormatter.ofPattern("HH:mm")
@@ -473,12 +469,12 @@ class MainActivity : Activity() {
         val st = EchoMuseRuntime.state.value
         when (st.effectiveStage) {
             ScreenStage.CALL -> {
-                EchoMuseRuntime.hangupCall("back_button")
+                EchoMuseRuntime.hangupCall(if (st.wakeDialogDraft != null) "wake_dialog_cancel" else "back_button")
                 return
             }
             ScreenStage.SETUP -> {
                 if (st.setupOverrideStep != null && st.hasSdkToken && st.isPaired) {
-                    EchoMuseRuntime.openSetupStep(null)
+                    closeSetupOverlay()
                     return
                 }
             }
@@ -598,11 +594,20 @@ class MainActivity : Activity() {
                     EchoMuseRuntime.endWakeTuning()
                 }
 
-                override fun startMuseSetup(mode: WakeDialogMode): Boolean =
-                    EchoMuseRuntime.startWakeSetupCall(mode)
+                override fun onExitToSettings() {
+                    settingsOverlay.visibility = View.VISIBLE
+                    renderSettings(EchoMuseRuntime.state.value)
+                }
+
+                override fun onExitToStandby() {
+                    settingsOverlay.visibility = View.GONE
+                }
+
+                override fun startMuseSetup(mode: WakeDialogMode, returnTarget: WakeReturnTarget): Boolean =
+                    EchoMuseRuntime.startWakeSetupCall(mode, returnTarget)
             },
         )
-        wakeDialogView = WakeDialogView(this) { EchoMuseRuntime.hangupCall() }
+        wakeDialogView = WakeDialogView(this) { EchoMuseRuntime.hangupCall("wake_dialog_cancel") }
         settingsOverlay = FrameLayout(this).apply {
             visibility = View.GONE
             addView(settingsList, MATCH_PARENT, MATCH_PARENT)
@@ -916,11 +921,21 @@ class MainActivity : Activity() {
         place(hangup, 766, 382 + extraH, 154, 64)
     }
 
+    private fun closeSetupOverlay() {
+        val returnToSettings = setupOpenedFromSettings
+        setupOpenedFromSettings = false
+        EchoMuseRuntime.openSetupStep(null)
+        if (returnToSettings && EchoMuseRuntime.state.value.isPaired) {
+            settingsOverlay.visibility = View.VISIBLE
+            renderSettings(EchoMuseRuntime.state.value)
+        }
+    }
+
     private fun buildSetupLayout() = FrameLayout(this).apply {
         visibility = View.GONE
         setupStepHeader = label("", 30, true).apply { gravity = Gravity.CENTER_VERTICAL }
         place(setupStepHeader, 40, 28, 750, 54)
-        setupCloseBtn = roundButton(R.drawable.ic_close, getString(R.string.cd_back_to_standby)) { EchoMuseRuntime.openSetupStep(null) }
+        setupCloseBtn = roundButton(R.drawable.ic_close, getString(R.string.cd_back_to_standby)) { closeSetupOverlay() }
         place(setupCloseBtn, 866, 28, 54, 54)
         setupTitle = label("", 26, true)
         place(setupTitle, 40, 94 + extraH / 2, 880, 44)
@@ -1048,6 +1063,7 @@ class MainActivity : Activity() {
         }
         pairing.addView(pairStatus)
         pairing.option(getString(R.string.settings_action_repair)) {
+            setupOpenedFromSettings = true
             settingsOverlay.visibility = View.GONE
             EchoMuseRuntime.openSetupStep(2)
         }.minWidth = 166
@@ -1055,7 +1071,6 @@ class MainActivity : Activity() {
         tokenStatus = label("", 18).apply { setTextColor(0xFFDFE9FF.toInt()) }
         token.addView(tokenStatus)
         token.option(getString(R.string.settings_action_change)) {
-            settingsOverlay.visibility = View.GONE
             showTokenInputDialog()
         }.minWidth = 166
     }
@@ -1465,6 +1480,15 @@ class MainActivity : Activity() {
                         return
                     }
                 }
+                val returnTarget = st.pendingWakeReturnTarget
+                if (returnTarget != null && st.isPaired && customWakeView.visibility != View.VISIBLE) {
+                    val consumed = EchoMuseRuntime.consumePendingWakeReturnTarget()
+                    if (consumed != null && consumed != WakeReturnTarget.Standby) {
+                        settingsOverlay.visibility = View.VISIBLE
+                        customWakeView.openAt(consumed)
+                        return
+                    }
+                }
             }
             ScreenStage.CALL -> {
                 if (showWakeDialog) {
@@ -1682,7 +1706,10 @@ class MainActivity : Activity() {
                 setupStatus.text = getString(R.string.setup_step3_status, st.nodeId, st.linkStatusText)
                 setupPrimaryBtn.text = getString(R.string.setup_step3_start)
 
-                setupPrimaryBtn.setOnClickListener { EchoMuseRuntime.openSetupStep(null) }
+                setupPrimaryBtn.setOnClickListener {
+                    setupOpenedFromSettings = false
+                    EchoMuseRuntime.openSetupStep(null)
+                }
                 setupSecondaryBtn.visibility = View.GONE
 
                 setupHelpTitle.text = getString(R.string.setup_step3_help_title)
@@ -1703,11 +1730,11 @@ class MainActivity : Activity() {
 
     private fun customSensitivityLabel(level: Int): String = getString(
         when (level.coerceIn(1, 5)) {
-            1 -> CustomWakeR.string.cw_sens_1_name
-            2 -> CustomWakeR.string.cw_sens_2_name
-            3 -> CustomWakeR.string.cw_sens_3_name
-            4 -> CustomWakeR.string.cw_sens_4_name
-            else -> CustomWakeR.string.cw_sens_5_name
+            1 -> R.string.cw_sens_1_name
+            2 -> R.string.cw_sens_2_name
+            3 -> R.string.cw_sens_3_name
+            4 -> R.string.cw_sens_4_name
+            else -> R.string.cw_sens_5_name
         },
     )
 

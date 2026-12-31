@@ -66,24 +66,31 @@ class CallRoutingTest {
         }
     }
 
-    @Test fun hangupAlwaysClearsWakeDialogDraftSoNextWakeCallOpensNormalScreen() {
+    @Test fun hangupAlwaysClearsWakeDialogDraftAndPreservesWizardReturnTarget() {
         val runtime = EchoMuseRuntime
-        val draft = jp.nuits.echomuse.customwake.WakeDialogDraft(
-            mode = jp.nuits.echomuse.customwake.WakeDialogMode.NEW,
+        val draft = WakeDialogDraft(
+            mode = WakeDialogMode.EDIT,
             wakeName = "へいくろすけ",
             memberName = "パパ",
         )
+        val manageTarget = WakeReturnTarget.WakeManage(1)
         runtime.attachStoreForTest(
             null,
             initialState = EchoMuseUiState(
-                callPhase = CallPhase.LISTENING,
+                callPhase = CallPhase.SPEAKING,
                 wakeDialogDraft = draft,
+                pendingWakeReturnTarget = manageTarget,
+                pendingWakeEnrollment = WakeEnrollmentRequest(id = 7L, mode = WakeEnrollmentMode.NEW),
             ),
         )
         try {
-            runtime.hangupCall(reason = "enrollment_handoff")
+            // Explicit cancel from WakeDialogView clears draft and pending enrollment, while preserving return target
+            runtime.hangupCall(reason = "wake_dialog_cancel")
             assertNull(runtime.state.value.wakeDialogDraft)
+            assertNull(runtime.state.value.pendingWakeEnrollment)
             assertEquals(CallPhase.IDLE, runtime.state.value.callPhase)
+            assertEquals(manageTarget, runtime.consumePendingWakeReturnTarget())
+            assertNull(runtime.state.value.pendingWakeReturnTarget)
         } finally {
             runtime.attachStoreForTest(null, initialState = EchoMuseUiState())
         }
