@@ -10,11 +10,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import jp.nuits.echomuse.wake.ENROLL_SETTLE_MS
-import jp.nuits.echomuse.wake.Enrollment
-import jp.nuits.echomuse.wake.FamilyModel
-import jp.nuits.echomuse.wake.FamilyWake
-import jp.nuits.echomuse.wake.WakeAudio
+import jp.nuits.echomuse.customwake.CaptureRequest
+import jp.nuits.echomuse.customwake.CustomWakeModel
+import jp.nuits.echomuse.customwake.ENROLL_SETTLE_MS
+import jp.nuits.echomuse.customwake.WakeAudioSession
+import jp.nuits.echomuse.customwake.WakeEngine
 import jp.nuits.muse.audio.AndroidMic24kCapture
 import jp.nuits.muse.protocol.RealtimeVoiceCall
 import jp.nuits.muse.wakeword.PreRollFrameBuffer
@@ -98,7 +98,7 @@ internal class AudioCaptureLoop(
     private val _state: MutableStateFlow<EchoMuseUiState>,
     private val preRollBuffer: PreRollFrameBuffer,
     private val wakeCalls: WakeCallGuard,
-    private val familyWake: () -> FamilyWake,
+    private val wakeEngine: () -> WakeEngine,
     private val isCallActive: () -> Boolean,
     private val canListen: () -> Boolean,
     private val muteCallInput: (captureStartElapsedMs: Long, nowElapsedMs: Long) -> Boolean = { _, _ -> false },
@@ -122,10 +122,10 @@ internal class AudioCaptureLoop(
                     continue
                 }
                 var record: AndroidMic24kCapture? = null
-                val family = familyWake()
-                var detector: WakeAudio? = null
+                val engine = wakeEngine()
+                var detector: WakeAudioSession? = null
                 try {
-                    detector = WakeAudio(family)
+                    detector = engine.createAudioSession()
                     record = AndroidMic24kCapture()
                     activeRecord = record
 
@@ -133,8 +133,8 @@ internal class AudioCaptureLoop(
                     val muteSamples = RealtimeVoiceCall.SAMPLE_RATE * 600 / 1000
                     var detectorGeneration = -1L
                     var measurement: WakeMeasurement? = null
-                    var enrollment: Enrollment? = null
-                    var selectedModel: FamilyModel? = null
+                    var enrollment: CaptureRequest? = null
+                    var selectedModel: CustomWakeModel? = null
                     var selectedEnrolling = false
                     var wasFeedingDetector = false
                     var wasTuning = false
@@ -179,9 +179,9 @@ internal class AudioCaptureLoop(
                         val curState = _state.value
                         if (generation != wakeCalls.generation) continue
 
-                        val enrollmentRequest = family.recording.get()?.takeIf { !curState.wakeDataError && curState.wakeTuning }
+                        val enrollmentRequest = engine.recording.get()?.takeIf { !curState.wakeDataError && curState.wakeTuning }
                         if (enrollmentRequest != null && (hwMuted || callActive || soundSuppressed)) {
-                            enrollmentRequest.result.completeExceptionally(IllegalStateException("Microphone unavailable"))
+                            enrollmentRequest.cancel(IllegalStateException("Microphone unavailable"))
                             enrollment = null
                             wasFeedingDetector = false
                         }
@@ -207,7 +207,7 @@ internal class AudioCaptureLoop(
                         val shouldDetect = !curState.wakeTuning && canMonitorAudio
                         val willFeed = shouldDetect || request != null || activeEnrollment != null
                         val desiredModel = if (activeEnrollment != null) null
-                            else (family.trial?.takeIf { request != null } ?: family.store.library.active?.model)
+                            else (engine.trialModel?.takeIf { request != null } ?: engine.store.library.active?.model)
                         val targetChanged = enrollment !== activeEnrollment ||
                             selectedModel !== desiredModel ||
                             selectedEnrolling != (activeEnrollment != null)
@@ -264,7 +264,7 @@ internal class AudioCaptureLoop(
                                     captured.nativeSampleRate,
                                     pcmBytes,
                                     activeEnrollment,
-                                    enrollReady = enrollReady,
+                                    captureReady = enrollReady,
                                 )
                             } else if (test != null) {
                                 val completed = stepWakeTestFrame(
@@ -339,7 +339,7 @@ internal class AudioCaptureLoop(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    family.recording.get()?.result?.completeExceptionally(e)
+                    engine.recording.get()?.cancel(e)
                     Log.w("EchoMuse", "Audio capture loop restarting after error: ${e.message}")
                     _state.update { state ->
                         val test = state.wakeTest

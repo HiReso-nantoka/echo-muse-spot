@@ -17,8 +17,7 @@ The Muse Gadget protocol (BLE Community Pairing v5, the `Noise_XX_25519_AESGCM_S
 | `app/src/main/java/jp/nuits/echomuse/audio/` | Synthesized 24 kHz PCM chimes (`EarconPlayer`: wake detected, connected, ended) |
 | `app/src/main/java/jp/nuits/echomuse/service/` | Resident ForegroundService (`EchoMuseService`), continuous 24 kHz input via the SDK’s `AndroidMic24kCapture` in `AudioCaptureLoop`, voice and video events in `CallCoordinator`, end-of-call retries in `PendingEndCalls`, cached targets and prewarmed sessions in `LinkCoordinator`, chat settings in `ChatController`, and `DeviceCommandHandler` for command integration for volume, brightness, media playback, display cards, device status (`echomuse.health`), chat destinations (`chat.*`), and `sound.play`; `CommandPermissions`; `MediaControls`; and `AdminCommandReceiver` for control over ADB (protected by `android.permission.DUMP`) |
 | `app/src/main/java/jp/nuits/echomuse/ui/` | UI for the Echo Show 5's 960×480 landscape touchscreen (signal frame around all four edges plus a two-column layout, burn-in prevention motion, and night dimming mode) |
-| `app/src/main/java/jp/nuits/echomuse/wake/` | Custom wake word enrollment, local feature extraction, training session and inference |
-| `app/src/main/assets/wake/` | Training page and TensorFlow.js worker served from the display |
+| `custom-wake/` | Standalone Android library module (`:custom-wake`) providing 100% on-device custom wake-word enrollment (hands-free guided near/far/everyday-speech capture + in-memory multi-condition waveform augmentation), pure-Kotlin 3-model ensemble training against speech and household noise (`negatives.bin`), streaming inference, voice rename/switch commands (`wakeword.*`), and a responsive drop-in settings UI |
 | `scripts/set-sdk-token.ps1` | Helper script that registers an SDK token (`mgst_...`) and opens BLE pairing from a PC over ADB |
 | `scripts/gpio-privacy-button.kl` | Key layout definition (`/system/usr/keylayout/gpio-privacy-button.kl`) that maps the microphone mute button on top of the device (`gpio-privacy-button` / `key 116`) to `WAKEUP`, preventing `Generic.kl` from assigning it to `POWER` (screen off and lock) |
 
@@ -58,14 +57,12 @@ Set-Content -LiteralPath C:\echo-muse\local.properties -Value 'sdk.dir=C:\\andro
 
 ### 2. Test, build, and install on the device
 
-Run the unit tests and lint, and build the APK. The first build needs internet access. The `prepareWakeAssets` task fetches two openWakeWord feature models and TensorFlow.js, verifies the SHA-256 digests in `app/build.gradle.kts`, and bundles them with the app. Subsequent builds can reuse the files in `.gradle/wake-assets`. Check the [third-party notices](THIRD_PARTY_NOTICES.md#7-custom-wake-word-assets) before redistributing a build.
+Run the unit tests and lint, and build the APK. The first build needs internet access. The `:custom-wake:prepareWakeAssets` task fetches the two openWakeWord ONNX feature-extraction models, verifies their SHA-256 digests in `custom-wake/build.gradle.kts`, and bundles them with the library. Subsequent builds reuse the files in `.gradle/wake-assets`. Check the [third-party notices](THIRD_PARTY_NOTICES.md#7-custom-wake-word-assets) before redistributing a build.
 
 ```powershell
 cd C:\echo-muse
-.\gradlew.bat :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
+.\gradlew.bat :custom-wake:testDebugUnitTest :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
 ```
-
-To test the browser training worker after the build, run `node --test app/src/test/js/train.test.cjs` with Node.js 22 or later. It uses the bundled TensorFlow.js file and synthetic features, with no npm install.
 
 With the Echo Show 5 connected via USB debugging, install the debug APK with microphone and location permissions granted (`-g`). Then allow `SYSTEM_ALERT_WINDOW`, which the app needs to come to the foreground automatically after a reboot or when it hears the wake word, and launch the app. This example uses `C:\echo-unlock\platform-tools\adb.exe`.
 
@@ -116,23 +113,19 @@ If "Saved pairing data cannot be read" appears after an update, tap "Start re-pa
 
 ## Use a custom wake word
 
-“Hey Muse” is the default. In **Settings → Wake word**, tap the current name next to **Wake by voice**. You can keep a separate model for each family wake word and use one at a time. See the [Japanese guide](docs/custom-wake-word.md) for recording tips and data handling.
+“Hey Muse” is the default. In **Settings → Wake word**, tap the current name next to **Wake by voice**. You can keep a separate model for each family wake word and use one at a time. Everything from enrollment to training runs directly on the device—no PC, local HTTP server, or external cloud service is needed. See the [Japanese guide](docs/custom-wake-word.md) for recording tips and data handling.
 
-1. Tap **Add model** to create “Model 01”, “Model 02”, and so on. Select an existing model to resume registration. Editing a model leaves the current wake word in use.
-2. Tap **Add member** for each person. Record the same phrase 5–8 times each, varying speed and distance. Under **Shared sounds**, record 3–20 four-second clips of household sounds without any wake words. Every model reuses these clips. Optionally record up to 20 four-second clips under **Similar phrases** for words that trigger just this model by mistake.
-3. Tap **Train on PC**. Open the displayed HTTP address on a PC on the same trusted home subnet. Compare the codes, then tap **Allow** on the display. The local connection is unencrypted. The page receives the shared sound features and the selected model’s voice and similar phrase features, numbers and labels. No raw recordings are stored or transferred by the enrollment flow.
-4. Optionally change the **Model name** or member aliases. A blank model name keeps its current value. Blank aliases use automatic labels such as “Member 01”. Train in the browser, review the scores, then select **Transfer to Echo Show**. No external training service or PC installation is needed.
-5. On the display, tap **Test wake word** and say the recorded phrase. Then tap **Test false triggers** and try a different phrase or a household sound. You can run the tests in either order. **Apply** becomes available when the wake word is detected and the other sound is ignored at the same threshold. **Discard** keeps the previous values.
+1. Tap **Add model** to create “Model 01”, “Model 02”, and so on. Select an existing model to resume registration. Editing a model leaves the current wake word in use. You can tap **Rename** on screen—or ask Muse by voice during a call—to rename models and member aliases.
+2. Tap **Add member** for each person and start **Guided recording (10 clips · ~1 min)**. After pressing Start, countdowns and audio chimes guide you hands-free through 5 close-range wake-word clips, a 5-second step-back countdown (1.5–2.5 m), 3 far-field wake-word clips, and 2 four-second clips of everyday non-wake-word speech. Raw audio is held only in memory to extract multi-condition ONNX features (room reverb, far-field attenuation, and speaking-rate variations) and zeroed immediately without touching disk.
+3. Under **Shared sounds**, record 3–20 four-second clips of household sounds without any wake words. Every model reuses these clips. Optionally record up to 20 four-second clips under **Similar phrases** for words that trigger just this model by mistake.
+4. Tap **Train on device**. The device runs 4-fold cross-validation and trains a 3-model bottleneck ensemble against bundled speech and household noise features (`negatives.bin`), shared sounds, everyday talk clips, and synthetic temporal negatives in about 20–40 seconds.
+5. On the verification screen, tap **Test wake word** and say the recorded phrase. Then tap **Test false triggers** and try a different phrase or a household sound. **Apply** becomes available when the wake word is detected and the other sound is ignored at the same threshold. **Discard** keeps the previous values.
 
-The browser reports the highest response to any similar phrase used for training. Check for false triggers on the device even when no similar phrases were recorded. If two models or members have the same name, the display adds their registration numbers to distinguish them.
-
-To switch, choose a trained model or **Hey Muse** and tap **Use selected**. Each model keeps its own sensitivity. **Delete model** removes the selected model, its members and similar phrases after confirmation. Deleting the active model switches back to **Hey Muse**.
+To switch, choose a trained model or **Hey Muse** and tap **Use selected** (or ask Muse during a call via `wakeword.select`). Each model keeps its own sensitivity. **Delete model** removes the selected model, its members and similar phrases after confirmation. Deleting the active model switches back to **Hey Muse**.
 
 Shared sounds remain available even after you delete all models. You can manage them under **Shared sounds** with **Hey Muse** selected. Changes take effect for each model the next time you train and apply it.
 
-If the saved data cannot be read, voice activation pauses. Tap **Cannot load wake words** in Settings. Cancel to keep the data. Confirming **Reset wake words** permanently deletes all custom models, member samples, similar phrases and shared sounds, then resumes listening for **Hey Muse**.
-
-The training server stops after transfer, when you leave the connection screen, or after five minutes without an approved connection or data exchange. To change the training examples, edit them on the display, retrain and apply the new model. Deleting a member does not erase the existing model. A wake word can also trigger for unregistered voices and should never be used to verify identity.
+If the saved data cannot be read, voice activation pauses. Tap **Cannot load wake words** in Settings. Cancel to keep the data. Confirming **Reset wake words** permanently deletes all custom models, member samples, similar phrases and shared sounds, then resumes listening for **Hey Muse**. A wake word can also trigger for unregistered voices and should never be used to verify identity.
 
 ## Calling in a specific side chat
 

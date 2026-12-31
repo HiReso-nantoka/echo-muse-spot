@@ -80,8 +80,12 @@ import jp.nuits.muse.protocol.sendEndCall
 import jp.nuits.muse.rtc.RealtimeVideoCall
 import jp.nuits.muse.video.AndroidH264SurfaceDecoder
 import jp.nuits.muse.wakeword.PreRollFrameBuffer
-import jp.nuits.echomuse.wake.FamilyWake
-import jp.nuits.echomuse.wake.WakeStore
+import jp.nuits.muse.wakeword.WakeWordDetector
+import jp.nuits.echomuse.customwake.StandardWakeDetector
+import jp.nuits.echomuse.customwake.WakeCommandException
+import jp.nuits.echomuse.customwake.WakeCommandParam
+import jp.nuits.echomuse.customwake.WakeEngine
+import jp.nuits.echomuse.customwake.WakeParamType
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.Closeable
@@ -271,15 +275,32 @@ object EchoMuseRuntime {
     )
     private val preRollBuffer = PreRollFrameBuffer()
     private val wakeCalls = WakeCallGuard()
-    internal lateinit var familyWake: FamilyWake
+    internal var wakeEngine: WakeEngine? = null
         private set
+
+    internal fun requireWakeEngine(): WakeEngine = checkNotNull(wakeEngine) { "WakeEngine not initialized" }
+
+    private fun sdkStandardWakeDetector(): StandardWakeDetector {
+        val delegate = WakeWordDetector()
+        return object : StandardWakeDetector {
+            override fun setSuppressed(suppressed: Boolean) = delegate.setSuppressed(suppressed)
+            override fun resetWithThreshold(cutoff: Float) = delegate.resetWithThreshold(cutoff)
+            override fun resetWindow(cutoff: Float) = delegate.resetWindow(cutoff)
+            override fun reset() = delegate.reset()
+            override fun feed24k(pcm: ShortArray, size: Int) = delegate.feed24k(pcm, size)
+            override fun feedPcm(pcm: ByteArray, sampleRateHz: Int) = delegate.feedPcm(pcm, sampleRateHz)
+            override fun takePeakScore() = delegate.takePeakScore()
+            override fun takePeakWindowMean() = delegate.takePeakWindowMean()
+            override fun close() = delegate.close()
+        }
+    }
 
     private val capture = AudioCaptureLoop(
         scope = scope,
         _state = _state,
         preRollBuffer = preRollBuffer,
         wakeCalls = wakeCalls,
-        familyWake = { familyWake },
+        wakeEngine = ::requireWakeEngine,
         isCallActive = { isCallActive },
         canListen = { closingCallJob?.isCompleted != false && !pendingEndCalls.paused },
         muteCallInput = { captureStart, now ->
@@ -317,21 +338,26 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
 - Supports `sound.play` to play an MP3 file stored on this VM (up to 512 KiB and 30 seconds).
 - Use `audio.set_volume` for media volume and `display.set_brightness` for system brightness. Both take an integer percent (0-100).
 - Use `media.play`, `media.pause`, `media.next`, `media.previous`, and `media.now_playing` for the active Android media player. Use pause for stop requests. These commands cannot launch a player.
+${WakeEngine.defaultGuideSection(s(R.string.wake_default, "Hey Muse"))}
 - On permission_required, explain the requested access and ask the user to allow it and return to Echo Muse. On permission_pending, wait for the user. Do not repeat the command or claim success. The device retries once on return and displays the result locally."""
 
     fun initialize(context: Context) {
         val ctx = context.applicationContext
         synchronized(this) {
             if (appContext == null) {
-                familyWake = FamilyWake(WakeStore(File(ctx.noBackupFilesDir, "family-wake.json"))) { name ->
-                    ctx.assets.open("wake/$name").use { it.readBytes() }
-                }
                 appContext = ctx
+                val engine = WakeEngine(
+                    context = ctx,
+                    standardDetectorFactory = ::sdkStandardWakeDetector,
+                    standardWakeLabel = { s(R.string.wake_default, "Hey Muse") },
+                    onLibraryChanged = ::refreshFamilySettings,
+                )
+                wakeEngine = engine
                 val prefs = ctx.getSharedPreferences("wake", Context.MODE_PRIVATE)
                 val wakeEnabled = prefs.getBoolean("enabled", true)
                 val minutes = ctx.getSharedPreferences("call", Context.MODE_PRIVATE)
                     .getInt("limitMinutes", _state.value.callLimitMinutes)
-                if (familyWake.store.loadFailed) {
+                if (engine.store.loadFailed) {
                     _state.update { it.copy(wakeDataError = true, wakeWordEnabled = false, callLimitMinutes = minutes) }
                 } else {
                     _state.update { it.copy(wakeWordEnabled = wakeEnabled, callLimitMinutes = minutes) }
@@ -379,6 +405,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         testStore: GadgetStateStore?,
         testStoreDir: File? = null,
         initialState: EchoMuseUiState? = null,
+        testWakeEngine: WakeEngine? = wakeEngine,
     ) {
         closeSoundPlayer(clearEchoTail = true, nowElapsedMs = 0L)
         linkStopDeferred?.complete(Unit)
@@ -394,6 +421,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         activeCallOwnerKey = ""
         store = testStore
         storeDir = testStoreDir
+        wakeEngine = testWakeEngine
         if (initialState != null) {
             _state.value = initialState
         }
@@ -597,12 +625,15 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
     }
 
     internal fun refreshFamilySettings() {
-        val library = familyWake.store.library
+        val engine = wakeEngine ?: return
+        if (engine.store.loadFailed) return
+        val library = engine.store.library
         val active = library.active
-        val label = active?.let { library.modelLabel(it.number, appContext!!.getString(R.string.wake_default)) }
+        val std = s(R.string.wake_default, "Hey Muse")
+        val label = active?.let { library.modelLabel(it.number, std) }
         val cutoff = active?.threshold ?:
-            appContext!!.getSharedPreferences("wake", Context.MODE_PRIVATE)
-                .getInt("threshold", WakeTest.DEFAULT)
+            (appContext?.getSharedPreferences("wake", Context.MODE_PRIVATE)
+                ?.getInt("threshold", WakeTest.DEFAULT) ?: WakeTest.DEFAULT)
                 .coerceIn(WakeTest.MIN_THRESHOLD, WakeTest.MAX_THRESHOLD)
         synchronized(callLock) {
             _state.update { it.copy(customWakeName = label, wakeThreshold = cutoff,
@@ -612,8 +643,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
     }
 
     internal fun clearFamilyTest() {
-        familyWake.trial = null
-        familyWake.recording.getAndSet(null)?.result?.cancel()
+        wakeEngine?.clearActiveSessionState()
         clearWakeMeasurement()
         wakeCalls.reset()
     }
@@ -1891,6 +1921,24 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         val percentParam = mapOf(
             "percent" to Parameter(JsonType.INTEGER, "Absolute percentage from 0 to 100 inclusive."),
         )
+        fun Map<String, WakeCommandParam>.toSdkParams() = mapValues { (_, p) ->
+            val t = when (p.type) {
+                WakeParamType.STRING -> JsonType.STRING
+                WakeParamType.INTEGER -> JsonType.INTEGER
+                WakeParamType.BOOLEAN -> JsonType.BOOLEAN
+            }
+            Parameter(t, p.description)
+        }
+        val wakeCommands = WakeEngine.commandSpecsFor {
+            wakeEngine ?: throw WakeCommandException("unavailable", "device unavailable")
+        }.map { spec ->
+            Command(
+                name = spec.name,
+                description = spec.description,
+                required = spec.required.toSdkParams(),
+                optional = spec.optional.toSdkParams(),
+            ) { params -> invokeGuarded(spec.name, params) }
+        }
         return listOf(
             session.soundPlayCommand(player),
             Command(
@@ -1914,7 +1962,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 description = "Set manual system brightness. Zero means minimum, not screen off. Night dim still overrides brightness outside calls.",
                 required = percentParam,
             ) { params -> invokeGuarded("display.set_brightness", params) },
-        ) + chatCommands(session, ownerKey) + MediaControls.descriptions.map { (name, description) ->
+        ) + chatCommands(session, ownerKey) + wakeCommands + MediaControls.descriptions.map { (name, description) ->
             Command(name = name, description = description) { params -> invokeGuarded(name, params) }
         }
     }
@@ -1938,7 +1986,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         }
     }
 
-    private val deviceCommands = DeviceCommandHandler(_state, { store }, { appContext }, ::closeSoundPlayer)
+    private val deviceCommands = DeviceCommandHandler(_state, { store }, { appContext }, ::closeSoundPlayer, { wakeEngine })
 
     internal fun executeDeviceCommand(
         name: String,

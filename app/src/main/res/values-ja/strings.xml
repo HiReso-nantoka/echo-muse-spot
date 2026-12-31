@@ -155,6 +155,9 @@
     <string name="settings_token_registered">登録済み</string>
     <string name="settings_token_unregistered">未登録</string>
     <string name="settings_pair_disconnected">未接続</string>
+    <string name="wake_default">Hey Muse</string>
+    <string name="wake_choice">%1$s　›</string>
+    <string name="wake_data_error">登録データ読込エラー</string>
 
     <string name="dialog_chat_picker_title">次の通話から使う会話先</string>
     <string name="dialog_chat_new_button">＋ 新規作成</string>

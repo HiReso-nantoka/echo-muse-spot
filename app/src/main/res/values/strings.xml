@@ -156,6 +156,9 @@
     <string name="settings_token_registered">Registered</string>
     <string name="settings_token_unregistered">Not registered</string>
     <string name="settings_pair_disconnected">Disconnected</string>
+    <string name="wake_default">Hey Muse</string>
+    <string name="wake_choice">%1$s　›</string>
+    <string name="wake_data_error">Cannot load wake words</string>
 
     <string name="dialog_chat_picker_title">Chat destination from next call</string>
     <string name="dialog_chat_new_button">+ New</string>

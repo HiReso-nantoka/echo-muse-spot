@@ -1,0 +1,319 @@
+package jp.nuits.echomuse.customwake
+
+import kotlinx.coroutines.runBlocking
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import java.util.Base64
+import kotlin.io.path.createTempDirectory
+
+internal fun sampleV2ModelJson(threshold: Int = 82) = JSONObject()
+    .put("version", MODEL_VERSION_SINGLE)
+    .put("extractor", WAKE_EXTRACTOR)
+    .put("threshold", threshold)
+    .put("center", FloatArray(96).packedBase64())
+    .put("scale", FloatArray(96) { 1f }.packedBase64())
+    .put("pw", FloatArray(96 * 16).apply { this[95 * 16 + 15] = 1f }.packedBase64())
+    .put("pb", FloatArray(16).packedBase64())
+    .put("w1", FloatArray(256 * 32).apply { this[255 * 32 + 31] = 2f }.packedBase64())
+    .put("b1", FloatArray(32).packedBase64())
+    .put("w2", FloatArray(32).apply { this[31] = 3f }.packedBase64())
+    .put("b2", floatArrayOf(-3f).packedBase64())
+
+class CustomWakeStoreAndModelTest {
+
+    @Test fun legacyV2AndNewV3EnsembleModelsParseAndScoreConsistently() {
+        // 1. Legacy v2 single-head compatibility (preserves existing device data!)
+        val v2 = CustomWakeModel.parse(sampleV2ModelJson(85))
+        assertEquals(85, v2.threshold)
+        assertEquals(1, v2.heads.size)
+        assertEquals(MODEL_VERSION_SINGLE, v2.toJson().getInt("version"))
+
+        val frame = FloatArray(96).apply { this[95] = 1f }
+        val scorerV2 = EnsembleScorer(v2)
+        repeat(WAKE_STEPS) { assertEquals(0f, scorerV2.append(frame), 0f) }
+        assertEquals(0.952574f, scorerV2.append(frame), 0.00001f)
+        assertEquals(0.047426f, scorerV2.append(FloatArray(96)), 0.00001f)
+        assertEquals(0.952574f, scorerV2.peak, 0.00001f)
+
+        val window = FloatArray(WAKE_INPUTS).apply { this[lastIndex] = 1f }
+        assertEquals(0.952574f, v2.score(window), 0.00001f)
+
+        // 2. New v3 3-head ensemble JSON round-trip and averaged scoring
+        val headA = v2.heads.single()
+        val headB = BottleneckHead(
+            pw = FloatArray(96 * 16),
+            pb = FloatArray(16),
+            w1 = FloatArray(256 * 32),
+            b1 = FloatArray(32),
+            w2 = FloatArray(32),
+            b2 = 0f, // sigmoid(0) = 0.5
+        )
+        val headC = BottleneckHead(
+            pw = FloatArray(96 * 16),
+            pb = FloatArray(16),
+            w1 = FloatArray(256 * 32),
+            b1 = FloatArray(32),
+            w2 = FloatArray(32),
+            b2 = -10f, // sigmoid(-10) ~ 0.000045
+        )
+        val v3 = CustomWakeModel(
+            threshold = 78,
+            center = FloatArray(96),
+            scale = FloatArray(96) { 1f },
+            heads = listOf(headA, headB, headC),
+        )
+        val jsonV3 = v3.toJson()
+        assertEquals(MODEL_VERSION_ENSEMBLE, jsonV3.getInt("version"))
+        assertEquals(3, jsonV3.getJSONArray("heads").length())
+
+        val parsedV3 = CustomWakeModel.parse(JSONObject(jsonV3.toString()))
+        assertEquals(3, parsedV3.heads.size)
+        val expectedMean = (0.95257413f + 0.5f + 0.00004540f) / 3f
+        assertEquals(expectedMean, parsedV3.score(window), 0.0001f)
+
+        val scorerV3 = EnsembleScorer(parsedV3)
+        repeat(WAKE_STEPS) { assertEquals(0f, scorerV3.append(frame), 0f) }
+        assertEquals(expectedMean, scorerV3.append(frame), 0.0001f)
+    }
+
+    @Test fun unreadableDataIsProtectedUntilExplicitReset() {
+        val dir = createTempDirectory().toFile()
+        val file = File(dir, "wake.json")
+        val empty = WakeLibrary().toJson()
+        for (data in listOf(
+            "{",
+            "{}",
+            empty.put("activeNumber", 99).toString(),
+            WakeLibrary().addModel("A").toJson().put("activeNumber", 1).toString(),
+            WakeLibrary().toJson().put("extractor", "invalid").toString(),
+        )) {
+            file.writeText(data)
+            val broken = WakeStore(file)
+            assertTrue(broken.loadFailed)
+            assertThrows(IllegalStateException::class.java) { broken.update { WakeLibrary() } }
+            assertEquals(data, file.readText())
+            broken.resetUnreadable()
+            assertFalse(broken.loadFailed)
+            assertEquals(WakeLibrary(), WakeStore(file).library)
+            assertThrows(IllegalStateException::class.java) { broken.resetUnreadable() }
+        }
+        file.delete()
+        dir.delete()
+    }
+
+    @Test fun legacyDeviceLibraryLoadsUntouchedAndSupportsAugmentedAndTalkClips() {
+        // Simulate exact JSON format currently stored on the Echo Show 5 (no augmentedClips / talkClips keys)
+        val legacyJson = JSONObject()
+            .put("nextModel", 2)
+            .put("activeNumber", 1)
+            .put("extractor", WAKE_EXTRACTOR)
+            .put("householdSounds", JSONArray(listOf("hh1", "hh2", "hh3")))
+            .put(
+                "profiles",
+                JSONArray().put(
+                    JSONObject()
+                        .put("modelNumber", 1)
+                        .put("name", "へいくろすけ")
+                        .put("nextMember", 3)
+                        .put(
+                            "speakers",
+                            JSONArray()
+                                .put(JSONObject().put("number", 1).put("alias", "パパ").put("clips", JSONArray(List(5) { "p$it" })))
+                                .put(JSONObject().put("number", 2).put("alias", "ママ").put("clips", JSONArray(List(5) { "m$it" }))),
+                        )
+                        .put("similarPhrases", JSONArray())
+                        .put("model", sampleV2ModelJson(85))
+                        .put("threshold", 85),
+                ),
+            )
+        val dir = createTempDirectory().toFile()
+        val file = File(dir, "family-wake.json")
+        file.writeText(legacyJson.toString())
+
+        val store = WakeStore(file)
+        assertFalse(store.loadFailed)
+        val lib = store.library
+        assertEquals(1, lib.activeNumber)
+        assertEquals("へいくろすけ", lib.active!!.name)
+        assertTrue(lib.canTrain(lib.active!!))
+        assertEquals(5, lib.active!!.speaker(1).clips.size)
+        assertTrue(lib.active!!.speaker(1).variantsFor(0).isEmpty())
+        assertTrue(lib.active!!.speaker(1).talkClips.isEmpty())
+
+        // Append a new utterance with 3 waveform variants to legacy speaker 1 -> index 5 gets the variants
+        store.update { cur ->
+            cur.update(1) { p ->
+                p.updateSpeaker(1) { sp ->
+                    sp.appendUtterance(EnrolledUtterance("p5", listOf("v1", "v2", "v3")))
+                        .appendTalkClip("talk1")
+                }
+            }
+        }
+        val reloaded = WakeStore(file).library.profile(1).speaker(1)
+        assertEquals(6, reloaded.clips.size)
+        assertTrue(reloaded.variantsFor(0).isEmpty())
+        assertEquals(listOf("v1", "v2", "v3"), reloaded.variantsFor(5))
+        assertEquals(listOf("talk1"), reloaded.talkClips)
+
+        // Dropping last clip removes both p5 and its paired variants
+        val dropped = reloaded.dropLastClip()
+        assertEquals(5, dropped.clips.size)
+        assertTrue(dropped.variantsFor(5).isEmpty())
+
+        file.delete()
+        dir.delete()
+    }
+
+    @Test fun guidedEnrollmentBuildsFullAndRemainingPlansAccurately() {
+        val fresh = Speaker(1)
+        assertEquals(10, GuidedEnrollment.remainingGuidedClips(fresh))
+        val fullPlan = GuidedEnrollment.buildPlan(fresh)
+        // 5 near + move countdown + 3 far + switch countdown + 2 talk = 12 steps
+        assertEquals(12, fullPlan.size)
+        assertTrue(fullPlan[0] is GuidedStep.RecordNear)
+        assertTrue(fullPlan[5] is GuidedStep.Countdown)
+        assertTrue(fullPlan[6] is GuidedStep.RecordFar)
+        assertTrue(fullPlan[9] is GuidedStep.Countdown)
+        assertTrue(fullPlan[10] is GuidedStep.RecordTalk)
+
+        // Existing 5-clip member skips near-field and starts at far-field countdown
+        val fiveNear = Speaker(1, "パパ", clips = List(5) { "c$it" })
+        assertEquals(5, GuidedEnrollment.remainingGuidedClips(fiveNear))
+        val remPlan = GuidedEnrollment.buildPlan(fiveNear)
+        assertEquals(7, remPlan.size)
+        assertEquals(GuidedStep.Countdown(CountdownKind.MOVE_FAR, 5), remPlan.first())
+
+        val done = Speaker(1, "パパ", clips = List(8) { "c$it" }, talkClips = listOf("t1", "t2"))
+        assertEquals(0, GuidedEnrollment.remainingGuidedClips(done))
+        assertTrue(GuidedEnrollment.buildPlan(done).isEmpty())
+    }
+
+    @Test fun farFieldSpeechDetectionAndRawPcmZeroingWorkAccurately() = runBlocking {
+        fun capture(
+            active: List<Int>,
+            noise: List<Int> = emptyList(),
+            quietSpeech: Boolean = false,
+            rustle: List<Int> = emptyList(),
+        ): CaptureRequest {
+            val req = CaptureRequest(negative = false, totalSteps = ENROLL_POSITIVE_STEPS)
+            val block = FloatArray(PCM_BLOCK_16K) { 1234f }
+            repeat(ENROLL_POSITIVE_STEPS) { i ->
+                req.append(
+                    FloatArray(96) { i.toFloat() },
+                    when (i) {
+                        in active -> if (quietSpeech) 260f else 5000f
+                        in rustle -> 600f
+                        in noise -> 9_000_000f
+                        else -> 100f
+                    },
+                    block,
+                )
+            }
+            return req
+        }
+
+        val voice = listOf(9, 10, 11, 14, 15, 16)
+        val out1 = capture(voice).result.await()
+        val out2 = capture(voice, noise = listOf(33, 34)).result.await()
+        val outQuiet = capture(voice, quietSpeech = true).result.await()
+        assertEquals(out1.primaryClip, out2.primaryClip)
+        assertEquals(out1.primaryClip, outQuiet.primaryClip)
+        assertNotNull(out1.slice16k)
+        assertTrue(out1.slice16k!!.any { it != 0.toShort() })
+        out1.zeroPcm()
+        assertTrue(out1.slice16k!!.all { it == 0.toShort() })
+
+        // Two separate utterances or pure silence/clicks must fail
+        assertTrue(capture(voice + listOf(30, 31, 32)).result.isCompleted)
+        assertThrows(UtteranceNotDetectedException::class.java) {
+            runBlocking { capture(voice + listOf(30, 31, 32)).result.await() }
+        }
+        assertThrows(UtteranceNotDetectedException::class.java) {
+            runBlocking { capture(emptyList()).result.await() }
+        }
+
+        // Negative 4s capture stores 50 * 96 floats without allocating PCM slice
+        val neg = CaptureRequest(negative = true)
+        repeat(ENROLL_NEGATIVE_STEPS) { neg.append(FloatArray(96), 0f) }
+        val negOut = neg.result.await()
+        assertNull(negOut.slice16k)
+        assertEquals(ENROLL_NEGATIVE_STEPS * 96 * 4, Base64.getDecoder().decode(negOut.primaryClip).size)
+    }
+
+    @Test fun wakeEngineCommandsListRenameAndSelectModelsCleanly() {
+        val dir = createTempDirectory().toFile()
+        val file = File(dir, "wake.json")
+        var notifications = 0
+        val dummyStandard = object : StandardWakeDetector {
+            override fun setSuppressed(suppressed: Boolean) {}
+            override fun resetWithThreshold(cutoff: Float) {}
+            override fun resetWindow(cutoff: Float) {}
+            override fun reset() {}
+            override fun feed24k(pcm: ShortArray, size: Int) = false
+            override fun feedPcm(pcm: ByteArray, sampleRateHz: Int) = false
+            override fun takePeakScore() = 0f
+            override fun takePeakWindowMean() = 0f
+            override fun close() {}
+        }
+        val engine = WakeEngine(
+            store = WakeStore(file),
+            loadAsset = { ByteArray(0) },
+            standardDetectorFactory = { dummyStandard },
+            onLibraryChanged = { notifications++ },
+        )
+        val trainedModel = CustomWakeModel.parse(sampleV2ModelJson(80))
+        engine.updateLibrary {
+            it.addModel("モデル01")
+                .update(1) { p -> p.addSpeaker().copy(model = trainedModel, threshold = 80) }
+                .addModel("モデル02")
+        }
+
+        val initialList = engine.executeCommand("wakeword.list", JSONObject())
+        assertEquals("Hey Muse", initialList.getString("active_name"))
+        assertEquals(2, initialList.getJSONArray("models").length())
+
+        // Rename model 1 to へいくろすけ and member 1 to パパ
+        val renamedModel = engine.executeCommand(
+            "wakeword.rename",
+            JSONObject().put("model_number", 1).put("name", "へいくろすけ"),
+        )
+        assertEquals("へいくろすけ", renamedModel.getString("name"))
+
+        val renamedMember = engine.executeCommand(
+            "wakeword.rename",
+            JSONObject().put("model_number", 1).put("member_number", 1).put("name", "パパ"),
+        )
+        assertEquals("パパ", renamedMember.getJSONArray("members").getJSONObject(0).getString("alias"))
+
+        // Select trained model 1
+        val selected = engine.executeCommand("wakeword.select", JSONObject().put("model_number", 1))
+        assertEquals(1, selected.getInt("active_model"))
+        assertEquals("へいくろすけ", selected.getString("active_name"))
+        assertEquals("へいくろすけ", engine.state.value.activeCustomLabel)
+
+        // Untrained model 2 cannot be selected
+        val untrainedErr = assertThrows(WakeCommandException::class.java) {
+            engine.executeCommand("wakeword.select", JSONObject().put("model_number", 2))
+        }
+        assertEquals("untrained", untrainedErr.code)
+
+        // Selecting 0 returns to Hey Muse
+        val backToStd = engine.executeCommand("wakeword.select", JSONObject().put("model_number", 0))
+        assertTrue(backToStd.isNull("active_model"))
+        assertEquals("Hey Muse", backToStd.getString("active_name"))
+        assertTrue(notifications >= 4)
+
+        engine.close()
+        file.delete()
+        dir.delete()
+    }
+}

@@ -65,6 +65,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import jp.nuits.echomuse.customwake.CustomWakeHost
+import jp.nuits.echomuse.customwake.CustomWakeTestKind
+import jp.nuits.echomuse.customwake.CustomWakeTestSnapshot
+import jp.nuits.echomuse.customwake.CustomWakeView
+import jp.nuits.echomuse.customwake.WakeScoreChartView
 import jp.nuits.echomuse.service.CallPhase
 import jp.nuits.echomuse.service.CommandPermissions
 import jp.nuits.echomuse.service.EchoMuseRuntime
@@ -315,7 +320,7 @@ class MainActivity : Activity() {
     private lateinit var pairStatus: TextView
     private lateinit var wakeSwitch: android.widget.Switch
     private lateinit var wakeName: TextView
-    private lateinit var familyPanel: FamilyWakePanel
+    private lateinit var customWakeView: CustomWakeView
     private lateinit var chatButton: TextView
     private lateinit var chatLabel: TextView
     private var chatDialog: AlertDialog? = null
@@ -453,7 +458,7 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         if (::settingsOverlay.isInitialized && settingsOverlay.visibility == View.VISIBLE) {
-            if (familyPanel.visibility == View.VISIBLE) familyPanel.goBack()
+            if (customWakeView.visibility == View.VISIBLE) customWakeView.goBack()
             else if (tuning.visibility == View.VISIBLE) EchoMuseRuntime.endWakeTuning()
             else settingsOverlay.visibility = View.GONE
             return
@@ -480,7 +485,7 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
-        familyPanel.exit()
+        customWakeView.exit()
         if (EchoMuseRuntime.state.value.wakeTuning) EchoMuseRuntime.endWakeTuning()
         EchoMuseRuntime.commandPermissions.openSettings = null
         resumed = false
@@ -542,12 +547,34 @@ class MainActivity : Activity() {
         suspendedPanel = buildSuspendedLayout()
         settingsList = buildSettingsList()
         tuning = WakeTuning()
-        familyPanel = FamilyWakePanel(this, uiScope)
+        customWakeView = CustomWakeView(
+            context = this,
+            scope = uiScope,
+            engine = EchoMuseRuntime.requireWakeEngine(),
+            host = object : CustomWakeHost {
+                override val standardWakeName: String
+                    get() = getString(R.string.wake_default)
+
+                override fun beginTuningSession(): Boolean = EchoMuseRuntime.beginWakeTuning()
+
+                override fun endTuningSession() {
+                    EchoMuseRuntime.clearFamilyTest()
+                    EchoMuseRuntime.endWakeTuning()
+                }
+
+                override fun startLiveTest(threshold: Int, kind: CustomWakeTestKind) {
+                    val mapped = if (kind == CustomWakeTestKind.WAKE_WORD) WakeTest.Kind.CALL else WakeTest.Kind.OTHER
+                    EchoMuseRuntime.startWakeTest(threshold, mapped)
+                }
+
+                override fun clearLiveTest() = EchoMuseRuntime.clearWakeMeasurement()
+            },
+        )
         settingsOverlay = FrameLayout(this).apply {
             visibility = View.GONE
             addView(settingsList, MATCH_PARENT, MATCH_PARENT)
             addView(tuning, MATCH_PARENT, MATCH_PARENT)
-            addView(familyPanel, MATCH_PARENT, MATCH_PARENT)
+            addView(customWakeView, MATCH_PARENT, MATCH_PARENT)
         }
 
         perimeterView = PerimeterFrameView(this)
@@ -945,7 +972,7 @@ class MainActivity : Activity() {
             setOnClickListener { EchoMuseRuntime.setWakeWordEnabled(isChecked) }
         }
         val listening = wake.row(R.string.settings_row_wake, 0)
-        wakeName = listening.option("") { familyPanel.open() }.apply {
+        wakeName = listening.option("") { customWakeView.open() }.apply {
             maxWidth = 298
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
@@ -965,7 +992,7 @@ class MainActivity : Activity() {
         }
         sensitivityRow.addView(sensitivityValue, WRAP_CONTENT, 48)
         sensitivityRow.setOnClickListener {
-            if (EchoMuseRuntime.state.value.customWakeName != null) familyPanel.open(adjust = true)
+            if (EchoMuseRuntime.state.value.customWakeName != null) customWakeView.open(adjustActiveSensitivity = true)
             else if (!EchoMuseRuntime.beginWakeTuning()) {
                 Toast.makeText(context, R.string.tune_unavailable, Toast.LENGTH_SHORT).show()
             }
@@ -1005,7 +1032,7 @@ class MainActivity : Activity() {
         private val score = label("", 26, true)
         private val thresholdTitle = caption(Gravity.END)
         private val threshold = label("", 27, true)
-        private val chart = WakeScoreChart(context)
+        private val chart = WakeScoreChartView(context)
         private val raw = caption(Gravity.END)
         private val current = label("", 26, true)
         private val note = caption()
@@ -1336,7 +1363,7 @@ class MainActivity : Activity() {
     private fun renderState(st: EchoMuseUiState) {
         val stage = st.effectiveStage
         if (stage != ScreenStage.STANDBY || !st.isPaired) {
-            familyPanel.exit()
+            customWakeView.exit()
             chatDialog?.dismiss()
             settingsOverlay.visibility = View.GONE
             if (st.wakeTuning) EchoMuseRuntime.endWakeTuning()
@@ -1611,12 +1638,25 @@ class MainActivity : Activity() {
 
     private fun renderSettings(st: EchoMuseUiState) {
         settingsList.visibility = if (st.wakeTuning) View.GONE else View.VISIBLE
-        if (familyPanel.visibility == View.VISIBLE) {
+        if (customWakeView.visibility == View.VISIBLE) {
             if (st.wakeTuning) {
-                familyPanel.render(st.wakeTest, st.wakeTestSettling)
+                val snapshot = st.wakeTest?.takeIf { it.kind != WakeTest.Kind.STANDARD }?.let { t ->
+                    CustomWakeTestSnapshot(
+                        threshold = t.threshold,
+                        kind = if (t.kind == WakeTest.Kind.CALL) CustomWakeTestKind.WAKE_WORD else CustomWakeTestKind.FALSE_TRIGGER,
+                        running = t.running,
+                        settling = st.wakeTestSettling,
+                        failed = t.failed,
+                        detected = t.detected,
+                        peakScore = t.peakScore,
+                        peakMean = t.peakMean,
+                        means = t.means,
+                    )
+                }
+                customWakeView.renderLiveTest(snapshot)
                 return
             }
-            familyPanel.exit()
+            customWakeView.exit()
         }
         if (st.wakeTuning) {
             tuning.render(st)

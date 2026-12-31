@@ -1,4 +1,4 @@
-package jp.nuits.echomuse.wake
+package jp.nuits.echomuse.customwake
 
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
@@ -12,12 +12,14 @@ import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
-/** Continuously filters 24 kHz PCM and emits 1,280 sample blocks at 16 kHz. */
+internal const val PCM_BLOCK_16K = 1280
+
+/** Continuously filters 24 kHz PCM and emits 1,280-sample blocks at 16 kHz. */
 internal class Downsample24k {
     private val history = FloatArray(33)
     private var index = 0
     private var phase = 0
-    private val block = FloatArray(1280)
+    private val block = FloatArray(PCM_BLOCK_16K)
     private var count = 0
 
     // Two fractional phases, Hann-windowed low pass (7.5 kHz) before decimation.
@@ -41,7 +43,6 @@ internal class Downsample24k {
     fun feed(samples: ShortArray, frames: Int, onBlock: (FloatArray) -> Unit) {
         for (i in 0 until frames) {
             history[index] = samples[i].toFloat()
-            // Output at input times 0, 1.5, 3, 4.5 ... minus the common filter delay.
             if (phase != 1) {
                 val taps = kernels[phase / 2]
                 var at = index
@@ -62,14 +63,14 @@ internal class Downsample24k {
     }
 }
 
-/** Same 80 ms steps and mel scaling for enrollment, testing and standby. */
-internal class SpeechFeatures(load: (String) -> ByteArray) : Closeable {
+/** 80 ms openWakeWord mel + 96-dim speech embedding extractor shared by standby, testing, and enrollment. */
+class SpeechFeatures(load: (String) -> ByteArray) : Closeable {
     private val env = OrtEnvironment.getEnvironment()
     private val resampler = Downsample24k()
-    private val directBlock = FloatArray(1280)
+    private val directBlock = FloatArray(PCM_BLOCK_16K)
     private var directCount = 0
     private var pcmShorts = ShortArray(2048)
-    private val pcm = FloatArray(480 + 1280)
+    private val pcm = FloatArray(480 + PCM_BLOCK_16K)
     private val mel = FloatArray(76 * 32) { 1f }
     private val spectrum: Network
     private val embedding: Network
@@ -88,7 +89,6 @@ internal class SpeechFeatures(load: (String) -> ByteArray) : Closeable {
         fun run(values: FloatArray): FloatBuffer {
             buffer.rewind()
             buffer.put(values)
-            // getFloatBuffer returns a copy, independent of the result's native lifetime.
             return session.run(feed).use { (it[0] as OnnxTensor).floatBuffer }
         }
 
@@ -115,25 +115,46 @@ internal class SpeechFeatures(load: (String) -> ByteArray) : Closeable {
         mel.fill(1f)
     }
 
-    private fun processBlock(block: FloatArray, emit: (FloatArray, Float) -> Unit) {
+    internal fun stepBlock16k(block: FloatArray): FloatArray {
         pcm.copyInto(pcm, 0, block.size)
         block.copyInto(pcm, 480)
         val bins = spectrum.run(pcm)
         val count = bins.remaining()
         mel.copyInto(mel, 0, count)
         for (i in mel.size - count until mel.size) mel[i] = bins.get() / 10f + 2f
-        val values = FloatArray(CHANNELS)
+        val values = FloatArray(WAKE_CHANNELS)
         embedding.run(mel).get(values)
+        return values
+    }
+
+    private fun processBlock(block: FloatArray, emit: (FloatArray, Float, FloatArray) -> Unit) {
+        val values = stepBlock16k(block)
         var power = 0f
         for (sample in block) power += sample * sample
-        emit(values, power / block.size)
+        emit(values, power / block.size, block)
     }
 
     fun feed(samples: ShortArray, frames: Int, emit: (FloatArray, Float) -> Unit) {
+        feedWithBlock(samples, frames) { features, energy, _ -> emit(features, energy) }
+    }
+
+    internal fun feedWithBlock(
+        samples: ShortArray,
+        frames: Int,
+        emit: (FloatArray, Float, FloatArray) -> Unit,
+    ) {
         resampler.feed(samples, frames) { block -> processBlock(block, emit) }
     }
 
     fun feed16k(samples: ShortArray, frames: Int, emit: (FloatArray, Float) -> Unit) {
+        feed16kWithBlock(samples, frames) { features, energy, _ -> emit(features, energy) }
+    }
+
+    internal fun feed16kWithBlock(
+        samples: ShortArray,
+        frames: Int,
+        emit: (FloatArray, Float, FloatArray) -> Unit,
+    ) {
         for (i in 0 until frames) {
             directBlock[directCount++] = samples[i].toFloat()
             if (directCount == directBlock.size) {
@@ -143,13 +164,30 @@ internal class SpeechFeatures(load: (String) -> ByteArray) : Closeable {
         }
     }
 
-    fun feedPcm(nativePcm: ByteArray, nativeSampleRate: Int, pcm24k: ByteArray, emit: (FloatArray, Float) -> Unit) {
+    fun feedPcm(
+        nativePcm: ByteArray,
+        nativeSampleRate: Int,
+        pcm24k: ByteArray,
+        emit: (FloatArray, Float) -> Unit,
+    ) {
+        feedPcmWithBlock(nativePcm, nativeSampleRate, pcm24k) { features, energy, _ -> emit(features, energy) }
+    }
+
+    internal fun feedPcmWithBlock(
+        nativePcm: ByteArray,
+        nativeSampleRate: Int,
+        pcm24k: ByteArray,
+        emit: (FloatArray, Float, FloatArray) -> Unit,
+    ) {
         val bytes = if (nativeSampleRate == 16_000) nativePcm else pcm24k
         val samples = bytes.size / 2
         if (pcmShorts.size < samples) pcmShorts = ShortArray(samples)
         ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(pcmShorts, 0, samples)
-        if (nativeSampleRate == 16_000) feed16k(pcmShorts, samples, emit)
-        else feed(pcmShorts, samples, emit)
+        if (nativeSampleRate == 16_000) {
+            feed16kWithBlock(pcmShorts, samples, emit)
+        } else {
+            feedWithBlock(pcmShorts, samples, emit)
+        }
     }
 
     override fun close() {
