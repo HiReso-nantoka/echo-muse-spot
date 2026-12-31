@@ -695,8 +695,12 @@ ${WakeEngine.defaultGuideSection(s(R.string.wake_default, "Hey Muse"))}
 
     fun consumePendingWakeEnrollment(id: Long): WakeEnrollmentRequest? {
         val consumed = wakeEngine?.consumePendingEnrollment(id)
+        wakeEngine?.clearDialogDraft()
         _state.update {
-            if (it.pendingWakeEnrollment?.id == id) it.copy(pendingWakeEnrollment = null) else it
+            it.copy(
+                pendingWakeEnrollment = if (it.pendingWakeEnrollment?.id == id) null else it.pendingWakeEnrollment,
+                wakeDialogDraft = null,
+            )
         }
         return consumed
     }
@@ -1123,7 +1127,10 @@ Echo Show 5 の呼び方「$existingWakeName」の反応を調整します。今
         if (!isCallGenActive(callGen)) return false
         CallDiagnostics.record("call", if (wakeGeneration != null) "wake" else "manual")
         wakeDisplayAndBringToFront()
-        if (wakeSetupMode == null) EarconPlayer.playWakeChime()
+        if (wakeSetupMode == null) {
+            wakeEngine?.clearDialogDraft()
+            EarconPlayer.playWakeChime()
+        }
 
         _state.update { s ->
             if (isCallGenActive(callGen)) {
@@ -1132,6 +1139,7 @@ Echo Show 5 の呼び方「$existingWakeName」の反応を調整します。今
                     activeChatName = if (threadId != null) s(R.string.chat_temporary, "Temporary") else requireNotNull(chats).selected,
                     hangupSeconds = 0,
                     transcriptText = initialTranscript,
+                    wakeDialogDraft = if (wakeSetupMode == null) null else s.wakeDialogDraft,
                     liveVideoActive = false,
                     videoTransport = "",
                     errorSeverity = ErrorSeverity.NONE,
@@ -1531,9 +1539,6 @@ Echo Show 5 の呼び方「$existingWakeName」の反応を調整します。今
             }
         }
 
-        if (expectedCall == null) {
-            wakeEngine?.clearDialogDraft()
-        }
         resetCallState(guardUntil)
         if (wasActive) {
             closeSoundPlayer()
@@ -1547,12 +1552,14 @@ Echo Show 5 の呼び方「$existingWakeName」の反応を調整します。今
     }
 
     private fun resetCallState(guardUntil: Long) {
+        wakeEngine?.clearDialogDraft()
         preRollBuffer.reset()
         wakeCalls.reset()
         h264Decoder.resetSession()
         _state.update {
             it.copy(
                 callPhase = CallPhase.IDLE,
+                wakeDialogDraft = null,
                 soundEffectActive = false,
                 hangupSeconds = 0,
                 micRms = 0,
