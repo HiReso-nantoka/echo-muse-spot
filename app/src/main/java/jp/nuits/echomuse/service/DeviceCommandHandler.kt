@@ -35,7 +35,7 @@ internal class DeviceCommandHandler(
                 if (!MediaControls.hasAccess(ctx)) throw CommandPermissions.missingAccess()
                 MediaControls.execute(ctx, name)
             }
-            "audio.set_volume", "display.set_brightness" -> {
+            "audio.set_volume", "audio.set_alarm_volume", "display.set_brightness" -> {
                 val value = (params.opt("percent") as? Number)?.toDouble()
                 if (value == null || value !in 0.0..100.0 || value % 1.0 != 0.0) {
                     throw CommandFailure("invalid_params", "percent must be an integer from 0 to 100")
@@ -45,11 +45,11 @@ internal class DeviceCommandHandler(
                 }
                 val ctx = appContext() ?: throw CommandFailure("unavailable", "device unavailable")
                 val payload = JSONObject()
-                if (name == "audio.set_volume") {
+                if (name == "audio.set_volume" || name == "audio.set_alarm_volume") {
                     val audio = ctx.getSystemService(AudioManager::class.java)
                         ?: throw CommandFailure("unavailable", "audio unavailable")
                     if (audio.isVolumeFixed) throw CommandFailure("unsupported", "volume is fixed")
-                    val stream = AudioManager.STREAM_MUSIC
+                    val stream = if (name == "audio.set_alarm_volume") AudioManager.STREAM_ALARM else AudioManager.STREAM_MUSIC
                     val max = audio.getStreamMaxVolume(stream)
                     audio.setStreamVolume(stream, EchoMuseRuntime.levelForPercent(value.toInt(), max), 0)
                     val actual = audio.getStreamVolume(stream)

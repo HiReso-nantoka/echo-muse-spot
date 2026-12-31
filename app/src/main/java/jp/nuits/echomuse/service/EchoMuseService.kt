@@ -241,7 +241,7 @@ object EchoMuseRuntime {
     private val soundInterruptions = AtomicLong()
     private val commandSlots = CommandSlots()
     private var soundPlayer: SoundPlayer? = null
-    internal var soundPlayerFactory: () -> SoundPlayer = ::AndroidSoundPlayer
+    internal var soundPlayerFactory: () -> SoundPlayer = ::AlarmSoundPlayer
     private var bleServer: AndroidBlePairingServer? = null
     private var pairingCountdownJob: Job? = null
     private val nextControlSessionSeq = AtomicLong(0L)
@@ -284,7 +284,7 @@ object EchoMuseRuntime {
 
     private fun isMediaMuted(): Boolean {
         val audio = appContext?.getSystemService(AudioManager::class.java) ?: return false
-        return audio.isStreamMute(AudioManager.STREAM_MUSIC) || audio.getStreamVolume(AudioManager.STREAM_MUSIC) == 0
+        return audio.isStreamMute(AudioManager.STREAM_ALARM) || audio.getStreamVolume(AudioManager.STREAM_ALARM) == 0
     }
 
     internal fun closeSoundPlayer() {
@@ -404,7 +404,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
 - Supports `echomuse.health` to inspect `sdk_version`, uptime, memory, and wake-word status.
 - Supports `display.card` to pin or clear a short reminder or status note on the ambient clock screen.
 - Supports `sound.play` to play an MP3 file stored on this VM (up to 512 KiB and 30 seconds).
-- Use `audio.set_volume` for media volume and `display.set_brightness` for system brightness. Both take an integer percent (0-100).
+- Use `audio.set_volume` for media volume and `audio.set_alarm_volume` for alarm volume (sound.play uses the alarm stream, separate from media) and `display.set_brightness` for system brightness. Both take an integer percent (0-100).
 - Use `media.play`, `media.pause`, `media.next`, `media.previous`, and `media.now_playing` for the active Android media player. Use pause for stop requests. These commands cannot launch a player.
 - On permission_required, explain the requested access and ask the user to allow it and return to Echo Muse. On permission_pending, wait for the user. Do not repeat the command or claim success. The device retries once on return and displays the result locally."""
 
@@ -2109,6 +2109,11 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 description = "Set media volume to the nearest supported step. Zero mutes playback.",
                 required = percentParam,
             ) { params -> invokeGuarded("audio.set_volume", params) },
+            Command(
+                name = "audio.set_alarm_volume",
+                description = "Set alarm volume (used by sound.play) to the nearest supported step, separate from media volume. Zero mutes playback.",
+                required = percentParam,
+            ) { params -> invokeGuarded("audio.set_alarm_volume", params) },
             Command(
                 name = "display.set_brightness",
                 description = "Set manual system brightness. Zero means minimum, not screen off. Night dim still overrides brightness outside calls.",

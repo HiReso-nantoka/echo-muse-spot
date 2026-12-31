@@ -39,6 +39,7 @@ object AppUpdater {
         val apkUrl: String,
         val sha256Url: String?,
         val prerelease: Boolean = false,
+        val apkSize: Long = -1,
     )
 
     fun latestReleaseUrl(owner: String = RELEASE_OWNER, repo: String = RELEASE_REPO): String =
@@ -82,6 +83,7 @@ object AppUpdater {
         var apkName: String? = null
         var apkUrl: String? = null
         var shaUrl: String? = null
+        var apkSize = -1L
         for (i in 0 until assets.length()) {
             val asset = assets.optJSONObject(i) ?: continue
             val name = asset.optString("name")
@@ -91,13 +93,14 @@ object AppUpdater {
                 name.endsWith(".apk", ignoreCase = true) -> {
                     apkName = name
                     apkUrl = url
+                    apkSize = asset.optLong("size", -1)
                 }
                 name.endsWith(".sha256", ignoreCase = true) -> shaUrl = url
             }
         }
         val name = apkName ?: return null
         val url = apkUrl ?: return null
-        return Release(tag.removePrefix("v"), name, url, shaUrl, root.optBoolean("prerelease"))
+        return Release(tag.removePrefix("v"), name, url, shaUrl, root.optBoolean("prerelease"), apkSize)
     }
 
     /**
@@ -183,20 +186,58 @@ object AppUpdater {
         }
     }.getOrNull()
 
-    /** Downloads [url] to [dest]; returns false on any failure. */
-    fun download(url: String, dest: File): Boolean = runCatching {
-        dest.parentFile?.mkdirs()
-        val connection = open(url)
-        try {
-            if (connection.responseCode !in 200..299) return false
-            connection.inputStream.use { input ->
-                dest.outputStream().use { output -> input.copyTo(output) }
+    /** Last download failure detail, for display/diagnostics. */
+    @Volatile var lastDownloadError: String? = null
+        private set
+
+    /**
+     * Downloads [url] to [dest] via a `.part` temp file. A truncated or
+     * size-mismatched download never replaces [dest]: the byte count must
+     * match both Content-Length (when sent) and [expectedSize] (the GitHub
+     * asset size, when known). Stale partial files are cleared first.
+     */
+    fun download(url: String, dest: File, expectedSize: Long = -1): Boolean {
+        lastDownloadError = null
+        val part = File(dest.parentFile, dest.name + ".part")
+        return runCatching {
+            dest.parentFile?.mkdirs()
+            part.delete()
+            val connection = open(url)
+            try {
+                if (connection.responseCode !in 200..299) {
+                    lastDownloadError = "HTTP ${connection.responseCode}"
+                    return false
+                }
+                val contentLength = connection.contentLengthLong
+                connection.inputStream.use { input ->
+                    part.outputStream().use { output -> input.copyTo(output) }
+                }
+                val got = part.length()
+                if (got <= 0) { lastDownloadError = "empty download"; return false }
+                if (contentLength > 0 && got != contentLength) {
+                    lastDownloadError = "truncated $got/$contentLength"
+                    return false
+                }
+                if (expectedSize > 0 && got != expectedSize) {
+                    lastDownloadError = "size $got/$expectedSize"
+                    return false
+                }
+                dest.delete()
+                if (!part.renameTo(dest)) {
+                    part.copyTo(dest, overwrite = true)
+                    part.delete()
+                }
+                dest.length() == got
+            } finally {
+                connection.disconnect()
+                if (part.exists()) part.delete()
             }
-            dest.length() > 0
-        } finally {
-            connection.disconnect()
+        }.getOrElse {
+            lastDownloadError = it.javaClass.simpleName + ": " + (it.message ?: "")
+            part.delete()
+            false
         }
-    }.getOrDefault(false)
+    }
 
     private fun open(url: String): HttpURLConnection =
         (URL(url).openConnection() as HttpURLConnection).apply {

@@ -28,6 +28,7 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.media.AudioManager
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
@@ -56,6 +57,7 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import jp.nuits.echomuse.service.BootLaunch
@@ -1246,19 +1248,45 @@ class MainActivity : Activity() {
         setUpdateStatus(getString(R.string.update_status_downloading))
         try {
             val apk = File(File(cacheDir, "updates"), release.apkName)
+            // Fresh download every attempt; never reuse a cached APK, so a
+            // corrupt/partial file from an earlier try cannot stick.
+            apk.delete()
+            var failure: String? = null
             val verified = withContext(Dispatchers.IO) {
                 // Require the published digest; no digest, no install.
                 val expected = release.sha256Url
                     ?.let { AppUpdater.httpGetText(it) }
                     ?.let { AppUpdater.parseSha256(it) }
-                    ?: return@withContext false
-                if (!AppUpdater.download(release.apkUrl, apk)) return@withContext false
-                if (AppUpdater.sha256Hex(apk) != expected) return@withContext false
-                AppUpdater.signatureMatches(this@MainActivity, apk)
+                if (expected == null) {
+                    failure = "no sha256"
+                    return@withContext false
+                }
+                var ok = false
+                for (attempt in 1..3) {
+                    if (!AppUpdater.download(release.apkUrl, apk, release.apkSize)) {
+                        failure = AppUpdater.lastDownloadError ?: "download"
+                        continue
+                    }
+                    if (AppUpdater.sha256Hex(apk) != expected) {
+                        failure = "sha256 mismatch"
+                        apk.delete()
+                        continue
+                    }
+                    if (!AppUpdater.signatureMatches(this@MainActivity, apk)) {
+                        failure = "signature mismatch"
+                        break
+                    }
+                    ok = true
+                    break
+                }
+                ok
             }
             if (!verified) {
                 apk.delete()
-                setUpdateStatus(getString(R.string.update_status_verify_failed))
+                setUpdateStatus(
+                    getString(R.string.update_status_verify_failed) +
+                        (failure?.let { " ($it)" } ?: ""),
+                )
                 return
             }
             val uri = UpdateFileProvider.uriFor(this, apk)
@@ -1437,11 +1465,46 @@ class MainActivity : Activity() {
                 }
             }
         }
+        // Separate media / alarm volume sliders. sound.play (alarms)
+        // uses STREAM_ALARM, so raising alarm volume no longer leaves
+        // media volume raised.
+        fun volumeRow(titleRes: Int, stream: Int, y: Int) {
+            val controls = row(getString(titleRes), y, stacked = true)
+            val audio = getSystemService(AudioManager::class.java)
+            val max = audio?.getStreamMaxVolume(stream) ?: 0
+            val valueLabel = label("", r(17, 16)).apply { setTextColor(0xFFB4C1DF.toInt()) }
+            fun refresh() {
+                val cur = audio?.getStreamVolume(stream) ?: 0
+                valueLabel.text = if (max > 0) "${cur * 100 / max}%" else "-"
+            }
+            val bar = SeekBar(context).apply {
+                this.max = max.coerceAtLeast(1)
+                progress = audio?.getStreamVolume(stream) ?: 0
+                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
+                        if (fromUser) {
+                            audio?.setStreamVolume(stream, progress, 0)
+                            refresh()
+                        }
+                    }
+                    override fun onStartTrackingTouch(sb: SeekBar?) {
+                        // Keep the settings list from scrolling while dragging.
+                        sb?.parent?.requestDisallowInterceptTouchEvent(true)
+                    }
+                    override fun onStopTrackingTouch(sb: SeekBar?) {}
+                })
+            }
+            controls.addView(bar, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
+            controls.addView(valueLabel)
+            refresh()
+        }
+        volumeRow(R.string.settings_row_media_volume, AudioManager.STREAM_MUSIC, 582)
+        volumeRow(R.string.settings_row_alarm_volume, AudioManager.STREAM_ALARM, 638)
         if (isRound) {
-            val weather = row(getString(R.string.settings_row_weather), 582)
+            val weather = row(getString(R.string.settings_row_weather), 694)
             weather.option(getString(R.string.settings_action_change)) { showWeatherSettingsDialog() }
             // Ambient-light readout as its own scroll row.
-            val light = row(getString(R.string.settings_row_light), 638)
+            val light = row(getString(R.string.settings_row_light), 750)
             luxLabel = label(getString(R.string.settings_light_waiting), 16).apply {
                 setTextColor(0xFFB4C1DF.toInt())
                 maxLines = 1
@@ -1449,7 +1512,7 @@ class MainActivity : Activity() {
             }
             light.addView(luxLabel)
         } else {
-            row(getString(R.string.settings_row_weather), 582)
+            row(getString(R.string.settings_row_weather), 694)
                 .option(getString(R.string.settings_action_change)) { showWeatherSettingsDialog() }
         }
         // Boot-to-standby setup: tappable status line (round: last scroll
