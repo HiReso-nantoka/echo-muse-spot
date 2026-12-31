@@ -18,6 +18,7 @@ The Muse Gadget protocol (BLE Community Pairing v5, the `Noise_XX_25519_AESGCM_S
 | `app/src/main/java/jp/nuits/echomuse/service/` | Resident ForegroundService (`EchoMuseService`), continuous 24 kHz input via the SDK’s `AndroidMic24kCapture` in `AudioCaptureLoop`, voice and video events in `CallCoordinator`, end-of-call retries in `PendingEndCalls`, cached targets and prewarmed sessions in `LinkCoordinator`, chat settings in `ChatController`, and `DeviceCommandHandler` for command integration for volume, brightness, media playback, display cards, device status (`echomuse.health`), chat destinations (`chat.*`), custom wake-word commands (`wakeword.*`), and `sound.play`; `CommandPermissions`; `MediaControls`; and `AdminCommandReceiver` for control over ADB (protected by `android.permission.DUMP`) |
 | `app/src/main/java/jp/nuits/echomuse/ui/` | UI for the Echo Show 5's 960×480 landscape touchscreen (signal frame around all four edges plus a two-column layout, burn-in prevention motion, night dimming mode, and integration with `echo-muse-custom-wake`'s `CustomWakeView` / `WakeDialogView`) |
 | `scripts/set-sdk-token.ps1` | Helper script that registers an SDK token (`mgst_...`) and opens BLE pairing from a PC over ADB |
+| `scripts/set-sdk-token.sh` | macOS version of the same helper; reads the token from the clipboard so it does not end up in the shell history |
 | `scripts/gpio-privacy-button.kl` | Key layout definition (`/system/usr/keylayout/gpio-privacy-button.kl`) that maps the microphone mute button on top of the device (`gpio-privacy-button` / `key 116`) to `WAKEUP`, preventing `Generic.kl` from assigning it to `POWER` (screen off and lock) |
 
 The app UI follows the Android device language. English is the default, and Japanese is provided in `res/values-ja/strings.xml`. This document uses the English on-screen labels.
@@ -81,6 +82,12 @@ To use the published version on a device, use a debug APK signed with your compu
 ```powershell
 cd C:\echo-muse
 powershell.exe -ExecutionPolicy Bypass -File .\scripts\set-sdk-token.ps1 mgst_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx -OpenPairing
+```
+
+On macOS, copy the token to the clipboard and run the following from the repository root (`adb` must be in `PATH`):
+
+```bash
+./scripts/set-sdk-token.sh
 ```
 
 3. Open the **Muse** app on your phone and enable **Allow community devices** under **Settings > Devices > Developer mode**.

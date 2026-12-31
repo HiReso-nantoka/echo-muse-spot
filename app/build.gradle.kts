@@ -61,7 +61,7 @@ android {
 
     defaultConfig {
         applicationId = "jp.nuits.echomuse"
-        minSdk = 30
+        minSdk = 28
         targetSdk = 34
         ndk { abiFilters += listOf("armeabi-v7a", "arm64-v8a") }
         versionCode = 1
