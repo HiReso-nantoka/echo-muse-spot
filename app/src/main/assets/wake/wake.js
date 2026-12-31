@@ -140,11 +140,14 @@ function review(data) {
     result(duplicate ? member(library.speakers[i]) + ' · ' + label : label, data.hits[i], true)
   })
   result(t('共通の生活音', 'Shared household sound'), data.miss, false)
+  if (data.generic !== null && data.generic !== undefined) {
+    result(t('一般的な話し声・雑音（検証用）', 'General speech & noise (validation)'), data.generic, false)
+  }
   if (data.similar !== null) {
     result(t('似た言葉（学習に使用・最大値）', 'Similar phrases (training clips, peak)'), data.similar, false)
   }
-  $('details').textContent = t('各メンバーの5件目と、共通の生活音の3件目を学習から外して判定しました。検知ライン ',
-    'Clip 5 per person and shared household sound 3 were held out for evaluation. Threshold ') + (model.threshold / 100).toFixed(2)
+  $('details').textContent = t('各メンバーの5件目、共通の生活音の3件目、および同梱の一般会話・雑音検証データで判定しました。検知ライン ',
+    'Clip 5 per person, shared household sound 3, and bundled general speech/noise validation clips were held out for evaluation. Threshold ') + (model.threshold / 100).toFixed(2)
   $('details').textContent += data.similar === null
     ? t('。似た言葉は未確認です。端末で誤検知を試してください。', '. Similar phrases were not tested. Check for false triggers on the device.')
     : t('。似た言葉は学習に使った録音での結果です。端末でも別の言葉を試してください。', '. Similar phrases were also used for training. Try other phrases on the device.')

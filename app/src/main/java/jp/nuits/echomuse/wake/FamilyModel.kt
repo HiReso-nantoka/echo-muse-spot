@@ -5,14 +5,15 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Base64
 import kotlin.math.exp
-import kotlin.math.sqrt
 
 internal const val CHANNELS = 96
 internal const val STEPS = 16
 internal const val INPUTS = STEPS * CHANNELS
 internal const val EXTRACTOR = "oww-0.5.1-24k-v1"
-private const val ENDING = 4 * CHANNELS
-private const val HIDDEN = 32
+internal const val MODEL_VERSION = 2
+internal const val PROJ_DIM = 16
+internal const val PROJ_INPUTS = STEPS * PROJ_DIM
+internal const val HIDDEN = 32
 
 // Little-endian float32. The browser sends only parameters for this fixed network,
 // never a graph or executable code. Dense kernels are in TF.js [input, output] order.
@@ -39,42 +40,58 @@ internal class FamilyModel private constructor(
     val threshold: Int,
     private val center: FloatArray,
     private val scale: FloatArray,
-    private val reference: FloatArray,
+    private val pw: FloatArray,
+    private val pb: FloatArray,
     private val w1: FloatArray,
     private val b1: FloatArray,
     private val w2: FloatArray,
     private val b2: Float,
 ) {
-    fun score(features: FloatArray): Float {
+    /** Projects one 96-dim feature frame into PROJ_DIM channels with ReLU. */
+    fun projectFrame(frame: FloatArray, frameOffset: Int, dest: FloatArray, destOffset: Int) {
+        for (k in 0 until PROJ_DIM) dest[destOffset + k] = pb[k]
+        for (c in 0 until CHANNELS) {
+            val x = (frame[frameOffset + c] - center[c]) * scale[c]
+            val base = c * PROJ_DIM
+            for (k in 0 until PROJ_DIM) dest[destOffset + k] += x * pw[base + k]
+        }
+        for (k in 0 until PROJ_DIM) {
+            if (dest[destOffset + k] < 0f) dest[destOffset + k] = 0f
+        }
+    }
+
+    /** Scores a contiguous STEPS * PROJ_DIM projected window. */
+    fun scoreProjected(projected: FloatArray): Float {
         val hidden = b1.copyOf()
-        var dot = 0f
-        var energy = 0f
-        for (i in 0 until INPUTS) {
-            val c = i % CHANNELS
-            if (i >= INPUTS - ENDING) {
-                val scaled = features[i] * scale[c]
-                dot += scaled * reference[i - (INPUTS - ENDING)]
-                energy += scaled * scaled
-            }
-            val x = (features[i] - center[c]) * scale[c]
-            for (j in 0 until HIDDEN) hidden[j] += x * w1[i * HIDDEN + j]
+        for (i in 0 until PROJ_INPUTS) {
+            val x = projected[i]
+            if (x == 0f) continue
+            val base = i * HIDDEN
+            for (j in 0 until HIDDEN) hidden[j] += x * w1[base + j]
         }
         var output = b2
         for (j in 0 until HIDDEN) output += hidden[j].coerceAtLeast(0f) * w2[j]
-        val match = (dot / sqrt(energy).coerceAtLeast(1e-6f)).coerceIn(0f, 1f)
-        return minOf(1f / (1f + exp(-output)), match * match * match * match)
+        return 1f / (1f + exp(-output))
+    }
+
+    fun score(features: FloatArray): Float {
+        val projected = FloatArray(PROJ_INPUTS)
+        for (s in 0 until STEPS) {
+            projectFrame(features, s * CHANNELS, projected, s * PROJ_DIM)
+        }
+        return scoreProjected(projected)
     }
 
     fun json(): JSONObject = JSONObject()
-        .put("version", 1).put("extractor", EXTRACTOR).put("threshold", threshold)
+        .put("version", MODEL_VERSION).put("extractor", EXTRACTOR).put("threshold", threshold)
         .put("center", center.packed()).put("scale", scale.packed())
-        .put("reference", reference.packed())
+        .put("pw", pw.packed()).put("pb", pb.packed())
         .put("w1", w1.packed()).put("b1", b1.packed()).put("w2", w2.packed())
         .put("b2", floatArrayOf(b2).packed())
 
     companion object {
         fun parse(json: JSONObject): FamilyModel {
-            require(json.opt("version") == 1 && json.opt("extractor") == EXTRACTOR)
+            require(json.opt("version") == MODEL_VERSION && json.opt("extractor") == EXTRACTOR)
             val threshold = json.opt("threshold")
             require(threshold is Int && threshold in 5..99)
             fun weights(key: String, length: Int): FloatArray {
@@ -86,10 +103,9 @@ internal class FamilyModel private constructor(
                 threshold,
                 weights("center", CHANNELS),
                 weights("scale", CHANNELS).also { require(it.all { x -> x > 0 }) },
-                weights("reference", ENDING).also {
-                    require(it.sumOf { x -> x.toDouble() * x } in 0.999..1.001)
-                },
-                weights("w1", INPUTS * HIDDEN),
+                weights("pw", CHANNELS * PROJ_DIM),
+                weights("pb", PROJ_DIM),
+                weights("w1", PROJ_INPUTS * HIDDEN),
                 weights("b1", HIDDEN),
                 weights("w2", HIDDEN),
                 weights("b2", 1).single(),

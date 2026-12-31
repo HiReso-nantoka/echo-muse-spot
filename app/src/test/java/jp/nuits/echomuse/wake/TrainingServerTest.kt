@@ -47,6 +47,7 @@ class TrainingServerTest {
         try {
             host = (event() as TrainingEvent.Listening).url.removePrefix("http://")
             assertEquals("index.html", request("/", 200, get = true))
+            assertEquals("negatives.bin", request("/negatives.bin", 200, get = true))
             request("/other", 404, get = true)
             request("/connect", 403, origin = "https://example.org")
             request("/connect", 403, hostname = "example.org")

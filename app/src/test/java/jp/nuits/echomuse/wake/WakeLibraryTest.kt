@@ -9,11 +9,12 @@ import org.junit.Assert.*
 import org.junit.Test
 
 internal fun sampleModel(number: Int = 1) = JSONObject().put("modelNumber", number)
-    .put("version", 1).put("extractor", EXTRACTOR).put("name", "ねえ、ひまり")
+    .put("version", MODEL_VERSION).put("extractor", EXTRACTOR).put("name", "ねえ、ひまり")
     .put("threshold", 82).put("center", FloatArray(96).packed())
     .put("scale", FloatArray(96) { 1f }.packed())
-    .put("reference", FloatArray(384) { if (it % 96 == 95) 0.5f else 0f }.packed())
-    .put("w1", FloatArray(1536 * 32).apply { this[1535 * 32 + 31] = 2f }.packed())
+    .put("pw", FloatArray(96 * 16).apply { this[95 * 16 + 15] = 1f }.packed())
+    .put("pb", FloatArray(16).packed())
+    .put("w1", FloatArray(256 * 32).apply { this[255 * 32 + 31] = 2f }.packed())
     .put("b1", FloatArray(32).packed())
     .put("w2", FloatArray(32).apply { this[31] = 3f }.packed())
     .put("b2", floatArrayOf(-3f).packed())
@@ -200,11 +201,11 @@ class WakeLibraryTest {
         val profile = WakeProfile(1, "モデル01").addSpeaker()
         val malformed = listOf(
             "modelNumber" to 2, "modelNumber" to "1",
-            "extractor" to "different", "version" to 2, "threshold" to 0,
-            "name" to 1, "threshold" to 61.9, "version" to "1", "threshold" to "55",
+            "extractor" to "different", "version" to 1, "version" to 3, "threshold" to 0,
+            "name" to 1, "threshold" to 61.9, "version" to "2", "threshold" to "55",
             "name" to " ", "name" to "x".repeat(41), "aliases" to JSONObject().put("2", "a"),
-            "b2" to "abc", "w1" to "!", "scale" to FloatArray(96).packed(),
-            "b2" to 123456, "reference" to FloatArray(384).packed(),
+            "b2" to "abc", "w1" to "!", "pw" to "!", "scale" to FloatArray(96).packed(),
+            "b2" to 123456, "pb" to FloatArray(15).packed(),
             "b2" to floatArrayOf(Float.NaN).packed(),
         )
         for ((key, value) in malformed) {
@@ -223,8 +224,10 @@ class WakeLibraryTest {
         assertEquals(.047426f, scorer.append(FloatArray(96)), .00001f)
         assertEquals(.047426f, scorer.append(frame), .00001f)
         assertEquals(.952574f, scorer.peak, .00001f)
-        val unrelated = FloatArray(INPUTS).apply { this[lastIndex] = 1f }
-        assertEquals(.0625f, model.score(unrelated), .00001f)
+        // Batch score(features) and incremental FamilyScorer must match identically.
+        val window = FloatArray(INPUTS).apply { this[lastIndex] = 1f }
+        assertEquals(.952574f, model.score(window), .00001f)
+        assertEquals(.047426f, model.score(FloatArray(INPUTS)), .00001f)
     }
 
     @Test fun onlyFeatureFramesAreSavedAndSilenceIsRejectedForSpeech() = runBlocking {

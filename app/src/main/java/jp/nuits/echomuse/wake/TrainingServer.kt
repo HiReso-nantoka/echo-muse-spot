@@ -164,16 +164,17 @@ internal class TrainingServer(
         if (request[0] == "GET") {
             val file = when (path) {
                 "/" -> "index.html"
-                "/wake.css", "/wake.js", "/train.js", "/tf.min.js" -> path.drop(1)
+                "/wake.css", "/wake.js", "/train.js", "/tf.min.js", "/negatives.bin" -> path.drop(1)
                 "/favicon.ico" -> return respond(204)
                 else -> return respond(404)
             }
             val type = when (file) {
-                "index.html" -> "text/html"
-                "wake.css" -> "text/css"
-                else -> "text/javascript"
+                "index.html" -> "text/html; charset=utf-8"
+                "wake.css" -> "text/css; charset=utf-8"
+                "negatives.bin" -> "application/octet-stream"
+                else -> "text/javascript; charset=utf-8"
             }
-            return respond(200, asset(file), "$type; charset=utf-8")
+            return respond(200, asset(file), type)
         }
         if (request[0] != "POST" || fields["origin"] != url || fields["x-echo-wake"] != "1") return respond(403)
         val length = fields["content-length"]?.toIntOrNull() ?: return respond(400)

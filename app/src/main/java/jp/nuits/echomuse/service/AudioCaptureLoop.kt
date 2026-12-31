@@ -152,6 +152,19 @@ internal class AudioCaptureLoop(
                         val cur = _state.value
                         if (woke || cur.wakeListeningActive != shouldDetect || cur.hardwareMicMuted != hwMuted) {
                             val score = if (woke) detector.takePeakScore() else 0f
+                            if (woke) {
+                                val decision = detector.takePeakWindowMean()
+                                Log.i(
+                                    "EchoMuse",
+                                    String.format(
+                                        java.util.Locale.ROOT,
+                                        "Wake triggered: score=%.3f peak=%.3f threshold=%.2f",
+                                        decision,
+                                        score,
+                                        curState.wakeThreshold / 100f,
+                                    ),
+                                )
+                            }
                             _state.update { s ->
                                 s.copy(
                                     wakeListeningActive = shouldDetect,

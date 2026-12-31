@@ -77,7 +77,7 @@ internal class Enrollment(private val negative: Boolean, private val onStart: ()
 }
 
 internal class FamilyScorer(private val model: FamilyModel) {
-    private val features = FloatArray(INPUTS)
+    private val projected = FloatArray(PROJ_INPUTS)
     private var filled = 0
     private var previous = 0f
     var peak = 0f
@@ -86,10 +86,10 @@ internal class FamilyScorer(private val model: FamilyModel) {
         private set
 
     fun append(vector: FloatArray): Float {
-        features.copyInto(features, 0, CHANNELS)
-        vector.copyInto(features, INPUTS - CHANNELS)
+        projected.copyInto(projected, 0, PROJ_DIM)
+        model.projectFrame(vector, 0, projected, PROJ_INPUTS - PROJ_DIM)
         if (filled < STEPS && ++filled < STEPS) return 0f
-        val raw = model.score(features)
+        val raw = model.scoreProjected(projected)
         peak = maxOf(peak, raw)
         // Require two consecutive hits. The browser evaluates held-out clips identically.
         score = min(raw, previous)
