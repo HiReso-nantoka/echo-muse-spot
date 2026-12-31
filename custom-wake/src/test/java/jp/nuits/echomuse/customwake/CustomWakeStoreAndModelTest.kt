@@ -39,7 +39,8 @@ class CustomWakeStoreAndModelTest {
 
         val frame = FloatArray(96).apply { this[95] = 1f }
         val scorerV2 = EnsembleScorer(v2)
-        repeat(WAKE_STEPS) { assertEquals(0f, scorerV2.append(frame), 0f) }
+        // Frame 1 warm-fills all 16 ring slots (pairwise min with previous=0f -> 0f); frame 2 scores immediately!
+        assertEquals(0f, scorerV2.append(frame), 0f)
         assertEquals(0.952574f, scorerV2.append(frame), 0.00001f)
         assertEquals(0.047426f, scorerV2.append(FloatArray(96)), 0.00001f)
         assertEquals(0.952574f, scorerV2.peak, 0.00001f)
@@ -90,7 +91,7 @@ class CustomWakeStoreAndModelTest {
         assertEquals(expectedTrimmed, parsedV3.score(window), 0.0001f)
 
         val scorerV3 = EnsembleScorer(parsedV3)
-        repeat(WAKE_STEPS) { assertEquals(0f, scorerV3.append(frame), 0f) }
+        assertEquals(0f, scorerV3.append(frame), 0f)
         assertEquals(expectedTrimmed, scorerV3.append(frame), 0.0001f)
     }
 
@@ -236,6 +237,10 @@ class CustomWakeStoreAndModelTest {
         val outQuiet = capture(voice, quietSpeech = true).result.await()
         assertEquals(out1.primaryClip, out2.primaryClip)
         assertEquals(out1.primaryClip, outQuiet.primaryClip)
+        // Verify end = last + 7 = 23 -> captured slice covers blocks [5..22], preserving trailing mel delay
+        val decodedSlice = out1.primaryClip.unpackClipFrames()
+        assertEquals(5f, decodedSlice[0], 0f)
+        assertEquals(22f, decodedSlice[(18 - 1) * WAKE_CHANNELS], 0f)
         assertNotNull(out1.slice16k)
         assertTrue(out1.slice16k!!.any { it != 0.toShort() })
         out1.zeroPcm()

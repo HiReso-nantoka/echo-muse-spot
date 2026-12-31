@@ -48,12 +48,15 @@ internal class WakeMeasurement(val request: WakeTest) {
          * calls that standby hears; without this the test would understate the threshold.
          */
         const val PREPARE_FRAMES = 15
+        /** Custom wake models need 760 ms (20 x 40 ms = 800 ms) to warm up the 76-frame mel buffer. */
+        const val CUSTOM_PREPARE_FRAMES = 20
         const val FRAME_MS = RealtimeVoiceCall.FRAME_MS
     }
 
     private val means = mutableListOf<Float>()
     private var detected = false
     private var preparedFrames = 0
+    private val prepareTarget = if (request.kind == WakeTest.Kind.STANDARD) PREPARE_FRAMES else CUSTOM_PREPARE_FRAMES
     private val durationMs = if (request.kind == WakeTest.Kind.STANDARD) 3000 else WAKE_TEST_STEPS * 80
 
     /**
@@ -64,8 +67,8 @@ internal class WakeMeasurement(val request: WakeTest) {
         if (preparedFrames == 0 && (captureEndElapsedMs == null ||
                 captureEndElapsedMs - frameDurationMs < request.startedAtElapsedMs + TAP_SETTLE_MS)
         ) return SettleStep.SETTLING
-        if (preparedFrames == PREPARE_FRAMES) return SettleStep.READY
-        return if (++preparedFrames == PREPARE_FRAMES) SettleStep.PREPARED else SettleStep.PREPARING
+        if (preparedFrames == prepareTarget) return SettleStep.READY
+        return if (++preparedFrames == prepareTarget) SettleStep.PREPARED else SettleStep.PREPARING
     }
 
     fun append(mean: Float, woke: Boolean): Boolean {

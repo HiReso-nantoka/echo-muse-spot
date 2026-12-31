@@ -1360,20 +1360,31 @@ internal object WakeTrainer {
         return best
     }
 
-    private fun scoreValPackClipPairwise(
+    private fun scoreValPackEnsemblePairwise(
         negPack: NegativePack,
         valIdx: Int,
         lut: FloatArray,
-        head: BottleneckHead,
-        projBuf: FloatArray,
+        heads: List<BottleneckHead>,
+        projBufs: Array<FloatArray>,
     ): Float {
-        val steps = negPack.projectValClipFrames(valIdx, lut, head.pw, head.pb, projBuf)
+        var steps = 0
+        for (h in heads.indices) {
+            steps = negPack.projectValClipFrames(valIdx, lut, heads[h].pw, heads[h].pb, projBufs[h])
+        }
         if (steps < WAKE_STEPS) return 0f
         val numWins = steps - WAKE_STEPS + 1
         var prev = 0f
         var best = 0f
         for (w in 0 until numWins) {
-            val raw = head.scoreProjectedAt(projBuf, w * PROJ_DIM)
+            val pOff = w * PROJ_DIM
+            var sum = 0f
+            var maxScore = -1f
+            for (h in heads.indices) {
+                val s = heads[h].scoreProjectedAt(projBufs[h], pOff)
+                sum += s
+                if (s > maxScore) maxScore = s
+            }
+            val raw = CustomWakeModel.aggregateScores(sum, maxScore, heads.size)
             if (numWins == 1) return raw
             if (w > 0) best = max(best, min(prev, raw))
             prev = raw
@@ -1459,7 +1470,6 @@ internal object WakeTrainer {
             val speakerScores: Map<Int, List<Float>>,
             val householdScore: Float?,
             val talkScores: List<Float>,
-            val valGenericScores: FloatArray,
         )
 
         val foldDeferreds = (0 until cvFolds).map { fold ->
@@ -1529,26 +1539,7 @@ internal object WakeTrainer {
                     val tkScores = valTalks.map {
                         scoreClipPairwise(it, foldNorm.mean, foldNorm.scale, singleList)
                     }
-                    val lut = negPack.buildNormLut(foldNorm.mean, foldNorm.scale)
-                    val genScores = if (useNative) {
-                        FloatArray(negPack.valClipCount).also { out ->
-                            val rc = NativeWakeTrainer.nativeScoreValPack(
-                                negPackBytes = negPack.rawBytes,
-                                valClipStarts = negPack.valClipStarts,
-                                valClipSteps = negPack.valClipStepsArray,
-                                normLut = lut,
-                                weights = NativeWakeTrainer.packHead(head),
-                                outScores = out,
-                            )
-                            check(rc == 0) { "Native val scoring failed with status=$rc" }
-                        }
-                    } else {
-                        val projBuf = FloatArray(negPack.maxClipSteps * PROJ_DIM)
-                        FloatArray(negPack.valClipCount) { vi ->
-                            scoreValPackClipPairwise(negPack, vi, lut, head, projBuf)
-                        }
-                    }
-                    FoldEval(spScores, hhScore, tkScores, genScores)
+                    FoldEval(spScores, hhScore, tkScores)
                 }
             }
         }
@@ -1591,10 +1582,12 @@ internal object WakeTrainer {
         val allTalkScores = foldResults.flatMap { it.talkScores }
         val talkMax = allTalkScores.maxOrNull()
 
+        // Score strictly unseen negatives.bin validation clips with the actual deployed
+        // upper-trimmed ensemble so genericMax and threshold calibration match runtime behavior.
+        val fullLut = negPack.buildNormLut(fullNorm.mean, fullNorm.scale)
+        val valProjBufs = Array(ensembleHeads.size) { FloatArray(negPack.maxClipSteps * PROJ_DIM) }
         val genericScores = FloatArray(negPack.valClipCount) { vi ->
-            var sum = 0f
-            for (f in foldResults) sum += f.valGenericScores[vi]
-            sum / foldResults.size
+            scoreValPackEnsemblePairwise(negPack, vi, fullLut, ensembleHeads, valProjBufs)
         }.also { it.sort() }
         val genericMax = if (genericScores.isNotEmpty()) genericScores.last() else 0f
         val genericP95 = if (genericScores.size >= 3) {

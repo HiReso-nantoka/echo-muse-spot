@@ -231,7 +231,7 @@ class CustomWakeModel(
 class EnsembleScorer(val model: CustomWakeModel) {
     private val normFrame = FloatArray(WAKE_CHANNELS)
     private val projected = Array(model.heads.size) { FloatArray(PROJ_INPUTS) }
-    private var filled = 0
+    private var warmed = false
     private var previous = 0f
     var peak = 0f
         private set
@@ -245,7 +245,7 @@ class EnsembleScorer(val model: CustomWakeModel) {
     }
 
     fun resetAll() {
-        filled = 0
+        warmed = false
         for (buf in projected) buf.fill(0f)
         resetWindow()
     }
@@ -257,12 +257,24 @@ class EnsembleScorer(val model: CustomWakeModel) {
             normFrame[c] = (vector[c] - center[c]) * scale[c]
         }
         val heads = model.heads
-        for (h in heads.indices) {
-            val buf = projected[h]
-            buf.copyInto(buf, 0, PROJ_DIM)
-            heads[h].projectNormalizedFrame(normFrame, 0, buf, PROJ_INPUTS - PROJ_DIM)
+        if (!warmed) {
+            // Seed all 16 ring slots with the first real room frame projection so cold resets
+            // (live 3s tests, post-call resume) do not suffer a 1.28s zero-filled dead zone.
+            for (h in heads.indices) {
+                val buf = projected[h]
+                heads[h].projectNormalizedFrame(normFrame, 0, buf, 0)
+                for (s in 1 until WAKE_STEPS) {
+                    buf.copyInto(buf, s * PROJ_DIM, 0, PROJ_DIM)
+                }
+            }
+            warmed = true
+        } else {
+            for (h in heads.indices) {
+                val buf = projected[h]
+                buf.copyInto(buf, 0, PROJ_DIM)
+                heads[h].projectNormalizedFrame(normFrame, 0, buf, PROJ_INPUTS - PROJ_DIM)
+            }
         }
-        if (filled < WAKE_STEPS && ++filled < WAKE_STEPS) return 0f
         var sum = 0f
         var maxScore = -1f
         for (h in heads.indices) {

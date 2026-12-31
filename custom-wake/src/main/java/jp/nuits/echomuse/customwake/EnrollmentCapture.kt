@@ -80,7 +80,8 @@ class CaptureRequest internal constructor(
                 return
             }
             val windowBlocks = WAKE_STEPS + 2 // 18 blocks (1.44s)
-            val end = (last + 4).coerceIn(windowBlocks, size)
+            // Account for embedding_model.onnx's 760 ms (9.5-block) sliding mel receptive field delay.
+            val end = (last + 7).coerceIn(windowBlocks, size)
             val start = end - windowBlocks
             if (rawBuf != null && block16k != null && isClipped(rawBuf, start, end)) {
                 result.completeExceptionally(UtteranceNotDetectedException("Audio clipped during enrollment"))
