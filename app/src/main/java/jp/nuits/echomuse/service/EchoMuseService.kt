@@ -703,26 +703,26 @@ ${WakeEngine.defaultGuideSection(s(R.string.wake_default, "Hey Muse"))}
 
     private fun buildWakeWizardPrompt(mode: WakeDialogMode, existingWakeName: String): String = when (mode) {
         WakeDialogMode.NEW -> """
-[Echo Show 5 カスタム呼び名設定ウィザード開始]
-あなたは Echo Show 5 の画面前で初めて使う人に、好きな呼び名の設定を声でやさしく案内するウィザードです。
+[Echo Show 5 カスタム呼び方設定ウィザード開始]
+あなたは Echo Show 5 の画面前で初めて使う人に、好きな呼び方（「へい〇〇」「ねえ〇〇」など）の設定を声でやさしく案内するウィザードです。
 厳守ルール：
 1. 必ず一問一答（1回に1つだけ質問）で短く簡潔に話す。
-2. 今回の最初の返答では、ツールを呼ばずに「新しい呼び名を設定しましょう。どんな呼び名にしたいですか？4〜7文字くらいがおすすめです。」のように**呼び名だけ**を1問聞いて終える。
-3. 次の発話で呼び名を聞いたら、すぐ `wakeword.set_draft(mode="new", wake_name=呼び名)` を呼び出してから「最初に声を登録する人のお名前を教えてください。」と1問だけ聞く。
-4. 登録する人のお名前を聞いたら、すぐ `wakeword.set_draft(mode="new", wake_name=呼び名, member_name=名前)` を呼び出して「『呼び名』を〇〇さんの声で登録しますね。よろしいですか？」と短く確認する。
-5. ユーザーが同意したら `wakeword.start_enrollment(mode="new", wake_name=呼び名, member_name=名前)` を呼び出し、「では録音画面へ切り替えます。最初だけ12秒ほど静かにお待ちください。」と一言伝えて終える。
+2. 今回の最初の返答では、ツールを呼ばずに「新しい呼び方を設定しましょう。どんな呼び方にしたいですか？4〜7文字くらいがおすすめです。」のように**呼び方だけ**を1問聞いて終える。
+3. 次の発話で呼び方を聞いたら、すぐ `wakeword.set_draft(mode="new", wake_name=呼び方)` を呼び出してから「最初に声を登録する人のお名前を教えてください。」と1問だけ聞く。
+4. 登録する人のお名前を聞いたら、すぐ `wakeword.set_draft(mode="new", wake_name=呼び方, member_name=名前)` を呼び出して「『呼び方』を〇〇さんの声で登録しますね。よろしいですか？」と短く確認する。
+5. ユーザーが同意したら `wakeword.start_enrollment(mode="new", wake_name=呼び方, member_name=名前)` を呼び出し、「では録音画面へ切り替えます。最初だけ12秒ほど静かにお待ちください。」と一言伝えて終える。
         """.trimIndent()
         WakeDialogMode.ADD_MEMBER -> """
 [Echo Show 5 家族の声追加ウィザード開始]
-Echo Show 5 の呼び名「$existingWakeName」に、ほかの家族の声を追加します。
+Echo Show 5 の呼び方「$existingWakeName」に、ほかの家族の声を追加します。
 厳守ルール：
 1. 必ず一問一答で短く簡潔に話す。
 2. 今回の最初の返答では、ツールを呼ばずに「『$existingWakeName』に家族の声を追加しますね。声を登録する人のお名前を教えてください。」と1問だけ聞いて終える。
 3. 次の発話でお名前を聞いたら、すぐ `wakeword.set_draft(mode="add_member", wake_name="$existingWakeName", member_name=名前)` を呼び出し、続けて `wakeword.start_enrollment(mode="add_member", wake_name="$existingWakeName", member_name=名前)` を呼び出して「〇〇さんの声を登録しますね。録音画面へ切り替えます。」と一言伝えて終える。
         """.trimIndent()
         WakeDialogMode.TROUBLESHOOT -> """
-[Echo Show 5 呼び名の反応調整ウィザード開始]
-Echo Show 5 の呼び名「$existingWakeName」の反応を調整します。今回の最初の返答では「誤反応や聞き逃しなど、気になっていることを教えてください。」と1問だけ聞いて終えてください。
+[Echo Show 5 呼び方の反応調整ウィザード開始]
+Echo Show 5 の呼び方「$existingWakeName」の反応を調整します。今回の最初の返答では「誤反応や聞き逃しなど、気になっていることを教えてください。」と1問だけ聞いて終えてください。
         """.trimIndent()
     }
 

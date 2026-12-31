@@ -1,13 +1,13 @@
 <resources>
-    <string name="cw_title">呼び名の設定</string>
+    <string name="cw_title">呼び方の設定</string>
     <string name="cw_back">もどる</string>
     <string name="cw_stop">やめる</string>
     <string name="cw_cancel">キャンセル</string>
     <string name="cw_unavailable">通話中またはウェイクワード無効時は設定できません。</string>
     <string name="cw_data_error">登録データ読込エラー</string>
-    <string name="cw_data_help">呼び名のデータを読み込めないため、声での呼び出しを停止しました。\n初期化するまで登録データはそのまま保護されます。</string>
+    <string name="cw_data_help">呼び方のデータを読み込めないため、声での呼び出しを停止しました。\n初期化するまで登録データはそのまま保護されます。</string>
     <string name="cw_reset">登録データを初期化</string>
-    <string name="cw_reset_confirm">保存されている呼び名・家族の声・生活音をすべて削除し、%1$s に戻します。よろしいですか？</string>
+    <string name="cw_reset_confirm">保存されている呼び方・家族の声・生活音をすべて削除し、%1$s に戻します。よろしいですか？</string>
     <string name="cw_save_failed">保存できませんでした。端末の空き容量を確認してください。</string>
     <string name="cw_record_failed">聞き取れませんでした。もう一度話してください。</string>
 
@@ -15,17 +15,17 @@
     <string name="cw_badge_active">● 使用中</string>
     <string name="cw_badge_standard">標準</string>
     <string name="cw_badge_tap_switch">タップで切り替え</string>
-    <string name="cw_std_active_desc">標準の呼び名です。\nこのまま話しかけられます。</string>
-    <string name="cw_std_active_short">標準の呼び名で待機しています</string>
-    <string name="cw_std_return_note">いつでもこの呼び名に戻せます</string>
+    <string name="cw_std_active_desc">標準の呼び方です。\nこのまま話しかけられます。</string>
+    <string name="cw_std_active_short">標準の呼び方で待機しています</string>
+    <string name="cw_std_return_note">いつでもこの呼び方に戻せます</string>
     <string name="cw_new_badge">Muse と話してかんたん登録 ・ 約2分</string>
-    <string name="cw_new_title">好きな呼び名をつくる</string>
-    <string name="cw_new_desc">呼び名や家族の名前は Muse が会話で確認します。\nキーボード入力なしで始められます。</string>
+    <string name="cw_new_title">好きな呼び方をつくる</string>
+    <string name="cw_new_desc">呼び方や家族の名前は Muse が会話で確認します。\nキーボード入力なしで始められます。</string>
     <string name="cw_new_cta">Muse と話してつくる →</string>
-    <string name="cw_hint_empty">ふだんの通話中に「呼び名を変えたい」と話しかけても始められます</string>
-    <string name="cw_hint_ready">名前の変更・誤反応の対策・家族の削除は、Muse に話しかけて変更できます</string>
+    <string name="cw_hint_empty">ふだんの通話中に「呼び方を変えたい」と話しかけても始められます</string>
+    <string name="cw_hint_ready">呼び方の変更・誤反応の対策・家族の削除は、Muse に話しかけて変更できます</string>
     <string name="cw_family_count">家族 %1$d人</string>
-    <string name="cw_fallback_wake_name">うちの呼び名</string>
+    <string name="cw_fallback_wake_name">うちの呼び方</string>
     <string name="cw_member_default">%1$d人目</string>
     <string name="cw_card_test_title">反応をためす ・ 調整する</string>
     <string name="cw_card_test_desc">実際に呼んで確かめ、反応のしやすさを 5 段階で調整できます</string>
@@ -34,9 +34,9 @@
     <string name="cw_card_add_desc">ほかの家族も反応しやすくする</string>
     <string name="cw_card_reset_badge">リセット</string>
     <string name="cw_card_reset_title">作り直し ・ 削除</string>
-    <string name="cw_card_reset_desc">別の呼び名にする・全部消す</string>
-    <string name="cw_modal_reset_desc">名前の変更や 1 人だけの削除は、Muse に話しかけても変更できます。</string>
-    <string name="cw_modal_recreate">Muse と話して別の呼び名を作り直す</string>
+    <string name="cw_card_reset_desc">別の呼び方にする・全部消す</string>
+    <string name="cw_modal_reset_desc">呼び方の変更や 1 人だけの削除は、Muse に話しかけても変更できます。</string>
+    <string name="cw_modal_recreate">Muse と話して別の呼び方を作り直す</string>
     <string name="cw_modal_erase_all">すべて削除して %1$s に戻す</string>
     <string name="cw_toast_switched">「%1$s」に切り替えました</string>
     <string name="cw_toast_erased">すべて削除し、%1$s に戻しました</string>
@@ -53,7 +53,7 @@
 
     <!-- Voice enrollment (hands-free 5 near -> 3 far -> 2 talk) -->
     <string name="cw_voice_title_named">%1$sさんの声を登録</string>
-    <string name="cw_voice_title_generic">呼び名の声を登録</string>
+    <string name="cw_voice_title_generic">呼び方の声を登録</string>
     <string name="cw_step_near">① 近くで呼ぶ</string>
     <string name="cw_step_far">② 離れて呼ぶ</string>
     <string name="cw_step_talk">③ ふだんの会話</string>
@@ -63,14 +63,14 @@
     <string name="cw_orb_preparing">準備中</string>
     <string name="cw_orb_talk_4s">4秒録音</string>
     <string name="cw_prompt_near_named">画面の前で「%1$s」と\n1 回話してください</string>
-    <string name="cw_prompt_near_generic">画面の前で決めた呼び名を\n1 回話してください</string>
+    <string name="cw_prompt_near_generic">画面の前で決めた呼び方を\n1 回話してください</string>
     <string name="cw_prompt_far_named">1〜2 歩はなれて、「%1$s」と\n1 回話してください</string>
-    <string name="cw_prompt_far_generic">1〜2 歩はなれて、決めた呼び名を\n1 回話してください</string>
+    <string name="cw_prompt_far_generic">1〜2 歩はなれて、決めた呼び方を\n1 回話してください</string>
     <string name="cw_prompt_move_far">1〜2 歩はなれてください（あと %1$d 秒）</string>
     <string name="cw_prompt_move_far_sub">画面に触れず、合図の音のあと自動で進みます</string>
     <string name="cw_prompt_switch_talk">つぎはふだんの会話です（あと %1$d 秒）</string>
-    <string name="cw_prompt_switch_talk_sub">呼び名以外の言葉をふつうに話してください</string>
-    <string name="cw_prompt_talk">呼び名以外の言葉を\nふつうに話してください（4秒）</string>
+    <string name="cw_prompt_switch_talk_sub">呼び方以外の言葉をふつうに話してください</string>
+    <string name="cw_prompt_talk">呼び方以外の言葉を\nふつうに話してください（4秒）</string>
     <string name="cw_talk_example_1">例文：「きょうはいい天気ですね」</string>
     <string name="cw_talk_example_2">例文：「いま何時か教えて」</string>
     <string name="cw_voice_retry">聞き取れませんでした。もう一度話してください</string>
@@ -94,7 +94,7 @@
 
     <!-- Training (~33s) -->
     <string name="cw_train_title_named">「%1$s」を準備中</string>
-    <string name="cw_train_title_generic">新しい呼び名を準備中</string>
+    <string name="cw_train_title_generic">新しい呼び方を準備中</string>
     <string name="cw_train_rem">あと約 %1$d 秒</string>
     <string name="cw_train_badge">端末内で処理中（音声は外部へ送りません）</string>
     <string name="cw_train_phase_1">声の特徴を分析しています…</string>
@@ -106,13 +106,13 @@
     <!-- Live Test & 5-Level Sensitivity -->
     <string name="cw_test_title">反応をためす ・ 調整する</string>
     <string name="cw_test_badge_idle">● そのまま話しかけて確認できます</string>
-    <string name="cw_test_badge_hit">✓ 呼び名を検知しました</string>
+    <string name="cw_test_badge_hit">✓ 呼び方を検知しました</string>
     <string name="cw_test_orb_idle">待機中</string>
     <string name="cw_test_orb_hit">反応しました</string>
     <string name="cw_test_no_call">通話は始まりません</string>
     <string name="cw_test_hits">検知 %1$d回</string>
     <string name="cw_test_prompt_named">「%1$s」と呼んでみてください</string>
-    <string name="cw_test_prompt_generic">決めた呼び名を呼んでみてください</string>
+    <string name="cw_test_prompt_generic">決めた呼び方で呼んでみてください</string>
     <string name="cw_test_prompt_hit">正常に反応しました。ふだんの会話も試してみてください</string>
     <string name="cw_test_sub">ふだんの会話で光らなければ誤反応も安心です</string>
     <string name="cw_sens_heading">反応のしやすさ</string>
@@ -133,18 +133,18 @@
     <string name="cw_test_voice_note">反応のしやすさは、あとから Muse に話しかけて変えられます</string>
 
     <!-- Muse Dialog Confirmation Screen -->
-    <string name="cw_dialog_title_new">Muse と呼び名を決めています</string>
+    <string name="cw_dialog_title_new">Muse と呼び方を決めています</string>
     <string name="cw_dialog_title_add">追加する家族を確認中</string>
     <string name="cw_dialog_title_trouble">Muse と反応を調整中</string>
     <string name="cw_dialog_pill">● Muse と対話中</string>
     <string name="cw_dialog_muse_badge">Muse の案内</string>
     <string name="cw_dialog_calling_muse">Muse を呼んでいます…\nまもなく案内が始まります。</string>
-    <string name="cw_dialog_default_new">どんな呼び名にしたいですか？ 4〜7 文字くらいがおすすめです。</string>
+    <string name="cw_dialog_default_new">どんな呼び方にしたいですか？ 4〜7 文字くらいがおすすめです。</string>
     <string name="cw_dialog_default_add">「%1$s」に家族の声を追加しますね。声を登録する人のお名前を教えてください。</string>
     <string name="cw_dialog_default_trouble">誤反応や聞き逃しなど、気になっていることをそのままお話しください。</string>
     <string name="cw_dialog_left_footer">そのまま声でお答えください。決まりしだい自動で録音画面へ切り替わります。</string>
     <string name="cw_dialog_confirmed_heading">いま確認できた内容</string>
-    <string name="cw_dialog_slot_wake">呼び名</string>
+    <string name="cw_dialog_slot_wake">呼び方</string>
     <string name="cw_dialog_slot_first_member">最初に登録する人</string>
     <string name="cw_dialog_slot_add_member">追加する家族</string>
     <string name="cw_dialog_slot_trouble">調整内容</string>
