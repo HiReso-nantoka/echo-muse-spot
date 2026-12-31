@@ -52,11 +52,20 @@ class DeviceControlsTest {
         assertTrue(guide.contains("echomuse.health"))
         assertTrue(guide.contains("sdk_version"))
         assertTrue(guide.contains("sound.play"))
+        assertTrue(guide.contains("wakeword.status"))
+        assertTrue(guide.contains("wakeword.set_draft"))
+        assertTrue(guide.contains("wakeword.start_enrollment"))
+        assertTrue(guide.contains("wakeword.set_sensitivity"))
+        assertTrue(guide.contains("wakeword.rename"))
+        assertTrue(guide.contains("wakeword.select"))
+        assertTrue(guide.contains("wakeword.remove_member"))
 
         val names = dummyCommands().map { it.name }.toSet()
         assertEquals(
             setOf(
                 "chat.create", "chat.list", "chat.switch", "chat.current",
+                "wakeword.status", "wakeword.set_draft", "wakeword.start_enrollment",
+                "wakeword.select", "wakeword.set_sensitivity", "wakeword.rename", "wakeword.remove_member",
                 "sound.play",
                 "echomuse.health",
                 "display.card",
@@ -87,6 +96,18 @@ class DeviceControlsTest {
 
     @Test fun rejectsUnpairedMediaAccess() {
         for (name in listOf("media.play", "media.pause", "media.next", "media.previous", "media.now_playing")) {
+            val failure = expectFailure { EchoMuseRuntime.executeDeviceCommand(name, JSONObject()) }
+            assertEquals("unpaired", failure.code)
+        }
+        for (name in listOf(
+            "wakeword.status",
+            "wakeword.set_draft",
+            "wakeword.start_enrollment",
+            "wakeword.select",
+            "wakeword.set_sensitivity",
+            "wakeword.rename",
+            "wakeword.remove_member",
+        )) {
             val failure = expectFailure { EchoMuseRuntime.executeDeviceCommand(name, JSONObject()) }
             assertEquals("unpaired", failure.code)
         }

@@ -1,7 +1,7 @@
 # Third-Party Notices
 
 `echo-muse` is licensed under the [MIT License](LICENSE).
-`echo-muse` links third-party open-source components via Gradle (including [`nuitsjp/muse-gadget-android`](https://github.com/nuitsjp/muse-gadget-android) AARs that bundle `arm64-v8a` and `armeabi-v7a` native binaries `libmuse_opus.so` and `libmuse_wakeword.so`) governed by the licenses below.
+`echo-muse` links third-party open-source components via Gradle (including [`nuitsjp/muse-gadget-android`](https://github.com/nuitsjp/muse-gadget-android) AARs that bundle `arm64-v8a` and `armeabi-v7a` native binaries `libmuse_opus.so` and `libmuse_wakeword.so`, and [`nuitsjp/echo-muse-custom-wake`](https://github.com/nuitsjp/echo-muse-custom-wake) which bundles `libcustom_wake_trainer.so` and `negatives.bin`) governed by the licenses below.
 
 ---
 
@@ -152,9 +152,25 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ---
 
-## 6. Runtime Maven Dependencies (Fetched via Gradle)
+## 6. `nuitsjp/echo-muse-custom-wake`
+
+- **Repository**: <https://github.com/nuitsjp/echo-muse-custom-wake> (`com.github.nuitsjp:echo-muse-custom-wake`)
+- **Used for**: On-device custom wake-word guided enrollment, waveform augmentation, C++17 ARM NEON ensemble trainer (`libcustom_wake_trainer.so` for `armeabi-v7a` and `arm64-v8a`), streaming inference, `negatives.bin` quantized background embeddings, and smart display UI
+- **License**: MIT License (quantized embeddings in `negatives.bin` are derived from CC BY 4.0 datasets listed in section 8)
+
+---
+
+## 7. Runtime Maven Dependencies (Fetched via Gradle)
 
 - **Kotlin Coroutines** (`org.jetbrains.kotlinx:kotlinx-coroutines-*`) — Apache License 2.0
-- **Gson** (`com.google.code.gson:gson`, transitive via `muse-gadget-android:core`) — Apache License 2.0
+- **Gson** (`com.google.code.gson:gson`) — Apache License 2.0
 - **OkHttp** (`com.squareup.okhttp3:okhttp`, transitive via `muse-gadget-android:core`) — Apache License 2.0
 - **Bouncy Castle Provider** (`org.bouncycastle:bcprov-jdk18on`, transitive via `muse-gadget-android:core`) — MIT License
+- **ONNX Runtime Android 1.24.3** (`com.microsoft.onnxruntime:onnxruntime-android`, transitive via `echo-muse-custom-wake`), Copyright (c) Microsoft Corporation — [MIT License](https://github.com/microsoft/onnxruntime/blob/v1.24.3/LICENSE) and [third-party notices](https://github.com/microsoft/onnxruntime/blob/v1.24.3/ThirdPartyNotices.txt)
+
+---
+
+## 8. Custom wake word assets
+
+- **openWakeWord v0.5.1**, David Scripka and contributors — [release assets](https://github.com/dscripka/openWakeWord/releases/tag/v0.5.1). The app build (`:app:prepareWakeAssets`) fetches `melspectrogram.onnx` and `embedding_model.onnx` unchanged, verifies their SHA-256 digests, and bundles them into the app APK for offline feature extraction (they are not bundled in the `echo-muse-custom-wake` library AAR). The [upstream license section](https://github.com/dscripka/openWakeWord#license) lists [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/) for pretrained models. The [specific terms for these two files](https://github.com/dscripka/openWakeWord/issues/348) are under discussion. Do not assume commercial redistribution rights. The classifier is trained locally on the device from the user's examples.
+- **Google FLEURS (`ja_jp` and `en_us` dev subsets)**, Copyright Google LLC — [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) (<https://huggingface.co/datasets/google/fleurs>), and **DEMAND: a database of multichannel acoustic noise in diverse environments (`DLIVING` and `DKITCHEN` 16 kHz subsets)**, Joachim Thiemann, Nobutaka Ito, and Emmanuel Vincent — [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) (<https://zenodo.org/records/1227121>). `com.github.nuitsjp:echo-muse-custom-wake` bundles `assets/wake/negatives.bin`, containing quantized 96-dimensional embeddings derived from subsets of Google FLEURS (`ja_jp` and `en_us`) and DEMAND (`DLIVING` and `DKITCHEN`) combined with synthetic room noise features for local on-device negative training and validation. No original audio waveforms are included.

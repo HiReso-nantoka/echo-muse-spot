@@ -65,6 +65,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import jp.nuits.echomuse.customwake.CustomWakeHost
+import jp.nuits.echomuse.customwake.CustomWakeView
+import jp.nuits.echomuse.customwake.WakeDialogMode
+import jp.nuits.echomuse.customwake.WakeDialogPhase
+import jp.nuits.echomuse.customwake.WakeDialogView
+import jp.nuits.echomuse.customwake.WakeScoreChartView
+import jp.nuits.echomuse.customwake.R as CustomWakeR
 import jp.nuits.echomuse.service.CallPhase
 import jp.nuits.echomuse.service.CommandPermissions
 import jp.nuits.echomuse.service.EchoMuseRuntime
@@ -314,6 +321,9 @@ class MainActivity : Activity() {
     private lateinit var tokenStatus: TextView
     private lateinit var pairStatus: TextView
     private lateinit var wakeSwitch: android.widget.Switch
+    private lateinit var wakeName: TextView
+    private lateinit var customWakeView: CustomWakeView
+    private lateinit var wakeDialogView: WakeDialogView
     private lateinit var chatButton: TextView
     private lateinit var chatLabel: TextView
     private var chatDialog: AlertDialog? = null
@@ -455,7 +465,8 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         if (::settingsOverlay.isInitialized && settingsOverlay.visibility == View.VISIBLE) {
-            if (tuning.visibility == View.VISIBLE) EchoMuseRuntime.endWakeTuning()
+            if (customWakeView.visibility == View.VISIBLE) customWakeView.goBack()
+            else if (tuning.visibility == View.VISIBLE) EchoMuseRuntime.endWakeTuning()
             else settingsOverlay.visibility = View.GONE
             return
         }
@@ -481,6 +492,7 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        customWakeView.exit()
         if (EchoMuseRuntime.state.value.wakeTuning) EchoMuseRuntime.endWakeTuning()
         EchoMuseRuntime.commandPermissions.openSettings = null
         resumed = false
@@ -571,10 +583,31 @@ class MainActivity : Activity() {
         suspendedPanel = buildSuspendedLayout()
         settingsList = buildSettingsList()
         tuning = WakeTuning()
+        customWakeView = CustomWakeView(
+            context = this,
+            scope = uiScope,
+            engine = EchoMuseRuntime.requireWakeEngine(),
+            host = object : CustomWakeHost {
+                override val standardWakeName: String
+                    get() = getString(R.string.wake_default)
+
+                override fun beginTuningSession(): Boolean = EchoMuseRuntime.beginWakeTuning()
+
+                override fun endTuningSession() {
+                    EchoMuseRuntime.clearFamilyTest()
+                    EchoMuseRuntime.endWakeTuning()
+                }
+
+                override fun startMuseSetup(mode: WakeDialogMode): Boolean =
+                    EchoMuseRuntime.startWakeSetupCall(mode)
+            },
+        )
+        wakeDialogView = WakeDialogView(this) { EchoMuseRuntime.hangupCall() }
         settingsOverlay = FrameLayout(this).apply {
             visibility = View.GONE
             addView(settingsList, MATCH_PARENT, MATCH_PARENT)
             addView(tuning, MATCH_PARENT, MATCH_PARENT)
+            addView(customWakeView, MATCH_PARENT, MATCH_PARENT)
         }
 
         perimeterView = PerimeterFrameView(this)
@@ -586,6 +619,7 @@ class MainActivity : Activity() {
 
         stage.addView(standbyContainer, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         stage.addView(callContainer, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        stage.addView(wakeDialogView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         stage.addView(setupContainer, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         stage.addView(suspendedPanel, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         stage.addView(settingsOverlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
@@ -929,7 +963,7 @@ class MainActivity : Activity() {
         val groupH = 8 + 2 * rowH
         fun group(title: Int, image: Int, index: Int): FrameLayout {
             val panel = settingsPanel()
-            panel.place(label(getString(title), 24, true).apply {
+            panel.place(label(getString(title), if (title == R.string.settings_group_wake) 21 else 24, true).apply {
                 gravity = Gravity.START or Gravity.CENTER_VERTICAL
                 setTextColor(mint)
                 icon(image, 32, mint)
@@ -977,7 +1011,13 @@ class MainActivity : Activity() {
             switchMinWidth = 70
             setOnClickListener { EchoMuseRuntime.setWakeWordEnabled(isChecked) }
         }
-        wake.row(R.string.settings_row_wake, 0).addView(wakeSwitch, 80, 56)
+        val listening = wake.row(R.string.settings_row_wake, 0)
+        wakeName = listening.option("") { customWakeView.open() }.apply {
+            maxWidth = 298
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        listening.addView(wakeSwitch, LinearLayout.LayoutParams(80, 56).apply { marginStart = 24 })
         sensitivityRow = wake.row(R.string.settings_row_sensitivity, 1)
         sensitivityValue = label("", 19, true).apply {
             minWidth = 128
@@ -992,7 +1032,8 @@ class MainActivity : Activity() {
         }
         sensitivityRow.addView(sensitivityValue, WRAP_CONTENT, 48)
         sensitivityRow.setOnClickListener {
-            if (!EchoMuseRuntime.beginWakeTuning()) {
+            if (EchoMuseRuntime.state.value.customWakeName != null) customWakeView.open(adjustActiveSensitivity = true)
+            else if (!EchoMuseRuntime.beginWakeTuning()) {
                 Toast.makeText(context, R.string.tune_unavailable, Toast.LENGTH_SHORT).show()
             }
         }
@@ -1031,7 +1072,7 @@ class MainActivity : Activity() {
         private val score = label("", 26, true)
         private val thresholdTitle = caption(Gravity.END)
         private val threshold = label("", 27, true)
-        private val chart = WakeScoreChart(context)
+        private val chart = WakeScoreChartView(context)
         private val raw = caption(Gravity.END)
         private val current = label("", 26, true)
         private val note = caption()
@@ -1362,6 +1403,7 @@ class MainActivity : Activity() {
     private fun renderState(st: EchoMuseUiState) {
         val stage = st.effectiveStage
         if (stage != ScreenStage.STANDBY || !st.isPaired) {
+            customWakeView.exit()
             chatDialog?.dismiss()
             settingsOverlay.visibility = View.GONE
             if (st.wakeTuning) EchoMuseRuntime.endWakeTuning()
@@ -1400,9 +1442,11 @@ class MainActivity : Activity() {
         perimeterView.setCountdown(if (sig == PerimeterFrameView.SignalMode.LISTENING) st.hangupSeconds else 0)
 
         val showSuspended = stage == ScreenStage.STANDBY && st.suspendedVmId != null
+        val showWakeDialog = stage == ScreenStage.CALL && st.wakeDialogDraft != null
         suspendedPanel.visibility = if (showSuspended) View.VISIBLE else View.GONE
         standbyContainer.visibility = if (stage == ScreenStage.STANDBY && !showSuspended) View.VISIBLE else View.GONE
-        callContainer.visibility = if (stage == ScreenStage.CALL) View.VISIBLE else View.GONE
+        callContainer.visibility = if (stage == ScreenStage.CALL && !showWakeDialog) View.VISIBLE else View.GONE
+        wakeDialogView.visibility = if (showWakeDialog) View.VISIBLE else View.GONE
         setupContainer.visibility = if (stage == ScreenStage.SETUP) View.VISIBLE else View.GONE
 
         if (stage != ScreenStage.STANDBY || showSuspended) walk.stop()
@@ -1411,8 +1455,31 @@ class MainActivity : Activity() {
         ensureStillBitmapLoaded(st.avatarAssets)
 
         when (stage) {
-            ScreenStage.STANDBY -> if (!showSuspended) renderStandby(st) else releaseClip()
-            ScreenStage.CALL -> renderCall(st)
+            ScreenStage.STANDBY -> {
+                if (!showSuspended) renderStandby(st) else releaseClip()
+                val pending = st.pendingWakeEnrollment
+                if (pending != null && st.isPaired && customWakeView.visibility != View.VISIBLE) {
+                    EchoMuseRuntime.consumePendingWakeEnrollment(pending.id)?.let { req ->
+                        settingsOverlay.visibility = View.VISIBLE
+                        customWakeView.openForEnrollment(req)
+                        return
+                    }
+                }
+            }
+            ScreenStage.CALL -> {
+                if (showWakeDialog) {
+                    val dialogPhase = when (st.callPhase) {
+                        CallPhase.CONNECTING, CallPhase.WAKING_VM -> WakeDialogPhase.CALLING
+                        CallPhase.SPEAKING -> WakeDialogPhase.SPEAKING
+                        CallPhase.LISTENING -> WakeDialogPhase.LISTENING
+                        CallPhase.THINKING -> WakeDialogPhase.THINKING
+                        CallPhase.IDLE -> WakeDialogPhase.CALLING
+                    }
+                    wakeDialogView.render(st.wakeDialogDraft!!, st.transcriptText, dialogPhase, st.hangupSeconds)
+                } else {
+                    renderCall(st)
+                }
+            }
             ScreenStage.SETUP -> renderSetup(st)
         }
         if (settingsOverlay.visibility == View.VISIBLE) renderSettings(st)
@@ -1634,8 +1701,22 @@ class MainActivity : Activity() {
 
     private fun formatThreshold(value: Int) = String.format(Locale.ROOT, "%.2f", value / 100f)
 
+    private fun customSensitivityLabel(level: Int): String = getString(
+        when (level.coerceIn(1, 5)) {
+            1 -> CustomWakeR.string.cw_sens_1_name
+            2 -> CustomWakeR.string.cw_sens_2_name
+            3 -> CustomWakeR.string.cw_sens_3_name
+            4 -> CustomWakeR.string.cw_sens_4_name
+            else -> CustomWakeR.string.cw_sens_5_name
+        },
+    )
+
     private fun renderSettings(st: EchoMuseUiState) {
         settingsList.visibility = if (st.wakeTuning) View.GONE else View.VISIBLE
+        if (customWakeView.visibility == View.VISIBLE) {
+            if (st.wakeTuning) return
+            customWakeView.exit()
+        }
         if (st.wakeTuning) {
             tuning.render(st)
             return
@@ -1649,10 +1730,19 @@ class MainActivity : Activity() {
         }
         chatButton.isEnabled = st.isPaired && st.chats != null
         wakeSwitch.isChecked = st.wakeWordEnabled
+        wakeSwitch.isEnabled = !st.wakeDataError
+        wakeName.text = if (st.wakeDataError) getString(R.string.wake_data_error)
+            else getString(R.string.wake_choice, st.customWakeName ?: getString(R.string.wake_default))
+        wakeName.isEnabled = st.wakeWordEnabled || st.wakeDataError
+        wakeName.alpha = if (wakeName.isEnabled) 1f else 0.45f
         sensitivityRow.isEnabled = st.wakeWordEnabled
         sensitivityRow.alpha = if (st.wakeWordEnabled) 1f else 0.45f
-        sensitivityValue.text = presets[st.wakeThreshold]?.let { getString(it) }
-            ?: getString(R.string.settings_sensitivity_custom, formatThreshold(st.wakeThreshold))
+        sensitivityValue.text = if (st.customWakeName != null) {
+            customSensitivityLabel(st.customWakeSensitivityLevel ?: 3)
+        } else {
+            presets[st.wakeThreshold]?.let { getString(it) }
+                ?: getString(R.string.settings_sensitivity_custom, formatThreshold(st.wakeThreshold))
+        }
         callLimitButton.text = getString(R.string.call_limit_value, st.callLimitMinutes)
         modeButtons.forEachIndexed { i, button -> button.selectOption((i == 1) == st.videoCallEnabled) }
         tokenStatus.text = if (st.hasSdkToken) getString(R.string.settings_token_registered) else getString(R.string.settings_token_unregistered)

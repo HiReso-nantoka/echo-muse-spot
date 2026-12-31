@@ -1,5 +1,7 @@
 package jp.nuits.echomuse.service
 
+import jp.nuits.echomuse.customwake.WakeDialogDraft
+import jp.nuits.echomuse.customwake.WakeEnrollmentRequest
 import jp.nuits.muse.protocol.AvatarAssets
 
 enum class ScreenStage {
@@ -46,6 +48,11 @@ data class EchoMuseUiState(
     val pairingStatusText: String = "",
     val wakeWordEnabled: Boolean = true,
     val wakeThreshold: Int = WakeTest.DEFAULT,
+    val customWakeName: String? = null,
+    val customWakeSensitivityLevel: Int? = null,
+    val wakeDialogDraft: WakeDialogDraft? = null,
+    val pendingWakeEnrollment: WakeEnrollmentRequest? = null,
+    val wakeDataError: Boolean = false,
     val wakeTuning: Boolean = false,
     val wakeTest: WakeTest? = null,
     val wakeTestSettling: Boolean = false,

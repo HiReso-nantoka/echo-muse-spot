@@ -47,6 +47,7 @@ import jp.nuits.echomuse.R
 import jp.nuits.echomuse.audio.EarconPlayer
 import jp.nuits.echomuse.ui.MainActivity
 import jp.nuits.muse.audio.AndroidPcm24kTrack
+import kotlinx.coroutines.withTimeoutOrNull
 import jp.nuits.muse.audio.AndroidSoundPlayer
 import jp.nuits.muse.audio.PlaybackEchoGuard
 import jp.nuits.muse.audio.SoundPlayer
@@ -76,10 +77,21 @@ import jp.nuits.muse.protocol.RealtimeVoiceCall
 import jp.nuits.muse.protocol.SavedPairing
 import jp.nuits.muse.protocol.SavedPairingState
 import jp.nuits.muse.protocol.ServerHosts
+import jp.nuits.muse.protocol.chat
 import jp.nuits.muse.protocol.sendEndCall
+import jp.nuits.muse.protocol.streamTts
 import jp.nuits.muse.rtc.RealtimeVideoCall
 import jp.nuits.muse.video.AndroidH264SurfaceDecoder
 import jp.nuits.muse.wakeword.PreRollFrameBuffer
+import jp.nuits.muse.wakeword.WakeWordDetector
+import jp.nuits.echomuse.customwake.StandardWakeDetector
+import jp.nuits.echomuse.customwake.WakeCommandException
+import jp.nuits.echomuse.customwake.WakeCommandParam
+import jp.nuits.echomuse.customwake.WakeDialogDraft
+import jp.nuits.echomuse.customwake.WakeDialogMode
+import jp.nuits.echomuse.customwake.WakeEngine
+import jp.nuits.echomuse.customwake.WakeEnrollmentRequest
+import jp.nuits.echomuse.customwake.WakeParamType
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.Closeable
@@ -172,9 +184,16 @@ object EchoMuseRuntime {
         captureStartElapsedMs: Long = nowElapsedMs,
     ): Boolean = soundEchoGuard.overlaps(player, captureStartElapsedMs, nowElapsedMs)
 
-    internal fun callSilenceConfigFor(wakeGeneration: Long?): CallSilenceConfig =
+    internal fun callSilenceConfigFor(
+        wakeGeneration: Long?,
+        wakeSetupWizard: Boolean = false,
+    ): CallSilenceConfig =
         CallSilenceConfig(
-            initialTimeoutMs = if (wakeGeneration != null) WAKE_CALL_INITIAL_SILENCE_MS else MANUAL_CALL_INITIAL_SILENCE_MS,
+            initialTimeoutMs = when {
+                wakeSetupWizard -> WAKE_WIZARD_INITIAL_SILENCE_MS
+                wakeGeneration != null -> WAKE_CALL_INITIAL_SILENCE_MS
+                else -> MANUAL_CALL_INITIAL_SILENCE_MS
+            },
         )
 
     private fun isMediaMuted(): Boolean {
@@ -241,6 +260,7 @@ object EchoMuseRuntime {
     private const val SOUND_ECHO_TAIL_MS = 220L
     private const val WAKE_CALL_INITIAL_SILENCE_MS = 5_000L
     private const val MANUAL_CALL_INITIAL_SILENCE_MS = 7_000L
+    private const val WAKE_WIZARD_INITIAL_SILENCE_MS = 20_000L
     private const val AVATAR_SYNC_INTERVAL_MS = 10_000L
     private const val CALL_AVATAR_SYNC_INTERVAL_MS = 2_000L
 
@@ -269,12 +289,32 @@ object EchoMuseRuntime {
     )
     private val preRollBuffer = PreRollFrameBuffer()
     private val wakeCalls = WakeCallGuard()
+    internal var wakeEngine: WakeEngine? = null
+        private set
+
+    internal fun requireWakeEngine(): WakeEngine = checkNotNull(wakeEngine) { "WakeEngine not initialized" }
+
+    private fun sdkStandardWakeDetector(): StandardWakeDetector {
+        val delegate = WakeWordDetector()
+        return object : StandardWakeDetector {
+            override fun setSuppressed(suppressed: Boolean) = delegate.setSuppressed(suppressed)
+            override fun resetWithThreshold(cutoff: Float) = delegate.resetWithThreshold(cutoff)
+            override fun resetWindow(cutoff: Float) = delegate.resetWindow(cutoff)
+            override fun reset() = delegate.reset()
+            override fun feed24k(pcm: ShortArray, size: Int) = delegate.feed24k(pcm, size)
+            override fun feedPcm(pcm: ByteArray, sampleRateHz: Int) = delegate.feedPcm(pcm, sampleRateHz)
+            override fun takePeakScore() = delegate.takePeakScore()
+            override fun takePeakWindowMean() = delegate.takePeakWindowMean()
+            override fun close() = delegate.close()
+        }
+    }
 
     private val capture = AudioCaptureLoop(
         scope = scope,
         _state = _state,
         preRollBuffer = preRollBuffer,
         wakeCalls = wakeCalls,
+        wakeEngine = ::requireWakeEngine,
         isCallActive = { isCallActive },
         canListen = { closingCallJob?.isCompleted != false && !pendingEndCalls.paused },
         muteCallInput = { captureStart, now ->
@@ -299,19 +339,20 @@ object EchoMuseRuntime {
 
     private fun deviceGuide(firstMsg: String): String = """# Amazon Echo Show 5 (2nd Gen)
 
-A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x480 touchscreen, dual-microphone array, speaker, and local Hey Muse wake-word detection.
+A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x480 touchscreen, dual-microphone array, speaker, and local wake-word detection.
 
 - Supports hands-free realtime voice conversations and live captions on screen.
 - Echo Muse can start realtime voice and video calls in side chats. The first text message creates the chat. Echo Muse then targets it by thread ID when starting a call. Users do not need to supply IDs. Never speak IDs.
 - When asked to use a side chat for calls, check `chat.list` for local names. For an existing name use `chat.switch`. To return to main, switch to Main. Use `chat.current` to distinguish the active call from the next one.
 - For a new side chat, ask for any missing local name and whether to use it for future calls. Explain that creation sends "$firstMsg" to the new chat and ask permission. If declined, stop. Only after explicit consent call `chat.create` with confirmed=true and select=true for a requested switch (select=false for creation only).
 - Example request "Use a side chat called Living Room from next time" means select Living Room for future calls. If missing, follow the creation steps above. Report success only from the result. Never retry a failed creation automatically.
-- Changing the destination keeps the live call in its original chat. Tell the user to end the call and say "Hey Muse" or tap to start the next one. The selection persists. History is not copied.
+- Changing the destination keeps the live call in its original chat. Tell the user to end the call and say their configured wake word or tap to start the next one. The selection persists. History is not copied.
 - Supports `echomuse.health` to inspect `sdk_version`, uptime, memory, and wake-word status.
 - Supports `display.card` to pin or clear a short reminder or status note on the ambient clock screen.
 - Supports `sound.play` to play an MP3 file stored on this VM (up to 512 KiB and 30 seconds).
 - Use `audio.set_volume` for media volume and `display.set_brightness` for system brightness. Both take an integer percent (0-100).
 - Use `media.play`, `media.pause`, `media.next`, `media.previous`, and `media.now_playing` for the active Android media player. Use pause for stop requests. These commands cannot launch a player.
+${WakeEngine.defaultGuideSection(s(R.string.wake_default, "Hey Muse"))}
 - On permission_required, explain the requested access and ask the user to allow it and return to Echo Muse. On permission_pending, wait for the user. Do not repeat the command or claim success. The device retries once on return and displays the result locally."""
 
     fun initialize(context: Context) {
@@ -319,13 +360,25 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         synchronized(this) {
             if (appContext == null) {
                 appContext = ctx
+                val engine = WakeEngine(
+                    context = ctx,
+                    standardDetectorFactory = ::sdkStandardWakeDetector,
+                    standardWakeLabel = { s(R.string.wake_default, "Hey Muse") },
+                    onLibraryChanged = ::refreshFamilySettings,
+                    onDialogDraftChanged = { draft -> _state.update { it.copy(wakeDialogDraft = draft) } },
+                    onEnrollmentRequested = ::onWakeEnrollmentRequested,
+                )
+                wakeEngine = engine
                 val prefs = ctx.getSharedPreferences("wake", Context.MODE_PRIVATE)
-                val threshold = prefs.getInt("threshold", WakeTest.DEFAULT)
-                    .coerceIn(WakeTest.MIN_THRESHOLD, WakeTest.MAX_THRESHOLD)
                 val wakeEnabled = prefs.getBoolean("enabled", true)
                 val minutes = ctx.getSharedPreferences("call", Context.MODE_PRIVATE)
                     .getInt("limitMinutes", _state.value.callLimitMinutes)
-                _state.update { it.copy(wakeThreshold = threshold, wakeWordEnabled = wakeEnabled, callLimitMinutes = minutes) }
+                if (engine.store.loadFailed) {
+                    _state.update { it.copy(wakeDataError = true, wakeWordEnabled = false, callLimitMinutes = minutes) }
+                } else {
+                    _state.update { it.copy(wakeWordEnabled = wakeEnabled, callLimitMinutes = minutes) }
+                    refreshFamilySettings()
+                }
                 val dir = File(ctx.filesDir, "musegadget")
                 storeDir = dir
                 store = GadgetStateStore(dir)
@@ -368,6 +421,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         testStore: GadgetStateStore?,
         testStoreDir: File? = null,
         initialState: EchoMuseUiState? = null,
+        testWakeEngine: WakeEngine? = wakeEngine,
     ) {
         closeSoundPlayer(clearEchoTail = true, nowElapsedMs = 0L)
         linkStopDeferred?.complete(Unit)
@@ -383,6 +437,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         activeCallOwnerKey = ""
         store = testStore
         storeDir = testStoreDir
+        wakeEngine = testWakeEngine
         if (initialState != null) {
             _state.value = initialState
         }
@@ -503,6 +558,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
     }
 
     fun setWakeWordEnabled(enabled: Boolean) {
+        if (_state.value.wakeDataError) return
         appContext?.getSharedPreferences("wake", Context.MODE_PRIVATE)
             ?.edit()?.putBoolean("enabled", enabled)?.apply()
         if (enabled) pendingEndCalls.resumeListening()
@@ -525,7 +581,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
 
     fun beginWakeTuning(): Boolean = synchronized(callLock) {
         val state = _state.value
-        if (isCallActive || !state.wakeWordEnabled || state.effectiveStage != ScreenStage.STANDBY) {
+        if (isCallActive || (!state.wakeWordEnabled && !state.wakeDataError) || state.effectiveStage != ScreenStage.STANDBY) {
             return false
         }
         _state.update {
@@ -540,10 +596,16 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         true
     }
 
-    fun startWakeTest(threshold: Int) {
+    fun startWakeTest(threshold: Int, kind: WakeTest.Kind = WakeTest.Kind.STANDARD) {
+        val clamped = if (kind == WakeTest.Kind.STANDARD) {
+            threshold.coerceIn(WakeTest.MIN_THRESHOLD, WakeTest.MAX_THRESHOLD)
+        } else {
+            threshold.coerceIn(5, 99)
+        }
         val request = WakeTest(
-            threshold = threshold.coerceIn(WakeTest.MIN_THRESHOLD, WakeTest.MAX_THRESHOLD),
+            threshold = clamped,
             startedAtElapsedMs = SystemClock.elapsedRealtime(),
+            kind = kind,
         )
         synchronized(callLock) {
             if (!_state.value.wakeTuning || _state.value.wakeTest?.running == true) return
@@ -576,6 +638,234 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             }
             wakeCalls.reset()
         }
+    }
+
+    internal fun refreshFamilySettings() {
+        val engine = wakeEngine ?: return
+        if (engine.store.loadFailed) return
+        val library = engine.store.library
+        val active = library.active
+        val std = s(R.string.wake_default, "Hey Muse")
+        val label = active?.let { library.modelLabel(it.number, std) }
+        val cutoff = active?.threshold ?:
+            (appContext?.getSharedPreferences("wake", Context.MODE_PRIVATE)
+                ?.getInt("threshold", WakeTest.DEFAULT) ?: WakeTest.DEFAULT)
+                .coerceIn(WakeTest.MIN_THRESHOLD, WakeTest.MAX_THRESHOLD)
+        synchronized(callLock) {
+            _state.update {
+                it.copy(
+                    customWakeName = label,
+                    customWakeSensitivityLevel = active?.sensitivityLevel,
+                    wakeThreshold = cutoff,
+                    wakeWordEnabled = it.wakeWordEnabled || it.wakeDataError,
+                    wakeDataError = false,
+                )
+            }
+            wakeCalls.reset()
+        }
+    }
+
+    private var enrollmentHangupJob: Job? = null
+    private var wakeWizardJob: Job? = null
+
+    private fun onWakeEnrollmentRequested(request: WakeEnrollmentRequest) {
+        _state.update { it.copy(pendingWakeEnrollment = request) }
+        enrollmentHangupJob?.cancel()
+        val callGenToEnd = synchronized(callLock) { activeCallGen }
+        if (callGenToEnd == 0L) return
+        enrollmentHangupJob = scope.launch {
+            // Give Muse a brief window to finish speaking its closing sentence, then hang up cleanly.
+            var sawSpeaking = _state.value.callPhase == CallPhase.SPEAKING
+            val deadline = SystemClock.elapsedRealtime() + 9_500L
+            val minWait = SystemClock.elapsedRealtime() + 1_200L
+            while (isCallGenActive(callGenToEnd) && SystemClock.elapsedRealtime() < deadline) {
+                val phase = _state.value.callPhase
+                if (phase == CallPhase.SPEAKING) sawSpeaking = true
+                if (sawSpeaking && phase == CallPhase.LISTENING && SystemClock.elapsedRealtime() >= minWait) {
+                    delay(450L)
+                    break
+                }
+                delay(150L)
+            }
+            if (isCallGenActive(callGenToEnd)) {
+                hangupCall(expectedCall = callGenToEnd)
+            }
+        }
+    }
+
+    fun consumePendingWakeEnrollment(id: Long): WakeEnrollmentRequest? {
+        val consumed = wakeEngine?.consumePendingEnrollment(id)
+        wakeEngine?.clearDialogDraft()
+        _state.update {
+            it.copy(
+                pendingWakeEnrollment = if (it.pendingWakeEnrollment?.id == id) null else it.pendingWakeEnrollment,
+                wakeDialogDraft = null,
+            )
+        }
+        return consumed
+    }
+
+    private fun buildWakeWizardPrompt(mode: WakeDialogMode, existingWakeName: String): String = when (mode) {
+        WakeDialogMode.NEW -> """
+[Echo Show 5 カスタム呼び方設定ウィザード開始]
+あなたは Echo Show 5 の画面前で初めて使う人に、好きな呼び方（「へい〇〇」「ねえ〇〇」など）の設定を声でやさしく案内するウィザードです。
+厳守ルール：
+1. 必ず一問一答（1回に1つだけ質問）で短く簡潔に話す。
+2. 今回の最初の返答では、ツールを呼ばずに「新しい呼び方を設定しましょう。どんな呼び方にしたいですか？4〜7文字くらいがおすすめです。」のように**呼び方だけ**を1問聞いて終える。
+3. 次の発話で呼び方を聞いたら、すぐ `wakeword.set_draft(mode="new", wake_name=呼び方)` を呼び出してから「最初に声を登録する人のお名前を教えてください。」と1問だけ聞く。
+4. 登録する人のお名前を聞いたら、すぐ `wakeword.set_draft(mode="new", wake_name=呼び方, member_name=名前)` を呼び出して「『呼び方』を〇〇さんの声で登録しますね。よろしいですか？」と短く確認する。
+5. ユーザーが同意したら `wakeword.start_enrollment(mode="new", wake_name=呼び方, member_name=名前)` を呼び出し、「では録音画面へ切り替えます。最初だけ12秒ほど静かにお待ちください。」と一言伝えて終える。
+        """.trimIndent()
+        WakeDialogMode.ADD_MEMBER -> """
+[Echo Show 5 家族の声追加ウィザード開始]
+Echo Show 5 の呼び方「$existingWakeName」に、ほかの家族の声を追加します。
+厳守ルール：
+1. 必ず一問一答で短く簡潔に話す。
+2. 今回の最初の返答では、ツールを呼ばずに「『$existingWakeName』に家族の声を追加しますね。声を登録する人のお名前を教えてください。」と1問だけ聞いて終える。
+3. 次の発話でお名前を聞いたら、すぐ `wakeword.set_draft(mode="add_member", wake_name="$existingWakeName", member_name=名前)` を呼び出し、続けて `wakeword.start_enrollment(mode="add_member", wake_name="$existingWakeName", member_name=名前)` を呼び出して「〇〇さんの声を登録しますね。録音画面へ切り替えます。」と一言伝えて終える。
+        """.trimIndent()
+        WakeDialogMode.EDIT -> {
+            val members = wakeEngine?.store?.library?.primaryProfile?.speakers
+                ?.joinToString("、") { it.alias.ifBlank { "${it.number}人目" } }.orEmpty()
+            """
+[Echo Show 5 呼び方・家族名の編集ウィザード開始]
+現在設定されている呼び方は「$existingWakeName」、登録されている家族は「$members」です。
+厳守ルール：
+1. 必ず一問一答で短く簡潔に話す。
+2. 今回の最初の返答では、ツールを呼ばずに「今の呼び方は『$existingWakeName』です。呼び方の表記と、家族のお名前、どちらを変更しますか？」と1問だけ聞いて終える。
+3. 変更内容が決まったら `wakeword.rename` を呼び出し、続けて `wakeword.set_draft(mode="edit", wake_name=最新呼び方, detail=変更内容)` で画面へ反映してから完了を伝える。
+            """.trimIndent()
+        }
+        WakeDialogMode.TROUBLESHOOT -> """
+[Echo Show 5 呼び方の反応調整ウィザード開始]
+Echo Show 5 の呼び方「$existingWakeName」の反応を調整します。今回の最初の返答では「誤反応や聞き逃しなど、気になっていることを教えてください。」と1問だけ聞いて終えてください。
+        """.trimIndent()
+    }
+
+    fun startWakeSetupCall(mode: WakeDialogMode): Boolean {
+        val st = _state.value
+        val control = activeControlLink.get()
+        if (!st.linkConnected || !st.isPaired || st.suspendedVmId != null || !st.hasMicPermission || control == null) {
+            return false
+        }
+        val engine = wakeEngine ?: return false
+        synchronized(callLock) {
+            if (activeCallGen != 0L || wakeWizardJob?.isActive == true) return false
+        }
+        endWakeTuning()
+        val existingWake = if (mode != WakeDialogMode.NEW) {
+            engine.store.library.primaryProfile?.name.orEmpty()
+        } else {
+            ""
+        }
+        val destination = st.chats?.threadId
+        engine.clearPendingEnrollment()
+        _state.update {
+            it.copy(
+                pendingWakeEnrollment = null,
+                callPhase = CallPhase.CONNECTING,
+                transcriptText = "",
+                hangupSeconds = 0,
+                errorSeverity = ErrorSeverity.NONE,
+                errorMessage = "",
+            )
+        }
+        engine.setDialogDraft(WakeDialogDraft(mode = mode, wakeName = existingWake))
+        wakeDisplayAndBringToFront()
+
+        val wizardPrompt = buildWakeWizardPrompt(mode, existingWake)
+        wakeWizardJob = scope.launch {
+            var openingText = ""
+            try {
+                // Phase 1: Ask Muse to speak the opening wizard question via Chat + TTS on the exact same thread.
+                val wizStart = SystemClock.elapsedRealtime()
+                val replies = withContext(Dispatchers.IO) {
+                    control.session.chat(
+                        message = wizardPrompt,
+                        sessionId = destination,
+                        voice = true,
+                        timeoutMs = 20_000L,
+                    )
+                }
+                val reply = replies.lastOrNull()
+                if (reply != null && reply.text.isNotBlank()) {
+                    openingText = sanitizeDisplayText(reply.text).trim()
+                    Log.i(TAG, "Wake wizard opening reply in ${SystemClock.elapsedRealtime() - wizStart}ms (msgId=${reply.messageId}, len=${openingText.length})")
+                    _state.update {
+                        if (it.wakeDialogDraft != null) {
+                            it.copy(callPhase = CallPhase.SPEAKING, transcriptText = openingText)
+                        } else it
+                    }
+                    val mp3 = withContext(Dispatchers.IO) {
+                        runCatching {
+                            val buf = java.io.ByteArrayOutputStream()
+                            withTimeoutOrNull(12_000L) {
+                                control.session.streamTts(reply.messageId) { chunk -> buf.write(chunk) }
+                            }
+                            buf.toByteArray()
+                        }.onFailure { err ->
+                            Log.w(TAG, "Wake wizard TTS fetch failed: ${err.message}")
+                        }.getOrNull()
+                    }
+                    Log.i(TAG, "Wake wizard TTS bytes=${mp3?.size ?: 0} muted=${isMediaMuted()}")
+                    if (mp3 != null && mp3.isNotEmpty() && !isMediaMuted()) {
+                        val playedMs = runCatching {
+                            runtimeSoundPlayer.play(mp3, limitMs = 30_000) {}
+                        }.onFailure { err ->
+                            Log.w(TAG, "Wake wizard TTS playback failed: ${err.message}")
+                        }.getOrDefault(0)
+                        if (playedMs > 0) {
+                            Log.i(TAG, "Wake wizard TTS playing (${playedMs}ms)")
+                            val endWait = SystemClock.elapsedRealtime() + playedMs.toLong().coerceIn(500L, 30_000L) + 400L
+                            while (runtimeSoundPlayer.state == SoundPlayer.State.BUSY &&
+                                SystemClock.elapsedRealtime() < endWait
+                            ) {
+                                delay(80L)
+                            }
+                            delay(250L)
+                        }
+                    }
+                } else {
+                    Log.w(TAG, "Wake wizard received empty chat replies (${replies.size})")
+                }
+                // Phase 2: Seamlessly open RealtimeVoiceCall on the same thread so the user answers naturally.
+                val started = startVoiceCall(
+                    threadId = destination,
+                    wakeSetupMode = mode,
+                    initialTranscript = openingText,
+                )
+                if (!started) {
+                    engine.clearDialogDraft()
+                    resetCallState(SystemClock.elapsedRealtime())
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Wake setup wizard greeting failed, falling back to live voice call: ${e.message}")
+                val started = startVoiceCall(
+                    threadId = destination,
+                    wakeSetupMode = mode,
+                    initialTranscript = openingText,
+                )
+                if (!started) {
+                    engine.clearDialogDraft()
+                    resetCallState(SystemClock.elapsedRealtime())
+                }
+            } finally {
+                wakeWizardJob = null
+            }
+        }
+        return true
+    }
+
+    internal fun clearFamilyTest() {
+        wakeEngine?.clearActiveSessionState()
+        clearWakeMeasurement()
+        wakeCalls.reset()
+    }
+
+    internal fun clearWakeMeasurement() {
+        _state.update { it.copy(wakeTest = null, wakeTestSettling = false) }
     }
 
     fun toggleNightDim() {
@@ -787,11 +1077,16 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         }
     }
 
-    fun startVoiceCall(threadId: String? = null, wakeGeneration: Long? = null): Boolean {
+    fun startVoiceCall(
+        threadId: String? = null,
+        wakeGeneration: Long? = null,
+        wakeSetupMode: WakeDialogMode? = null,
+        initialTranscript: String = "",
+    ): Boolean {
         if (threadId != null && threadId.isBlank()) return false
         if (_state.value.suspendedVmId != null) return false
         val nowElapsed = SystemClock.elapsedRealtime()
-        if (nowElapsed < _state.value.postHangupGuardUntilElapsedMs) {
+        if (wakeSetupMode == null && nowElapsed < _state.value.postHangupGuardUntilElapsedMs) {
             return false
         }
         val st = store ?: return false
@@ -844,7 +1139,10 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         if (!isCallGenActive(callGen)) return false
         CallDiagnostics.record("call", if (wakeGeneration != null) "wake" else "manual")
         wakeDisplayAndBringToFront()
-        EarconPlayer.playWakeChime()
+        if (wakeSetupMode == null) {
+            wakeEngine?.clearDialogDraft()
+            EarconPlayer.playWakeChime()
+        }
 
         _state.update { s ->
             if (isCallGenActive(callGen)) {
@@ -852,7 +1150,8 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                     callPhase = CallPhase.CONNECTING,
                     activeChatName = if (threadId != null) s(R.string.chat_temporary, "Temporary") else requireNotNull(chats).selected,
                     hangupSeconds = 0,
-                    transcriptText = "",
+                    transcriptText = initialTranscript,
+                    wakeDialogDraft = if (wakeSetupMode == null) null else s.wakeDialogDraft,
                     liveVideoActive = false,
                     videoTransport = "",
                     errorSeverity = ErrorSeverity.NONE,
@@ -1023,7 +1322,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 ) { isCallGenActive(callGen) }
 
                 val silenceTimer = CallSilenceTimer(
-                    config = callSilenceConfigFor(wakeGeneration),
+                    config = callSilenceConfigFor(wakeGeneration, wakeSetupWizard = wakeSetupMode != null),
                     isBusy = ::shouldMuteCallMicForSound,
                 ) { seconds ->
                     if (isCallGenActive(callGen)) {
@@ -1040,7 +1339,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 }
                 var admissionSent = false
 
-                val useVideoCall = _state.value.videoCallEnabled
+                val useVideoCall = wakeSetupMode == null && _state.value.videoCallEnabled
                 h264Decoder.resetSession()
 
                 suspend fun runOnSession(session: LinkSession) {
@@ -1159,6 +1458,9 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 } catch (_: Exception) {
                 }
                 if (endedAsActiveCall) {
+                    enrollmentHangupJob?.cancel()
+                    enrollmentHangupJob = null
+                    wakeEngine?.clearDialogDraft()
                     closeSoundPlayer()
                     soundEchoGuard.suppressFor(END_CHIME_MUTE_MS)
                     resetCallState(SystemClock.elapsedRealtime() + POST_HANGUP_GUARD_MS)
@@ -1233,6 +1535,10 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
 
         synchronized(callLock) {
             if (expectedCall != null && activeCallGen != expectedCall) return
+            if (expectedCall == null) {
+                wakeWizardJob?.cancel()
+                wakeWizardJob = null
+            }
             if (activeCallGen != 0L || _state.value.callPhase != CallPhase.IDLE) {
                 wasActive = true
                 activeCallGen = 0L
@@ -1258,12 +1564,14 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
     }
 
     private fun resetCallState(guardUntil: Long) {
+        wakeEngine?.clearDialogDraft()
         preRollBuffer.reset()
         wakeCalls.reset()
         h264Decoder.resetSession()
         _state.update {
             it.copy(
                 callPhase = CallPhase.IDLE,
+                wakeDialogDraft = null,
                 soundEffectActive = false,
                 hangupSeconds = 0,
                 micRms = 0,
@@ -1847,11 +2155,29 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         val percentParam = mapOf(
             "percent" to Parameter(JsonType.INTEGER, "Absolute percentage from 0 to 100 inclusive."),
         )
+        fun Map<String, WakeCommandParam>.toSdkParams() = mapValues { (_, p) ->
+            val t = when (p.type) {
+                WakeParamType.STRING -> JsonType.STRING
+                WakeParamType.INTEGER -> JsonType.INTEGER
+                WakeParamType.BOOLEAN -> JsonType.BOOLEAN
+            }
+            Parameter(t, p.description)
+        }
+        val wakeCommands = WakeEngine.commandSpecsFor {
+            wakeEngine ?: throw WakeCommandException("unavailable", "device unavailable")
+        }.map { spec ->
+            Command(
+                name = spec.name,
+                description = spec.description,
+                required = spec.required.toSdkParams(),
+                optional = spec.optional.toSdkParams(),
+            ) { params -> invokeGuarded(spec.name, params) }
+        }
         return listOf(
             session.soundPlayCommand(player),
             Command(
                 name = "echomuse.health",
-                description = "Report muse-gadget-android sdk_version, uptime, JVM memory usage, and Hey Muse wake-word status on Echo Show 5.",
+                description = "Report muse-gadget-android sdk_version, uptime, JVM memory usage, and wake-word status on Echo Show 5.",
             ) { params -> invokeGuarded("echomuse.health", params) },
             Command(
                 name = "display.card",
@@ -1870,7 +2196,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 description = "Set manual system brightness. Zero means minimum, not screen off. Night dim still overrides brightness outside calls.",
                 required = percentParam,
             ) { params -> invokeGuarded("display.set_brightness", params) },
-        ) + chatCommands(session, ownerKey) + MediaControls.descriptions.map { (name, description) ->
+        ) + chatCommands(session, ownerKey) + wakeCommands + MediaControls.descriptions.map { (name, description) ->
             Command(name = name, description = description) { params -> invokeGuarded(name, params) }
         }
     }
@@ -1894,7 +2220,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         }
     }
 
-    private val deviceCommands = DeviceCommandHandler(_state, { store }, { appContext }, ::closeSoundPlayer)
+    private val deviceCommands = DeviceCommandHandler(_state, { store }, { appContext }, ::closeSoundPlayer, { wakeEngine })
 
     internal fun executeDeviceCommand(
         name: String,
