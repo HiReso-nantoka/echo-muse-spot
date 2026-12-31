@@ -1135,7 +1135,7 @@ class CustomWakeView(
                 testPage(candidate)
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
                 toast(R.string.cw_training_failed)
                 listPage()
             }

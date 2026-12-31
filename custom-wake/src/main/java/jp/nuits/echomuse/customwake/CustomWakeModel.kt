@@ -80,11 +80,11 @@ class BottleneckHead(
         }
     }
 
-    /** Scores a contiguous [WAKE_STEPS] * [PROJ_DIM] projected window. */
-    fun scoreProjected(projected: FloatArray): Float {
+    /** Scores a contiguous [WAKE_STEPS] * [PROJ_DIM] projected window starting at [startOffset]. */
+    fun scoreProjectedAt(projected: FloatArray, startOffset: Int): Float {
         val hidden = b1.copyOf()
         for (i in 0 until PROJ_INPUTS) {
-            val x = projected[i]
+            val x = projected[startOffset + i]
             if (x == 0f) continue
             val base = i * HIDDEN_DIM
             for (j in 0 until HIDDEN_DIM) hidden[j] += x * w1[base + j]
@@ -96,6 +96,9 @@ class BottleneckHead(
         }
         return 1f / (1f + exp(-output))
     }
+
+    /** Scores a contiguous [WAKE_STEPS] * [PROJ_DIM] projected window. */
+    fun scoreProjected(projected: FloatArray): Float = scoreProjectedAt(projected, 0)
 
     fun scoreNormalizedWindow(normWindow: FloatArray): Float {
         val projected = FloatArray(PROJ_INPUTS)

@@ -105,8 +105,8 @@ class SpeechFeaturesAndTrainerTest {
     @Test fun bundledNegativePackAndPureKotlinEnsembleTrainerConvergeAccurately() = runBlocking {
         val negBytes = loadTestAsset("negatives.bin")
         val pack = NegativePack.parse(negBytes)
-        assertTrue("Expected >=180 trainClips, got ${pack.trainClips.size}", pack.trainClips.size >= 180)
-        assertTrue("Expected >=50 valClips, got ${pack.valClips.size}", pack.valClips.size >= 50)
+        assertTrue("Expected >=180 trainClips, got ${pack.trainClipCount}", pack.trainClipCount >= 180)
+        assertTrue("Expected >=50 valClips, got ${pack.valClipCount}", pack.valClipCount >= 50)
 
         // Build a synthetic 2-speaker wake-word dataset with distinct temporal phoneme trajectory
         val rng = WakeTrainer.MulberryRng(2026)
@@ -190,7 +190,7 @@ class SpeechFeaturesAndTrainerTest {
 
         // Also verify one-breath trailing speech ("へいくろすけ、天気は？") still triggers!
         scorer.resetAll()
-        val trailingSpeechClip = pack.trainClips.first()
+        val trailingSpeechClip = pack.decodeTrainClip(0)
         var oneBreathDecision = 0f
         for (s in 0 until 14) {
             val frame = liveUtterance.copyOfRange(s * WAKE_CHANNELS, (s + 1) * WAKE_CHANNELS)

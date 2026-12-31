@@ -79,7 +79,7 @@
     <string name="cw_save_failed">Could not save wake-word data. Check available storage.</string>
     <string name="cw_training_title">Training on device · %1$s</string>
     <string name="cw_training_progress">Training 3-model ensemble (%1$d%%)…</string>
-    <string name="cw_training_detail">Running 4-fold cross-validation and hard-negative mining against speech and household noise directly on this device.</string>
+    <string name="cw_training_detail">Running cross-validation and hard-negative mining against speech and household noise directly on this device.</string>
     <string name="cw_training_failed">Training failed. Please try again.</string>
     <string name="cw_preview_title">Verify &amp; Apply · %1$s</string>
     <string name="cw_adjust_title">Sensitivity · %1$s</string>
