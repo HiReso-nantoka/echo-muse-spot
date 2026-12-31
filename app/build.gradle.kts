@@ -5,7 +5,7 @@ plugins {
     id("com.android.application")
 }
 
-val museGadgetSdkVersion = "v0.5.0"
+val museGadgetSdkVersion = "v0.5.1"
 val customWakeVersion = "v0.2.0"
 val ortVersion = "1.24.3"
 
