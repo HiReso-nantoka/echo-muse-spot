@@ -428,28 +428,135 @@ class MainActivity : Activity() {
     private var lightSensorManager: SensorManager? = null
     private var lightSensor: Sensor? = null
     private var smoothedLux: Float? = null
+    private var lastRawLux: Float? = null
     private var autoDimEnabled = false
     private var autoDimPendingSinceMs: Long? = null
+    // TYPE_LIGHT is on-change: a constant reading may never deliver a
+    // second event, so a pending sustain is completed by this timer
+    // re-evaluating with the last smoothed lux (see LightDimPolicy).
+    private var autoDimTimerJob: Job? = null
+    // Daytime override: tapping the sun suppresses auto-dim until this
+    // elapsed-realtime deadline (LightDimPolicy.SUPPRESS_MS), so the
+    // button actually brightens instead of falling back to auto-dim.
+    private var autoDimSuppressUntilMs: Long? = null
+    private var autoDimSuppressJob: Job? = null
     private val lightListener = object : SensorEventListener {
         override fun onSensorChanged(event: SensorEvent) {
             if (event.sensor.type != Sensor.TYPE_LIGHT || event.values.isEmpty()) return
             val lux = event.values[0]
             if (lux.isNaN() || lux < 0f) return
-            val prev = smoothedLux
-            val smoothed = if (prev == null) lux else prev * 0.7f + lux * 0.3f
-            smoothedLux = smoothed
+            lastRawLux = lux
+            smoothedLux = LightDimPolicy.smooth(smoothedLux, lux)
             updateLuxLabel()
-            val result = LightDimPolicy.decide(
-                autoDimEnabled, smoothed, SystemClock.elapsedRealtime(), autoDimPendingSinceMs,
-            )
-            autoDimPendingSinceMs = result.pendingSinceMs
-            if (result.dim != autoDimEnabled) {
-                autoDimEnabled = result.dim
-                if (::rootFrame.isInitialized) renderState(EchoMuseRuntime.state.value)
-            }
+            evaluateAutoDim(fromTimer = false)
         }
 
         override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+    }
+
+    private fun autoDimSuppressed(nowMs: Long = SystemClock.elapsedRealtime()): Boolean =
+        LightDimPolicy.isSuppressed(autoDimSuppressUntilMs, nowMs)
+
+    /**
+     * Re-run the auto-dim policy with the last readings and (re)schedule
+     * the timer re-check the policy asks for. Called on every sensor
+     * event and by the timer itself, so constant darkness/brightness
+     * still flips auto-dim after the sustain with no further events.
+     */
+    private fun evaluateAutoDim(fromTimer: Boolean) {
+        val raw = lastRawLux ?: return
+        var smoothed = smoothedLux ?: return
+        if (fromTimer && LightDimPolicy.needsSmoothingRecheck(autoDimEnabled, raw, smoothed)) {
+            // No new event arrived to finish smoothing toward the raw
+            // reading; take one step per timer re-check.
+            smoothed = LightDimPolicy.smooth(smoothed, raw)
+            smoothedLux = smoothed
+            updateLuxLabel()
+        }
+        val now = SystemClock.elapsedRealtime()
+        // A bright room ends a daytime override early, so darkening
+        // again afterwards auto-dims normally.
+        if (autoDimSuppressed(now) && smoothed >= LightDimPolicy.EXIT_LUX) {
+            clearAutoDimSuppression()
+        }
+        val result = LightDimPolicy.decide(autoDimEnabled, smoothed, now, autoDimPendingSinceMs)
+        autoDimPendingSinceMs = result.pendingSinceMs
+        val changed = result.dim != autoDimEnabled
+        autoDimEnabled = result.dim
+        autoDimTimerJob?.cancel()
+        autoDimTimerJob = null
+        var delayMs = LightDimPolicy.recheckDelayMs(result, raw, smoothed, now)
+        if (delayMs == null && autoDimSuppressed(now) &&
+            raw >= LightDimPolicy.EXIT_LUX && smoothed < LightDimPolicy.EXIT_LUX
+        ) {
+            // Suppressed but the room turned bright: keep smoothing on
+            // the timer so the override can end without another event.
+            delayMs = LightDimPolicy.SMOOTHING_RECHECK_MS
+        }
+        if (delayMs != null) {
+            autoDimTimerJob = uiScope.launch {
+                delay(delayMs)
+                evaluateAutoDim(fromTimer = true)
+            }
+        }
+        if (changed && ::rootFrame.isInitialized) renderState(EchoMuseRuntime.state.value)
+    }
+
+    /** Start/refresh the daytime override suppressing auto-dim. */
+    private fun suppressAutoDim() {
+        // Already bright: auto-dim is off/exiting anyway; don't suppress
+        // a darkening that happens later.
+        val smoothed = smoothedLux
+        if (smoothed != null && smoothed >= LightDimPolicy.EXIT_LUX) return
+        autoDimSuppressUntilMs = SystemClock.elapsedRealtime() + LightDimPolicy.SUPPRESS_MS
+        autoDimSuppressJob?.cancel()
+        autoDimSuppressJob = uiScope.launch {
+            delay(LightDimPolicy.SUPPRESS_MS)
+            autoDimSuppressUntilMs = null
+            autoDimSuppressJob = null
+            // Still dark with no new sensor event: auto-dim re-engages.
+            if (::rootFrame.isInitialized) renderState(EchoMuseRuntime.state.value)
+        }
+        if (::rootFrame.isInitialized) renderState(EchoMuseRuntime.state.value)
+    }
+
+    private fun clearAutoDimSuppression() {
+        if (autoDimSuppressUntilMs == null) return
+        autoDimSuppressUntilMs = null
+        autoDimSuppressJob?.cancel()
+        autoDimSuppressJob = null
+        if (::rootFrame.isInitialized) renderState(EchoMuseRuntime.state.value)
+    }
+
+    /**
+     * Sun/moon button. The icon shows the effective state: sun whenever
+     * the screen is dimmed (manual night or auto-dim), moon when bright.
+     * Tapping sun brightens for real — manual night off plus a daytime
+     * override suppressing auto-dim — instead of falling back to the
+     * milder auto-dim level. Tapping moon is manual night and clears
+     * any override.
+     */
+    private fun onNightButton() {
+        val st = EchoMuseRuntime.state.value
+        when {
+            st.nightDimEnabled -> {
+                EchoMuseRuntime.toggleNightDim()
+                suppressAutoDim()
+            }
+            autoDimEnabled && !autoDimSuppressed() -> suppressAutoDim()
+            else -> {
+                clearAutoDimSuppression()
+                EchoMuseRuntime.toggleNightDim()
+            }
+        }
+        if (::rootFrame.isInitialized) renderState(EchoMuseRuntime.state.value)
+    }
+
+    /** Open/close settings and re-render so auto-dim exemption applies. */
+    private fun setSettingsVisible(visible: Boolean) {
+        if (!::settingsOverlay.isInitialized) return
+        settingsOverlay.visibility = if (visible) View.VISIBLE else View.GONE
+        if (::rootFrame.isInitialized) renderState(EchoMuseRuntime.state.value)
     }
 
     private lateinit var tokenStatus: TextView
@@ -619,7 +726,7 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         if (::settingsOverlay.isInitialized && settingsOverlay.visibility == View.VISIBLE) {
-            settingsOverlay.visibility = View.GONE
+            setSettingsVisible(false)
             return
         }
         if (currentPageIndex >= 0) {
@@ -662,6 +769,8 @@ class MainActivity : Activity() {
         callLiveSurface?.release()
         callLiveSurface = null
         clockJob?.cancel()
+        autoDimTimerJob?.cancel()
+        autoDimSuppressJob?.cancel()
         chatDialog?.dismiss()
         uiScope.cancel()
         super.onDestroy()
@@ -710,18 +819,29 @@ class MainActivity : Activity() {
             lightSensor = sensor
             if (sensor == null) {
                 autoDimEnabled = false
+                autoDimPendingSinceMs = null
                 updateLuxLabel()
                 return
             }
             manager.registerListener(lightListener, sensor, SensorManager.SENSOR_DELAY_NORMAL)
+            // A constant reading may not re-deliver on re-register;
+            // re-evaluate with the last readings so a pending sustain
+            // still completes on the timer after a pause/resume.
+            if (lastRawLux != null) evaluateAutoDim(fromTimer = false)
         } catch (_: Exception) {
             lightSensor = null
             autoDimEnabled = false
+            autoDimPendingSinceMs = null
             updateLuxLabel()
         }
     }
 
     private fun unregisterLightSensor() {
+        // Stop the sustain re-check timer with the sensor; the pending
+        // state is kept and re-evaluated (and re-timered) on re-register.
+        // The daytime-override expiry keeps running so it cannot stick.
+        autoDimTimerJob?.cancel()
+        autoDimTimerJob = null
         try {
             lightSensorManager?.unregisterListener(lightListener)
         } catch (_: Exception) {
@@ -923,7 +1043,7 @@ class MainActivity : Activity() {
         }, r(36, 90), r(24, 26), r(240, 300), r(54, 40))
         place(roundButton(R.drawable.ic_gear, getString(R.string.cd_settings)) {
             renderSettings(EchoMuseRuntime.state.value)
-            settingsOverlay.visibility = View.VISIBLE
+            setSettingsVisible(true)
         }, r(866, 344), r(24, 64), r(54, 44), r(54, 44))
         place(label(getString(R.string.suspended_title), r(46, 34), true), r(0, 50), r(91, 110), r(960, 380), r(66, 50))
         place(label(getString(R.string.suspended_subtitle), r(30, 22)), r(0, 60), r(170, 162), r(960, 360), r(54, 40))
@@ -960,13 +1080,13 @@ class MainActivity : Activity() {
         }
         panel.place(brand, r(40, 165), r(28, 12), r(310, 150), r(54, 24))
         registerSpaceElement("brand", brand, chatLabel)
-        standbyNightBtn = roundButton(R.drawable.ic_moon, getString(R.string.cd_night_mode)) { EchoMuseRuntime.toggleNightDim() }
+        standbyNightBtn = roundButton(R.drawable.ic_moon, getString(R.string.cd_night_mode)) { onNightButton() }
         panel.place(standbyNightBtn, r(356, 40), r(28, 290), r(54, 48), r(54, 48))
         registerSpaceElement("moon", standbyNightBtn, standbyNightBtn)
         val gear = roundButton(R.drawable.ic_gear, getString(R.string.cd_settings)) {
             walk.stop()
             renderSettings(EchoMuseRuntime.state.value)
-            settingsOverlay.visibility = View.VISIBLE
+            setSettingsVisible(true)
         }
         panel.place(gear, r(424, 378), r(28, 216), r(54, 48), r(54, 48))
         registerSpaceElement("gear", gear, gear)
@@ -1404,7 +1524,7 @@ class MainActivity : Activity() {
         place(label(getString(R.string.settings_title), r(30, 26), true).apply {
             gravity = if (isRound) Gravity.CENTER else Gravity.START or Gravity.CENTER_VERTICAL
         }, r(40, 90), r(8, 14), r(400, 300), r(48, 36))
-        place(roundButton(R.drawable.ic_close, getString(R.string.cd_close)) { overlay.visibility = View.GONE }, r(866, 344), r(8, 50), r(54, 44), r(54, 44))
+        place(roundButton(R.drawable.ic_close, getString(R.string.cd_close)) { setSettingsVisible(false) }, r(866, 344), r(8, 50), r(54, 44), r(54, 44))
 
         // Round panel: the settings list scrolls (stock-Echo style) with a
         // curved scrollbar on the right rim, so rows can stay tall enough
@@ -1488,7 +1608,7 @@ class MainActivity : Activity() {
         profileStatus = label("", r(17, 15)).apply { setTextColor(0xFFB4C1DF.toInt()); if (isRound) { maxWidth = 110; maxLines = 1; ellipsize = TextUtils.TruncateAt.END } }
         profile.addView(profileStatus)
         profileSwitchButton = profile.option("") {
-            overlay.visibility = View.GONE
+            setSettingsVisible(false)
             EchoMuseRuntime.switchProfile()
         }
         chatButton = row(getString(R.string.settings_row_chat), 134).option("") { showChatPicker() }.apply {
@@ -1522,14 +1642,14 @@ class MainActivity : Activity() {
         pairStatus = label("", r(17, 16)).apply { setTextColor(0xFFB4C1DF.toInt()); if (isRound) { maxLines = 1; ellipsize = TextUtils.TruncateAt.END } }
         pairing.addView(pairStatus, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
         pairing.option(getString(R.string.settings_action_repair)) {
-            overlay.visibility = View.GONE
+            setSettingsVisible(false)
             EchoMuseRuntime.openSetupStep(2)
         }
         val token = row(getString(R.string.settings_row_token), 414)
         tokenStatus = label("", r(17, 15)).apply { setTextColor(0xFFB4C1DF.toInt()); if (isRound) { maxWidth = 84; maxLines = 1; ellipsize = TextUtils.TruncateAt.END } }
         token.addView(tokenStatus)
         token.option(getString(R.string.settings_action_change)) {
-            overlay.visibility = View.GONE
+            setSettingsVisible(false)
             showTokenInputDialog()
         }
         val update = row(getString(R.string.settings_row_update), 470, stacked = true)
@@ -2178,6 +2298,9 @@ class MainActivity : Activity() {
             lastRenderedStage = stage
             applyImmersiveFullscreen()
             if (stage == ScreenStage.CALL) {
+                // Direct assignment: already inside renderState, and the
+                // dim level below is computed after this, so the call
+                // brightens in the same pass.
                 settingsOverlay.visibility = View.GONE
                 userScrolledUp = false
                 jumpLatestBtn.visibility = View.GONE
@@ -2185,17 +2308,22 @@ class MainActivity : Activity() {
                 lastLiveVideoH = 0
             }
         }
-        // Manual night mode always wins; ambient auto-dim is a milder level
-        // that only applies on standby and never toggles the manual state.
-        val manualDim = st.nightDimEnabled && stage != ScreenStage.CALL
-        val autoDim = !manualDim && autoDimEnabled && stage == ScreenStage.STANDBY
-        val applyLowBrightness = manualDim || autoDim
-        dimScrimView.visibility = if (manualDim) View.VISIBLE else View.GONE
-        val dimLevel = when {
-            manualDim -> 2
-            autoDim -> 1
-            else -> 0
-        }
+        // Manual night mode always wins (except in a call, and including
+        // over settings: it is explicit). Ambient auto-dim is milder,
+        // standby-only, exempt while settings are open so they stay
+        // readable, and suppressed during a daytime override. See
+        // LightDimPolicy.dimLevel.
+        val dimLevel = LightDimPolicy.dimLevel(
+            manualNight = st.nightDimEnabled,
+            isCall = stage == ScreenStage.CALL,
+            isStandby = stage == ScreenStage.STANDBY,
+            autoDim = autoDimEnabled,
+            settingsOpen = ::settingsOverlay.isInitialized &&
+                settingsOverlay.visibility == View.VISIBLE,
+            autoSuppressed = autoDimSuppressed(),
+        )
+        val applyLowBrightness = dimLevel > 0
+        dimScrimView.visibility = if (dimLevel == 2) View.VISIBLE else View.GONE
         if (lastAppliedDimLevel != dimLevel) {
             lastAppliedDimLevel = dimLevel
             val lp = window.attributes
@@ -2279,10 +2407,14 @@ class MainActivity : Activity() {
             micState.icon(if (muted) R.drawable.ic_muted else R.drawable.ic_mic, 25,
                 if (muted) 0xFFFF949A.toInt() else mint)
         }
-        if (standbyNightBtn.tag != st.nightDimEnabled) {
-            standbyNightBtn.tag = st.nightDimEnabled
-            standbyNightBtn.icon(if (st.nightDimEnabled) R.drawable.ic_sun else R.drawable.ic_moon, 26)
-            standbyNightBtn.contentDescription = if (st.nightDimEnabled) getString(R.string.cd_normal_brightness) else getString(R.string.cd_night_mode)
+        // Sun whenever effectively dimmed (manual night or auto-dim not
+        // under a daytime override): tapping it brightens. Moon when
+        // bright: tapping it is manual night.
+        val showSun = st.nightDimEnabled || (autoDimEnabled && !autoDimSuppressed())
+        if (standbyNightBtn.tag != showSun) {
+            standbyNightBtn.tag = showSun
+            standbyNightBtn.icon(if (showSun) R.drawable.ic_sun else R.drawable.ic_moon, 26)
+            standbyNightBtn.contentDescription = if (showSun) getString(R.string.cd_normal_brightness) else getString(R.string.cd_night_mode)
         }
         val work = st.workStatus?.takeIf { it.isActive(System.currentTimeMillis()) }
         val notice = when {

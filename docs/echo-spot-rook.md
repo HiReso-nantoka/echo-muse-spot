@@ -42,7 +42,18 @@ Each change is a separate commit so it can be cherry-picked independently:
 6. **Standby clock and ambient light** (`79e8da2`, `4c7ef3a`) — clock
    pinned to Asia/Tokyo regardless of device timezone; lux readout in
    settings and standby auto-dim in sustained darkness.
-7. **In-app updates** — settings row checks this repository's GitHub
+7. **Night / auto-dim fixes** (v0.2.4-beta.9) — TYPE_LIGHT is on-change,
+   so a constant 0 lx delivered one event and the 3s sustain never
+   completed: auto-dim now re-evaluates on a timer with the last smoothed
+   lux (and finishes smoothing toward the raw reading), engaging in
+   constant darkness and leaving in constant brightness. Settings are
+   exempt from auto-dim so they stay readable (explicit manual night
+   still dims them). The sun/moon button reflects the effective dim
+   state; tapping the sun brightens and suppresses auto-dim for
+   15 minutes (ending early once the room is bright again, or when the
+   moon/manual night is tapped), after which a still-dark room
+   auto-dims again. Calls remain exempt from both dim levels.
+8. **In-app updates** — settings row checks this repository's GitHub
    Releases, verifies SHA-256 and the signing certificate, then opens
    the system installer.
 
