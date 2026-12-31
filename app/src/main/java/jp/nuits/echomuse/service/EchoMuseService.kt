@@ -47,6 +47,7 @@ import jp.nuits.echomuse.R
 import jp.nuits.echomuse.audio.EarconPlayer
 import jp.nuits.echomuse.ui.MainActivity
 import jp.nuits.muse.audio.AndroidPcm24kTrack
+import kotlinx.coroutines.withTimeoutOrNull
 import jp.nuits.muse.audio.AndroidSoundPlayer
 import jp.nuits.muse.audio.PlaybackEchoGuard
 import jp.nuits.muse.audio.SoundPlayer
@@ -76,6 +77,7 @@ import jp.nuits.muse.protocol.RealtimeVoiceCall
 import jp.nuits.muse.protocol.SavedPairing
 import jp.nuits.muse.protocol.SavedPairingState
 import jp.nuits.muse.protocol.ServerHosts
+import jp.nuits.muse.protocol.sendChat
 import jp.nuits.muse.protocol.sendEndCall
 import jp.nuits.muse.rtc.RealtimeVideoCall
 import jp.nuits.muse.video.AndroidH264SurfaceDecoder
@@ -84,7 +86,10 @@ import jp.nuits.muse.wakeword.WakeWordDetector
 import jp.nuits.echomuse.customwake.StandardWakeDetector
 import jp.nuits.echomuse.customwake.WakeCommandException
 import jp.nuits.echomuse.customwake.WakeCommandParam
+import jp.nuits.echomuse.customwake.WakeDialogDraft
+import jp.nuits.echomuse.customwake.WakeDialogMode
 import jp.nuits.echomuse.customwake.WakeEngine
+import jp.nuits.echomuse.customwake.WakeEnrollmentRequest
 import jp.nuits.echomuse.customwake.WakeParamType
 import org.json.JSONArray
 import org.json.JSONObject
@@ -351,6 +356,8 @@ ${WakeEngine.defaultGuideSection(s(R.string.wake_default, "Hey Muse"))}
                     standardDetectorFactory = ::sdkStandardWakeDetector,
                     standardWakeLabel = { s(R.string.wake_default, "Hey Muse") },
                     onLibraryChanged = ::refreshFamilySettings,
+                    onDialogDraftChanged = { draft -> _state.update { it.copy(wakeDialogDraft = draft) } },
+                    onEnrollmentRequested = ::onWakeEnrollmentRequested,
                 )
                 wakeEngine = engine
                 val prefs = ctx.getSharedPreferences("wake", Context.MODE_PRIVATE)
@@ -636,10 +643,74 @@ ${WakeEngine.defaultGuideSection(s(R.string.wake_default, "Hey Muse"))}
                 ?.getInt("threshold", WakeTest.DEFAULT) ?: WakeTest.DEFAULT)
                 .coerceIn(WakeTest.MIN_THRESHOLD, WakeTest.MAX_THRESHOLD)
         synchronized(callLock) {
-            _state.update { it.copy(customWakeName = label, wakeThreshold = cutoff,
-                wakeWordEnabled = it.wakeWordEnabled || it.wakeDataError, wakeDataError = false) }
+            _state.update {
+                it.copy(
+                    customWakeName = label,
+                    customWakeSensitivityLevel = active?.sensitivityLevel,
+                    wakeThreshold = cutoff,
+                    wakeWordEnabled = it.wakeWordEnabled || it.wakeDataError,
+                    wakeDataError = false,
+                )
+            }
             wakeCalls.reset()
         }
+    }
+
+    private var enrollmentHangupJob: Job? = null
+
+    private fun onWakeEnrollmentRequested(request: WakeEnrollmentRequest) {
+        _state.update { it.copy(pendingWakeEnrollment = request) }
+        enrollmentHangupJob?.cancel()
+        val callGenToEnd = synchronized(callLock) { activeCallGen }
+        if (callGenToEnd == 0L) return
+        enrollmentHangupJob = scope.launch {
+            // Give Muse a brief window to finish speaking its closing sentence, then hang up cleanly.
+            var sawSpeaking = _state.value.callPhase == CallPhase.SPEAKING
+            val deadline = SystemClock.elapsedRealtime() + 9_500L
+            val minWait = SystemClock.elapsedRealtime() + 1_200L
+            while (isCallGenActive(callGenToEnd) && SystemClock.elapsedRealtime() < deadline) {
+                val phase = _state.value.callPhase
+                if (phase == CallPhase.SPEAKING) sawSpeaking = true
+                if (sawSpeaking && phase == CallPhase.LISTENING && SystemClock.elapsedRealtime() >= minWait) {
+                    delay(450L)
+                    break
+                }
+                delay(150L)
+            }
+            if (isCallGenActive(callGenToEnd)) {
+                hangupCall(expectedCall = callGenToEnd)
+            }
+        }
+    }
+
+    fun consumePendingWakeEnrollment(id: Long): WakeEnrollmentRequest? {
+        val consumed = wakeEngine?.consumePendingEnrollment(id)
+        _state.update {
+            if (it.pendingWakeEnrollment?.id == id) it.copy(pendingWakeEnrollment = null) else it
+        }
+        return consumed
+    }
+
+    fun startWakeSetupCall(mode: WakeDialogMode): Boolean {
+        val st = _state.value
+        if (!st.linkConnected || !st.isPaired || st.suspendedVmId != null || !st.hasMicPermission) {
+            return false
+        }
+        val engine = wakeEngine ?: return false
+        endWakeTuning()
+        val existingWake = if (mode == WakeDialogMode.ADD_MEMBER) {
+            engine.store.library.primaryProfile?.name.orEmpty()
+        } else {
+            ""
+        }
+        engine.clearPendingEnrollment()
+        _state.update { it.copy(pendingWakeEnrollment = null) }
+        engine.setDialogDraft(WakeDialogDraft(mode = mode, wakeName = existingWake))
+        val started = startVoiceCall(wakeSetupMode = mode)
+        if (!started) {
+            engine.clearDialogDraft()
+        }
+        return started
     }
 
     internal fun clearFamilyTest() {
@@ -861,7 +932,11 @@ ${WakeEngine.defaultGuideSection(s(R.string.wake_default, "Hey Muse"))}
         }
     }
 
-    fun startVoiceCall(threadId: String? = null, wakeGeneration: Long? = null): Boolean {
+    fun startVoiceCall(
+        threadId: String? = null,
+        wakeGeneration: Long? = null,
+        wakeSetupMode: WakeDialogMode? = null,
+    ): Boolean {
         if (threadId != null && threadId.isBlank()) return false
         if (_state.value.suspendedVmId != null) return false
         val nowElapsed = SystemClock.elapsedRealtime()
@@ -1114,7 +1189,7 @@ ${WakeEngine.defaultGuideSection(s(R.string.wake_default, "Hey Muse"))}
                 }
                 var admissionSent = false
 
-                val useVideoCall = _state.value.videoCallEnabled
+                val useVideoCall = wakeSetupMode == null && _state.value.videoCallEnabled
                 h264Decoder.resetSession()
 
                 suspend fun runOnSession(session: LinkSession) {
@@ -1125,6 +1200,30 @@ ${WakeEngine.defaultGuideSection(s(R.string.wake_default, "Hey Muse"))}
                     }
                     if (threadId == null && destination != null) {
                         check(chats?.vmId == session.vmId) { "Call aborted because chat destination Muse changed" }
+                    }
+                    if (wakeSetupMode != null) {
+                        val cue = when (wakeSetupMode) {
+                            WakeDialogMode.NEW ->
+                                "（Echo Show 5の画面から新しい呼び名設定を開始しました。一問一答ルールに従い、まず呼び名だけを確認してください。）"
+                            WakeDialogMode.ADD_MEMBER -> {
+                                val currentName = wakeEngine?.store?.library?.primaryProfile?.name.orEmpty()
+                                "（Echo Show 5の画面から「$currentName」への家族追加を開始しました。声を登録する人のお名前だけを確認してください。）"
+                            }
+                            WakeDialogMode.TROUBLESHOOT ->
+                                "（Echo Show 5の画面から呼び名の調整相談を開始しました。状況を聞いて対応してください。）"
+                        }
+                        scope.launch(Dispatchers.IO) {
+                            runCatching {
+                                withTimeoutOrNull(2_500L) {
+                                    (control?.session ?: session).sendChat(
+                                        message = cue,
+                                        sessionId = destination,
+                                        voice = false,
+                                        device = pairing.nodeId,
+                                    )
+                                }
+                            }
+                        }
                     }
                     val call: RealtimeCall = if (useVideoCall) {
                         RealtimeVideoCall(
@@ -1233,6 +1332,9 @@ ${WakeEngine.defaultGuideSection(s(R.string.wake_default, "Hey Muse"))}
                 } catch (_: Exception) {
                 }
                 if (endedAsActiveCall) {
+                    enrollmentHangupJob?.cancel()
+                    enrollmentHangupJob = null
+                    wakeEngine?.clearDialogDraft()
                     closeSoundPlayer()
                     soundEchoGuard.suppressFor(END_CHIME_MUTE_MS)
                     resetCallState(SystemClock.elapsedRealtime() + POST_HANGUP_GUARD_MS)

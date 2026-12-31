@@ -138,6 +138,8 @@ internal class AudioCaptureLoop(
                     var selectedEnrolling = false
                     var wasFeedingDetector = false
                     var wasTuning = false
+                    var lastContinuousHitMs = 0L
+                    var lastContinuousCutoff = 0
 
                     while (isActive && _state.value.hasMicPermission) {
                         val generation = wakeCalls.generation
@@ -205,13 +207,37 @@ internal class AudioCaptureLoop(
                             curState.effectiveStage == ScreenStage.STANDBY &&
                             !hwMuted
                         val shouldDetect = !curState.wakeTuning && canMonitorAudio
-                        val willFeed = shouldDetect || request != null || activeEnrollment != null
-                        val desiredModel = if (activeEnrollment != null) null
-                            else (engine.trialModel?.takeIf { request != null } ?: engine.store.library.active?.model)
+                        val continuousCutoff = if (
+                            !curState.wakeDataError &&
+                            curState.wakeTuning &&
+                            activeEnrollment == null &&
+                            request == null &&
+                            !hwMuted &&
+                            !callActive &&
+                            !soundSuppressed
+                        ) {
+                            engine.liveTestThreshold.get()
+                        } else {
+                            0
+                        }
+                        val willFeed = shouldDetect || request != null || activeEnrollment != null || continuousCutoff > 0
+                        val desiredModel = if (activeEnrollment != null) {
+                            null
+                        } else if (continuousCutoff > 0) {
+                            engine.trialModel ?: engine.store.library.primaryProfile?.model
+                        } else {
+                            engine.trialModel?.takeIf { request != null } ?: engine.store.library.active?.model
+                        }
                         val targetChanged = enrollment !== activeEnrollment ||
                             selectedModel !== desiredModel ||
                             selectedEnrolling != (activeEnrollment != null)
-                        val threshold = (request?.threshold ?: curState.wakeThreshold) / 100f
+                        val threshold = (
+                            when {
+                                request != null -> request.threshold
+                                continuousCutoff > 0 -> continuousCutoff
+                                else -> curState.wakeThreshold
+                            }
+                            ) / 100f
 
                         val action = if (willFeed && targetChanged) {
                             WakeResetAction.COLD
@@ -287,7 +313,24 @@ internal class AudioCaptureLoop(
                                 if (completed != null) {
                                     _state.update { it.finishWakeTest(test.request, completed) }
                                 }
+                            } else if (continuousCutoff > 0) {
+                                if (continuousCutoff != lastContinuousCutoff) {
+                                    detector.resetWindow(threshold)
+                                    lastContinuousCutoff = continuousCutoff
+                                }
+                                val hit = detector.feedCaptured(
+                                    captured.nativePcm,
+                                    captured.nativeSampleRate,
+                                    pcmBytes,
+                                    null,
+                                )
+                                if (hit && nowElapsed - lastContinuousHitMs >= 1400L) {
+                                    lastContinuousHitMs = nowElapsed
+                                    engine.reportLiveTestHit(detector.takePeakWindowMean())
+                                    detector.resetWindow(threshold)
+                                }
                             } else {
+                                lastContinuousCutoff = 0
                                 val hit = detector.feedCaptured(
                                     captured.nativePcm,
                                     captured.nativeSampleRate,

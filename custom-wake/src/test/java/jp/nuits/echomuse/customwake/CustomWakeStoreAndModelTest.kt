@@ -278,10 +278,12 @@ class CustomWakeStoreAndModelTest {
         assertEquals(ENROLL_NEGATIVE_STEPS * 96 * 4, Base64.getDecoder().decode(negOut.primaryClip).size)
     }
 
-    @Test fun wakeEngineCommandsListRenameAndSelectModelsCleanly() {
+    @Test fun wakeEngineScenarioCommandsDraftEnrollmentSensitivityAndRenameWorkCleanly() {
         val dir = createTempDirectory().toFile()
         val file = File(dir, "wake.json")
         var notifications = 0
+        val drafts = mutableListOf<WakeDialogDraft?>()
+        val enrollments = mutableListOf<WakeEnrollmentRequest>()
         val dummyStandard = object : StandardWakeDetector {
             override fun setSuppressed(suppressed: Boolean) {}
             override fun resetWithThreshold(cutoff: Float) {}
@@ -298,48 +300,89 @@ class CustomWakeStoreAndModelTest {
             loadAsset = { ByteArray(0) },
             standardDetectorFactory = { dummyStandard },
             onLibraryChanged = { notifications++ },
+            onDialogDraftChanged = { drafts.add(it) },
+            onEnrollmentRequested = { enrollments.add(it) },
         )
+
+        // 1. One-question-at-a-time set_draft -> start_enrollment
+        val draft1 = engine.executeCommand(
+            "wakeword.set_draft",
+            JSONObject().put("mode", "new").put("wake_name", "へいくろすけ"),
+        )
+        assertTrue(draft1.getBoolean("ok"))
+        assertEquals("へいくろすけ", engine.dialogDraft.value?.wakeName)
+        assertEquals("", engine.dialogDraft.value?.memberName)
+
+        engine.executeCommand(
+            "wakeword.set_draft",
+            JSONObject().put("member_name", "パパ"),
+        )
+        assertEquals("へいくろすけ", engine.dialogDraft.value?.wakeName)
+        assertEquals("パパ", engine.dialogDraft.value?.memberName)
+
+        val enrollAck = engine.executeCommand(
+            "wakeword.start_enrollment",
+            JSONObject().put("mode", "new"),
+        )
+        assertTrue(enrollAck.getBoolean("ok"))
+        assertEquals(1, enrollments.size)
+        assertEquals(WakeEnrollmentMode.NEW, enrollments.single().mode)
+        assertEquals("へいくろすけ", enrollments.single().wakeName)
+        assertEquals("パパ", enrollments.single().memberName)
+        assertNotNull(engine.consumePendingEnrollment(enrollments.single().id))
+        assertNull(engine.pendingEnrollment.value)
+
+        // 2. Configured custom profile: status, select, 5-level sensitivity, rename, remove_member
         val trainedModel = CustomWakeModel.parse(sampleV2ModelJson(80))
         engine.updateLibrary {
-            it.addModel("モデル01")
-                .update(1) { p -> p.addSpeaker().copy(model = trainedModel, threshold = 80) }
-                .addModel("モデル02")
+            it.addModel("うちの呼び名")
+                .update(1) { p ->
+                    p.addSpeaker("パパ")
+                        .addSpeaker("ママ")
+                        .copy(model = trainedModel, threshold = 80, recommendedThreshold = 80, sensitivityLevel = 3)
+                }
         }
 
-        val initialList = engine.executeCommand("wakeword.list", JSONObject())
-        assertEquals("Hey Muse", initialList.getString("active_name"))
-        assertEquals(2, initialList.getJSONArray("models").length())
+        val status = engine.executeCommand("wakeword.status", JSONObject())
+        assertEquals("standard", status.getString("active_mode"))
+        assertEquals("Hey Muse", status.getString("active_name"))
+        assertEquals(2, status.getJSONObject("custom").getJSONArray("members").length())
 
-        // Rename model 1 to へいくろすけ and member 1 to パパ
-        val renamedModel = engine.executeCommand(
+        val selected = engine.executeCommand("wakeword.select", JSONObject().put("mode", "custom"))
+        assertEquals("custom", selected.getString("active_mode"))
+        assertEquals("うちの呼び名", engine.state.value.activeCustomLabel)
+
+        val renamed = engine.executeCommand(
             "wakeword.rename",
-            JSONObject().put("model_number", 1).put("name", "へいくろすけ"),
+            JSONObject()
+                .put("wake_name", "へいくろすけ")
+                .put("member_name", "パパ")
+                .put("new_member_name", "お父さん"),
         )
-        assertEquals("へいくろすけ", renamedModel.getString("name"))
-
-        val renamedMember = engine.executeCommand(
-            "wakeword.rename",
-            JSONObject().put("model_number", 1).put("member_number", 1).put("name", "パパ"),
+        assertEquals("へいくろすけ", renamed.getString("active_name"))
+        assertEquals(
+            "お父さん",
+            renamed.getJSONObject("custom").getJSONArray("members").getJSONObject(0).getString("name"),
         )
-        assertEquals("パパ", renamedMember.getJSONArray("members").getJSONObject(0).getString("alias"))
 
-        // Select trained model 1
-        val selected = engine.executeCommand("wakeword.select", JSONObject().put("model_number", 1))
-        assertEquals(1, selected.getInt("active_model"))
-        assertEquals("へいくろすけ", selected.getString("active_name"))
-        assertEquals("へいくろすけ", engine.state.value.activeCustomLabel)
+        val sens = engine.executeCommand("wakeword.set_sensitivity", JSONObject().put("level", 4))
+        assertEquals(4, sens.getJSONObject("custom").getInt("sensitivity_level"))
+        assertEquals(WakeSensitivity.thresholdForLevel(80, 4), engine.store.library.active!!.threshold)
 
-        // Untrained model 2 cannot be selected
-        val untrainedErr = assertThrows(WakeCommandException::class.java) {
-            engine.executeCommand("wakeword.select", JSONObject().put("model_number", 2))
+        val invalidSens = assertThrows(WakeCommandException::class.java) {
+            engine.executeCommand("wakeword.set_sensitivity", JSONObject().put("level", 6))
         }
-        assertEquals("untrained", untrainedErr.code)
+        assertEquals("invalid_params", invalidSens.code)
 
-        // Selecting 0 returns to Hey Muse
-        val backToStd = engine.executeCommand("wakeword.select", JSONObject().put("model_number", 0))
-        assertTrue(backToStd.isNull("active_model"))
+        val removed = engine.executeCommand("wakeword.remove_member", JSONObject().put("member_name", "ママ"))
+        assertTrue(removed.getBoolean("needs_retrain"))
+        assertEquals(1, removed.getJSONObject("custom").getJSONArray("members").length())
+
+        val backToStd = engine.executeCommand("wakeword.select", JSONObject().put("mode", "standard"))
+        assertEquals("standard", backToStd.getString("active_mode"))
         assertEquals("Hey Muse", backToStd.getString("active_name"))
-        assertTrue(notifications >= 4)
+        assertTrue(notifications >= 5)
+        assertTrue(drafts.size >= 2)
 
         engine.close()
         file.delete()

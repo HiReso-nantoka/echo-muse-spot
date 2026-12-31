@@ -17,6 +17,37 @@ const val MAX_TALK_CLIPS = 6
 const val MIN_HOUSEHOLD_SOUNDS = 3
 const val MAX_NEGATIVE_CLIPS = 20
 
+/**
+ * 5-step user-facing sensitivity scale mapped deterministically around a model's
+ * cross-validated recommended threshold:
+ * 1 = strictest (fewest false triggers), 3 = standard (recommended), 5 = most responsive.
+ */
+object WakeSensitivity {
+    const val MIN_LEVEL = 1
+    const val MAX_LEVEL = 5
+    const val DEFAULT_LEVEL = 3
+
+    private val offsets = intArrayOf(+10, +5, 0, -6, -12)
+
+    fun thresholdForLevel(recommendedThreshold: Int, level: Int): Int {
+        val clampedLevel = level.coerceIn(MIN_LEVEL, MAX_LEVEL)
+        return (recommendedThreshold + offsets[clampedLevel - 1]).coerceIn(20, 98)
+    }
+
+    fun levelForThreshold(recommendedThreshold: Int, threshold: Int): Int {
+        var bestLevel = DEFAULT_LEVEL
+        var bestDiff = Int.MAX_VALUE
+        for (lv in MIN_LEVEL..MAX_LEVEL) {
+            val diff = kotlin.math.abs(thresholdForLevel(recommendedThreshold, lv) - threshold)
+            if (diff < bestDiff) {
+                bestDiff = diff
+                bestLevel = lv
+            }
+        }
+        return bestLevel
+    }
+}
+
 private fun JSONArray.strings() = List(length()) { getString(it) }
 
 private fun numbered(number: Int, name: String) = "#${number.toString().padStart(2, '0')} · $name"
@@ -127,8 +158,33 @@ data class WakeProfile(
     val similarPhrases: List<String> = emptyList(),
     val model: CustomWakeModel? = null,
     val threshold: Int = 85,
+    val recommendedThreshold: Int = threshold,
+    val sensitivityLevel: Int = WakeSensitivity.DEFAULT_LEVEL,
 ) {
     fun speaker(memberNumber: Int): Speaker = speakers.first { it.number == memberNumber }
+
+    fun speakerByLabelOrNull(query: String): Speaker? {
+        val key = query.trim()
+        if (key.isEmpty()) return null
+        return speakers.firstOrNull { it.alias.equals(key, ignoreCase = true) }
+    }
+
+    fun withSensitivityLevel(level: Int): WakeProfile {
+        val lv = level.coerceIn(WakeSensitivity.MIN_LEVEL, WakeSensitivity.MAX_LEVEL)
+        val cutoff = WakeSensitivity.thresholdForLevel(recommendedThreshold, lv)
+        return copy(
+            sensitivityLevel = lv,
+            threshold = cutoff,
+            model = model?.let { m ->
+                CustomWakeModel(
+                    threshold = cutoff,
+                    center = m.center,
+                    scale = m.scale,
+                    heads = m.heads,
+                )
+            },
+        )
+    }
 
     fun addSpeaker(alias: String = ""): WakeProfile = copy(
         nextMember = nextMember + 1,
@@ -171,6 +227,8 @@ data class WakeProfile(
         .put("similarPhrases", JSONArray(similarPhrases))
         .put("model", model?.toJson())
         .put("threshold", threshold)
+        .put("recommendedThreshold", recommendedThreshold)
+        .put("sensitivityLevel", sensitivityLevel)
 
     companion object {
         fun parse(json: JSONObject): WakeProfile {
@@ -178,6 +236,17 @@ data class WakeProfile(
             require(name.isNotBlank())
             val rows = json.getJSONArray("speakers")
             val modelJson = if (json.isNull("model")) null else json.optJSONObject("model")
+            val threshold = json.getInt("threshold")
+            val recommended = if (json.has("recommendedThreshold") && !json.isNull("recommendedThreshold")) {
+                json.getInt("recommendedThreshold")
+            } else {
+                threshold
+            }
+            val level = if (json.has("sensitivityLevel") && !json.isNull("sensitivityLevel")) {
+                json.getInt("sensitivityLevel").coerceIn(WakeSensitivity.MIN_LEVEL, WakeSensitivity.MAX_LEVEL)
+            } else {
+                WakeSensitivity.levelForThreshold(recommended, threshold)
+            }
             return WakeProfile(
                 number = json.getInt("modelNumber"),
                 name = name,
@@ -185,7 +254,9 @@ data class WakeProfile(
                 speakers = List(rows.length()) { i -> Speaker.parse(rows.getJSONObject(i)) },
                 similarPhrases = json.getJSONArray("similarPhrases").strings(),
                 model = modelJson?.let(CustomWakeModel::parse),
-                threshold = json.getInt("threshold"),
+                threshold = threshold,
+                recommendedThreshold = recommended,
+                sensitivityLevel = level,
             )
         }
     }
@@ -200,6 +271,9 @@ data class WakeLibrary(
     fun profile(number: Int): WakeProfile = profiles.first { it.number == number }
     fun profileOrNull(number: Int): WakeProfile? = profiles.firstOrNull { it.number == number }
     val active: WakeProfile? get() = activeNumber?.let(::profile)
+    val primaryProfile: WakeProfile? get() = active ?: profiles.firstOrNull()
+
+    fun clearCustomProfiles(): WakeLibrary = copy(profiles = emptyList(), activeNumber = null)
 
     fun modelLabel(number: Int, standard: String, name: String = profile(number).name): String =
         if (name == standard || profiles.any { it.number != number && it.name == name }) {
@@ -242,10 +316,16 @@ data class WakeLibrary(
     fun renameMember(modelNumber: Int, memberNumber: Int, newAlias: String): WakeLibrary =
         update(modelNumber) { it.renameSpeaker(memberNumber, newAlias) }
 
-    fun applyCandidate(candidate: TrainedCandidate, cutoff: Int): WakeLibrary {
+    fun applyCandidate(
+        candidate: TrainedCandidate,
+        cutoff: Int,
+        sensitivityLevel: Int = WakeSensitivity.levelForThreshold(candidate.evaluation.recommendedThreshold, cutoff),
+    ): WakeLibrary {
         require(cutoff in 5..99)
         val checkedName = candidate.name.checkedWakeLabel()
         require(checkedName.isNotBlank())
+        val rec = candidate.evaluation.recommendedThreshold.coerceIn(5, 99)
+        val lv = sensitivityLevel.coerceIn(WakeSensitivity.MIN_LEVEL, WakeSensitivity.MAX_LEVEL)
         return update(candidate.modelNumber) { profile ->
             profile.copy(
                 name = checkedName,
@@ -260,6 +340,8 @@ data class WakeLibrary(
                     heads = candidate.model.heads,
                 ),
                 threshold = cutoff,
+                recommendedThreshold = rec,
+                sensitivityLevel = lv,
             )
         }.select(candidate.modelNumber)
     }
