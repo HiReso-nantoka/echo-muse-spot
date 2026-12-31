@@ -10,14 +10,13 @@ This project is about the joy of building something yourself and making it your 
 
 This repository is for developing the Android app. The website (echo-muse.dev) and the Dev Notes articles are managed in a separate repository.
 
-The Muse Gadget protocol (BLE Community Pairing v5, the `Noise_XX_25519_AESGCM_SHA256` multiplexed transport, Device API, real-time voice/video calls, official avatar sync, `sound.play` MP3 playback, and the MediaCodec H.264 decoder) and the "Hey Muse" wake-word engine (`libmuse_opus.so` / `libmuse_wakeword.so`, bundled for both the `arm64-v8a` and `armeabi-v7a` ABIs) come from the `media-rtc` and `wakeword` modules of [`muse-gadget-android`](https://github.com/nuitsjp/muse-gadget-android), consumed via JitPack.
+The Muse Gadget protocol (BLE Community Pairing v5, the `Noise_XX_25519_AESGCM_SHA256` multiplexed transport, Device API, real-time voice/video calls, official avatar sync, `sound.play` MP3 playback, and the MediaCodec H.264 decoder) and the "Hey Muse" wake-word engine (`libmuse_opus.so` / `libmuse_wakeword.so`, bundled for both the `arm64-v8a` and `armeabi-v7a` ABIs) come from the `media-rtc` and `wakeword` modules of [`muse-gadget-android`](https://github.com/nuitsjp/muse-gadget-android), consumed via JitPack. On-device custom wake-word enrollment, C++17 ARM NEON 4-head ensemble training (`libcustom_wake_trainer.so` prebuilt for `armeabi-v7a` and `arm64-v8a`), streaming inference, and the 5.5-inch smart display wake-word UI come from [`echo-muse-custom-wake`](https://github.com/nuitsjp/echo-muse-custom-wake), also consumed via JitPack.
 
 | Path | Role |
 | --- | --- |
 | `app/src/main/java/jp/nuits/echomuse/audio/` | Synthesized 24 kHz PCM chimes (`EarconPlayer`: wake detected, connected, ended) |
-| `app/src/main/java/jp/nuits/echomuse/service/` | Resident ForegroundService (`EchoMuseService`), continuous 24 kHz input via the SDK’s `AndroidMic24kCapture` in `AudioCaptureLoop`, voice and video events in `CallCoordinator`, end-of-call retries in `PendingEndCalls`, cached targets and prewarmed sessions in `LinkCoordinator`, chat settings in `ChatController`, and `DeviceCommandHandler` for command integration for volume, brightness, media playback, display cards, device status (`echomuse.health`), chat destinations (`chat.*`), and `sound.play`; `CommandPermissions`; `MediaControls`; and `AdminCommandReceiver` for control over ADB (protected by `android.permission.DUMP`) |
-| `app/src/main/java/jp/nuits/echomuse/ui/` | UI for the Echo Show 5's 960×480 landscape touchscreen (signal frame around all four edges plus a two-column layout, burn-in prevention motion, and night dimming mode) |
-| `custom-wake/` | Standalone Android library module (`:custom-wake`) providing 100% on-device custom wake-word enrollment (hands-free guided near/far/everyday-speech capture + in-memory multi-condition waveform augmentation), C++17 ARM NEON 3-model ensemble training (`libcustom_wake_trainer.so` prebuilt for `armeabi-v7a` and `arm64-v8a`, no NDK needed for app builds) against speech and household noise (`negatives.bin`), streaming inference, voice rename/switch commands (`wakeword.*`), and a responsive drop-in settings UI |
+| `app/src/main/java/jp/nuits/echomuse/service/` | Resident ForegroundService (`EchoMuseService`), continuous 24 kHz input via the SDK’s `AndroidMic24kCapture` in `AudioCaptureLoop`, voice and video events in `CallCoordinator`, end-of-call retries in `PendingEndCalls`, cached targets and prewarmed sessions in `LinkCoordinator`, chat settings in `ChatController`, and `DeviceCommandHandler` for command integration for volume, brightness, media playback, display cards, device status (`echomuse.health`), chat destinations (`chat.*`), custom wake-word commands (`wakeword.*`), and `sound.play`; `CommandPermissions`; `MediaControls`; and `AdminCommandReceiver` for control over ADB (protected by `android.permission.DUMP`) |
+| `app/src/main/java/jp/nuits/echomuse/ui/` | UI for the Echo Show 5's 960×480 landscape touchscreen (signal frame around all four edges plus a two-column layout, burn-in prevention motion, night dimming mode, and integration with `echo-muse-custom-wake`'s `CustomWakeView` / `WakeDialogView`) |
 | `scripts/set-sdk-token.ps1` | Helper script that registers an SDK token (`mgst_...`) and opens BLE pairing from a PC over ADB |
 | `scripts/gpio-privacy-button.kl` | Key layout definition (`/system/usr/keylayout/gpio-privacy-button.kl`) that maps the microphone mute button on top of the device (`gpio-privacy-button` / `key 116`) to `WAKEUP`, preventing `Generic.kl` from assigning it to `POWER` (screen off and lock) |
 
@@ -57,11 +56,11 @@ Set-Content -LiteralPath C:\echo-muse\local.properties -Value 'sdk.dir=C:\\andro
 
 ### 2. Test, build, and install on the device
 
-Run the unit tests and lint, and build the APK. The first build needs internet access. The `:custom-wake:prepareWakeAssets` task fetches the two openWakeWord ONNX feature-extraction models, verifies their SHA-256 digests in `custom-wake/build.gradle.kts`, and bundles them with the library. Subsequent builds reuse the files in `.gradle/wake-assets`. Check the [third-party notices](THIRD_PARTY_NOTICES.md#7-custom-wake-word-assets) before redistributing a build.
+Run the unit tests and lint, and build the APK. The first build needs internet access. The `:app:prepareWakeAssets` task fetches the two openWakeWord ONNX feature-extraction models, verifies their SHA-256 digests in `app/build.gradle.kts`, and bundles them into the app APK (the [`echo-muse-custom-wake`](https://github.com/nuitsjp/echo-muse-custom-wake) JitPack AAR does not bundle those `.onnx` files). Subsequent builds reuse the files in `.gradle/wake-assets`. Check the [third-party notices](THIRD_PARTY_NOTICES.md#8-custom-wake-word-assets) before redistributing a build.
 
 ```powershell
 cd C:\echo-muse
-.\gradlew.bat :custom-wake:testDebugUnitTest :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
+.\gradlew.bat :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
 ```
 
 With the Echo Show 5 connected via USB debugging, install the debug APK with microphone and location permissions granted (`-g`). Then allow `SYSTEM_ALERT_WINDOW`, which the app needs to come to the foreground automatically after a reboot or when it hears the wake word, and launch the app. This example uses `C:\echo-unlock\platform-tools\adb.exe`.
@@ -113,19 +112,21 @@ If "Saved pairing data cannot be read" appears after an update, tap "Start re-pa
 
 ## Use a custom wake word
 
-“Hey Muse” is the default. In **Settings → Wake word**, tap the current name next to **Wake by voice**. You can keep a separate model for each family wake word and use one at a time. Everything from enrollment to training runs directly on the device—no PC, local HTTP server, or external cloud service is needed. See the [Japanese guide](docs/custom-wake-word.md) for recording tips and data handling.
+“Hey Muse” is the default. In **Settings → Wake word**, tap the current name next to **Wake by voice**. You can register one custom wake phrase for your family and switch freely between it and **Hey Muse**. Everything from voice-guided setup to neural ensemble training and live sensitivity testing runs directly on the Echo Show 5—no PC, keyboard input, local HTTP server, or external training service is needed. See the [Japanese guide](docs/custom-wake-word.md) for recording tips and data handling.
 
-1. Tap **Add model** to create “Model 01”, “Model 02”, and so on. Select an existing model to resume registration. Editing a model leaves the current wake word in use. You can tap **Rename** on screen—or ask Muse by voice during a call—to rename models and member aliases.
-2. Tap **Add member** for each person and start **Guided recording (10 clips · ~1 min)**. After pressing Start, countdowns and audio chimes guide you hands-free through 5 close-range wake-word clips, a 5-second step-back countdown (1.5–2.5 m), 3 far-field wake-word clips, and 2 four-second clips of everyday non-wake-word speech. Raw audio is held only in memory to extract multi-condition ONNX features (room reverb, far-field attenuation, and speaking-rate variations) and zeroed immediately without touching disk.
-3. Under **Shared sounds**, record 3–20 four-second clips of household sounds without any wake words. Every model reuses these clips. Optionally record up to 20 four-second clips under **Similar phrases** for words that trigger just this model by mistake.
-4. Tap **Train on device**. The device runs 4-fold cross-validation and trains a 3-model bottleneck ensemble against bundled speech and household noise features (`negatives.bin`), shared sounds, everyday talk clips, and synthetic temporal negatives in about 20–40 seconds.
-5. On the verification screen, tap **Test wake word** and say the recorded phrase. Then tap **Test false triggers** and try a different phrase or a household sound. **Apply** becomes available when the wake word is detected and the other sound is ignored at the same threshold. **Discard** keeps the previous values.
+1. Tap **Talk with Muse to create** (or tell Muse during any call that you want to set up a custom wake phrase). Muse speaks a short one-question-at-a-time wizard to confirm your chosen wake phrase and the first speaker's name, updating the Echo Show 5 screen live as each item is confirmed.
+2. Once confirmed, the call ends automatically and hands-free local enrollment begins (if Muse is disconnected, enrollment starts directly on the device):
+   - **Room ambient sound (first time only, 3 × 4 s)**: wait quietly while the device captures background room noise.
+   - **Close-range voice (5 clips)**: say your wake phrase once per prompt in front of the screen.
+   - **Far-field voice (3 clips)**: after a 5-second step-back countdown (1.5–2.5 m), say your wake phrase 3 times.
+   - **Everyday speech (2 × 4 s)**: speak normal everyday words that are not your wake phrase.
+   Raw audio is kept only in memory while extracting multi-condition ONNX features (room reverb, far-field attenuation, speaking-rate variations) and zeroed immediately without touching disk.
+3. Tap **Finish setup with this voice (~30 s)** (or **Add another person** to record more family members first). The device runs multi-core C++17 ARM NEON 4-head ensemble training against bundled speech and household noise features (`negatives.bin`), your room ambient clips, everyday speech clips, and synthetic temporal negatives.
+4. On the **Test & adjust response** screen, speak your wake phrase and everyday words freely (no call is started) and adjust the **5-step sensitivity** slider if needed, then tap **Start using this**.
 
-To switch, choose a trained model or **Hey Muse** and tap **Use selected** (or ask Muse during a call via `wakeword.select`). Each model keeps its own sensitivity. **Delete model** removes the selected model, its members and similar phrases after confirmation. Deleting the active model switches back to **Hey Muse**.
+You can switch between **Hey Muse** and your custom phrase from the wake-word top screen or by asking Muse (`wakeword.select`). From **Edit / Delete**, you can edit names with Muse, remove individual family members, recreate the wake phrase, or delete all custom wake-word data. During regular calls, Muse can also adjust sensitivity (`wakeword.set_sensitivity`), add a family member or record a false-trigger phrase (`wakeword.start_enrollment`), rename the phrase or speakers (`wakeword.rename`), remove a speaker (`wakeword.remove_member`), or inspect current status (`wakeword.status`).
 
-Shared sounds remain available even after you delete all models. You can manage them under **Shared sounds** with **Hey Muse** selected. Changes take effect for each model the next time you train and apply it.
-
-If the saved data cannot be read, voice activation pauses. Tap **Cannot load wake words** in Settings. Cancel to keep the data. Confirming **Reset wake words** permanently deletes all custom models, member samples, similar phrases and shared sounds, then resumes listening for **Hey Muse**. A wake word can also trigger for unregistered voices and should never be used to verify identity.
+If saved wake-word data cannot be read, voice activation pauses. Tap **Cannot load wake words** in Settings. Cancel to keep the data, or confirm **Reset wake words** to delete all custom data and resume listening for **Hey Muse**. A wake word can also trigger for unregistered voices and should never be used to verify identity.
 
 ## Calling in a specific side chat
 
