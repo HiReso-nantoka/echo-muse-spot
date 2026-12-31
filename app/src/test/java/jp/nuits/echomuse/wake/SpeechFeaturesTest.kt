@@ -13,11 +13,11 @@ class SpeechFeaturesTest {
     @Test fun isolatedNoiseAtTheEndCannotReplaceTheUtterance() = runBlocking {
         hostFeatures().use { pipeline ->
             fun record(voice: Boolean, click: Boolean): Enrollment {
-                val pcm = ShortArray(1920 * 38)
+                val pcm = ShortArray(1920 * ENROLL_STEPS)
                 if (voice) for (i in 4 * 1920 until 10 * 1920) {
                     pcm[i] = (5000 * sin(i * .071) + 4000 * sin(i * .040)).toInt().toShort()
                 }
-                if (click) for (i in 36 * 1920 until 36 * 1920 + 600) {
+                if (click) for (i in (ENROLL_STEPS - 2) * 1920 until (ENROLL_STEPS - 2) * 1920 + 600) {
                     pcm[i] = (5000 * sin(i * .3)).toInt().toShort()
                 }
                 val request = Enrollment(false)
@@ -64,7 +64,7 @@ class SpeechFeaturesTest {
             repeat(2) {
                 val request = Enrollment(false) { starts++ }
                 audio.select(null, 0.22f, enrolling = true)
-                repeat(76) { i ->
+                repeat(ENROLL_STEPS * 2) { i ->
                     assertFalse(audio.feed24k(if (i in 12..46) frame else quiet, frame.size, request))
                 }
                 assertTrue(request.result.isCompleted && !request.result.isCancelled)
@@ -90,5 +90,25 @@ class SpeechFeaturesTest {
             return power
         }
         assertTrue(power(1000.0) > power(10000.0) * 1000)
+    }
+
+    @Test fun direct16kPcmMatchesChunkedFeed16k() {
+        val audio16k = ShortArray(16_000 * 2) { (7000 * sin(0.17 * it)).toInt().toShort() }
+        val bytes16k = java.nio.ByteBuffer.allocate(audio16k.size * 2)
+            .order(java.nio.ByteOrder.LITTLE_ENDIAN).apply { asShortBuffer().put(audio16k) }.array()
+        hostFeatures().use { pipeline ->
+            val direct = mutableListOf<FloatArray>()
+            pipeline.feed16k(audio16k, audio16k.size) { v, _ -> direct.add(v) }
+            assertEquals(25, direct.size)
+            pipeline.reset()
+            var count = 0
+            for (pos in bytes16k.indices step 1280) {
+                val chunk = bytes16k.copyOfRange(pos, pos + 1280)
+                pipeline.feedPcm(chunk, 16_000, ByteArray(0)) { v, _ ->
+                    assertArrayEquals(direct[count++], v, 0.00001f)
+                }
+            }
+            assertEquals(25, count)
+        }
     }
 }

@@ -66,6 +66,9 @@ internal class Downsample24k {
 internal class SpeechFeatures(load: (String) -> ByteArray) : Closeable {
     private val env = OrtEnvironment.getEnvironment()
     private val resampler = Downsample24k()
+    private val directBlock = FloatArray(1280)
+    private var directCount = 0
+    private var pcmShorts = ShortArray(2048)
     private val pcm = FloatArray(480 + 1280)
     private val mel = FloatArray(76 * 32) { 1f }
     private val spectrum: Network
@@ -107,24 +110,46 @@ internal class SpeechFeatures(load: (String) -> ByteArray) : Closeable {
 
     fun reset() {
         resampler.reset()
+        directCount = 0
         pcm.fill(0f)
         mel.fill(1f)
     }
 
+    private fun processBlock(block: FloatArray, emit: (FloatArray, Float) -> Unit) {
+        pcm.copyInto(pcm, 0, block.size)
+        block.copyInto(pcm, 480)
+        val bins = spectrum.run(pcm)
+        val count = bins.remaining()
+        mel.copyInto(mel, 0, count)
+        for (i in mel.size - count until mel.size) mel[i] = bins.get() / 10f + 2f
+        val values = FloatArray(CHANNELS)
+        embedding.run(mel).get(values)
+        var power = 0f
+        for (sample in block) power += sample * sample
+        emit(values, power / block.size)
+    }
+
     fun feed(samples: ShortArray, frames: Int, emit: (FloatArray, Float) -> Unit) {
-        resampler.feed(samples, frames) { block ->
-            pcm.copyInto(pcm, 0, block.size)
-            block.copyInto(pcm, 480)
-            val bins = spectrum.run(pcm)
-            val count = bins.remaining()
-            mel.copyInto(mel, 0, count)
-            for (i in mel.size - count until mel.size) mel[i] = bins.get() / 10f + 2f
-            val values = FloatArray(CHANNELS)
-            embedding.run(mel).get(values)
-            var power = 0f
-            for (sample in block) power += sample * sample
-            emit(values, power / block.size)
+        resampler.feed(samples, frames) { block -> processBlock(block, emit) }
+    }
+
+    fun feed16k(samples: ShortArray, frames: Int, emit: (FloatArray, Float) -> Unit) {
+        for (i in 0 until frames) {
+            directBlock[directCount++] = samples[i].toFloat()
+            if (directCount == directBlock.size) {
+                directCount = 0
+                processBlock(directBlock, emit)
+            }
         }
+    }
+
+    fun feedPcm(nativePcm: ByteArray, nativeSampleRate: Int, pcm24k: ByteArray, emit: (FloatArray, Float) -> Unit) {
+        val bytes = if (nativeSampleRate == 16_000) nativePcm else pcm24k
+        val samples = bytes.size / 2
+        if (pcmShorts.size < samples) pcmShorts = ShortArray(samples)
+        ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(pcmShorts, 0, samples)
+        if (nativeSampleRate == 16_000) feed16k(pcmShorts, samples, emit)
+        else feed(pcmShorts, samples, emit)
     }
 
     override fun close() {

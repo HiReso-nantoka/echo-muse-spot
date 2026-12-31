@@ -5,7 +5,7 @@ plugins {
     id("com.android.application")
 }
 
-val museGadgetSdkVersion = "v0.4.0"
+val museGadgetSdkVersion = "v0.5.0"
 val ortVersion = "1.24.3"
 
 // Fetch immutable inputs at build time. Nothing is fetched by the device or the training page.

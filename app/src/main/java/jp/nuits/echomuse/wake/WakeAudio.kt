@@ -1,5 +1,6 @@
 package jp.nuits.echomuse.wake
 
+import android.os.SystemClock
 import jp.nuits.muse.wakeword.WakeWordDetector
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeout
@@ -12,7 +13,7 @@ internal class FamilyWake(val store: WakeStore, val load: (String) -> ByteArray)
     @Volatile var trial: FamilyModel? = null
 
     suspend fun record(negative: Boolean, onStart: () -> Unit): String {
-        val request = Enrollment(negative, onStart)
+        val request = Enrollment(negative, startedAtElapsedMs = SystemClock.elapsedRealtime(), onStart = onStart)
         check(recording.compareAndSet(null, request))
         try {
             return withTimeout(10_000) { request.result.await() }
@@ -22,12 +23,18 @@ internal class FamilyWake(val store: WakeStore, val load: (String) -> ByteArray)
     }
 }
 
-internal const val CALL_STEPS = 38
+internal const val TEST_STEPS = 38
+internal const val ENROLL_STEPS = 50
+internal const val ENROLL_SETTLE_MS = 220L
 
 /** Single-use recording. Only features leave the audio thread. */
-internal class Enrollment(private val negative: Boolean, private val onStart: () -> Unit = {}) {
+internal class Enrollment(
+    private val negative: Boolean,
+    val startedAtElapsedMs: Long = 0L,
+    private val onStart: () -> Unit = {},
+) {
     val result = CompletableDeferred<String>()
-    private val power = FloatArray(if (negative) 50 else CALL_STEPS)
+    private val power = FloatArray(if (negative) 50 else ENROLL_STEPS)
     private val features = FloatArray(power.size * CHANNELS)
     private var size = 0
 
@@ -51,28 +58,41 @@ internal class Enrollment(private val negative: Boolean, private val onStart: ()
         result.complete(features.copyOfRange((end - STEPS - 2) * CHANNELS, end * CHANNELS).packed())
     }
 
-    // An impact can straddle a block boundary. Require three active blocks
-    // close together before letting a new group extend the speech endpoint.
+    private data class Group(val start: Int, val end: Int, val peak: Float)
+
+    // Require three active blocks per speech group so a transient click straddling
+    // a block boundary never replaces the utterance. Allow lower SNR (+3.4 dB) and
+    // brief voiceless-consonant dips for far-field speech, and ignore minor rustles
+    // (<20% of the main speech peak) while still rejecting two distinct utterances.
     private fun speechEnd(): Int? {
         val sorted = power.sortedArray()
-        val gate = maxOf(400f, sorted[size / 10] * 4, sorted[size - 3] * 0.012f)
+        val gate = maxOf(180f, sorted[size / 5] * 2.2f, sorted[size - 3] * 0.008f)
+        val groups = mutableListOf<Group>()
         var last = -1
         var start = 0
         var count = 0
-        var end: Int? = null
+        var peak = 0f
         for (i in power.indices) {
             if (power[i] <= gate) continue
-            if (last == -1 || i - last > 3) {
+            if (last == -1 || i - last > 4) {
+                if (count >= 3) groups += Group(start, last, peak)
                 count = 0
                 start = i
+                peak = 0f
             }
             last = i
-            if (++count < 3) continue
-            // Allow a pause of up to 640 ms between words, e.g. ねえ、ひまり.
-            if (end != null && start - end - 1 > 8) return null
-            end = i
+            count++
+            if (power[i] > peak) peak = power[i]
         }
-        return end
+        if (count >= 3) groups += Group(start, last, peak)
+        if (groups.isEmpty()) return null
+        val strongest = groups.maxOf { it.peak }
+        val speech = groups.filter { it.peak >= strongest * 0.20f }
+        for (k in 1 until speech.size) {
+            // Allow a pause of up to 640 ms between words, e.g. ねえ、ひまり.
+            if (speech[k].start - speech[k - 1].end - 1 > 8) return null
+        }
+        return speech.last().end
     }
 }
 
@@ -84,6 +104,12 @@ internal class FamilyScorer(private val model: FamilyModel) {
         private set
     var score = 0f
         private set
+
+    fun resetWindow() {
+        previous = 0f
+        peak = 0f
+        score = 0f
+    }
 
     fun append(vector: FloatArray): Float {
         projected.copyInto(projected, 0, PROJ_DIM)
@@ -104,6 +130,13 @@ internal class WakeAudio(private val family: FamilyWake) : Closeable {
     private var extractor: SpeechFeatures? = null
     private var scorer: FamilyScorer? = null
     private var threshold = 0f
+    private var suppressed = false
+
+    fun setSuppressed(suppressed: Boolean) {
+        this.suppressed = suppressed
+        standard?.setSuppressed(suppressed)
+        if (suppressed) scorer?.resetWindow()
+    }
 
     fun select(model: FamilyModel?, cutoff: Float, enrolling: Boolean) {
         threshold = cutoff
@@ -117,8 +150,21 @@ internal class WakeAudio(private val family: FamilyWake) : Closeable {
             extractor?.close()
             extractor = null
             if (standard == null) standard = WakeWordDetector()
+            standard!!.setSuppressed(suppressed)
             standard!!.resetWithThreshold(cutoff)
         }
+    }
+
+    fun resetWindow(cutoff: Float) {
+        threshold = cutoff
+        standard?.resetWindow(cutoff)
+        scorer?.resetWindow()
+    }
+
+    fun reset() {
+        standard?.reset()
+        extractor?.reset()
+        scorer?.resetWindow()
     }
 
     fun feed24k(pcm: ShortArray, size: Int, enrollment: Enrollment?): Boolean {
@@ -126,7 +172,26 @@ internal class WakeAudio(private val family: FamilyWake) : Closeable {
         var hit = false
         pipeline.feed(pcm, size) { features, energy ->
             if (enrollment != null) enrollment.append(features, energy)
-            else if (scorer!!.append(features) > threshold) hit = true
+            else if (!suppressed && scorer!!.append(features) > threshold) hit = true
+        }
+        return hit
+    }
+
+    fun feedCaptured(
+        nativePcm: ByteArray,
+        nativeSampleRate: Int,
+        pcm24k: ByteArray,
+        enrollment: Enrollment?,
+        enrollReady: Boolean = true,
+    ): Boolean {
+        val pipeline = extractor ?: return standard!!.feedPcm(nativePcm, sampleRateHz = nativeSampleRate)
+        var hit = false
+        pipeline.feedPcm(nativePcm, nativeSampleRate, pcm24k) { features, energy ->
+            if (enrollment != null) {
+                if (enrollReady) enrollment.append(features, energy)
+            } else if (!suppressed && scorer!!.append(features) > threshold) {
+                hit = true
+            }
         }
         return hit
     }

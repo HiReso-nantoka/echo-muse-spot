@@ -55,7 +55,7 @@ internal class FamilyWakePanel(context: Context, private val scope: CoroutineSco
     private var operation: Job? = null
     private var dialog: AlertDialog? = null
     private var back: () -> Unit = ::exit
-    private var testUpdate: ((WakeTest?) -> Unit)? = null
+    private var testUpdate: ((WakeTest?, Boolean) -> Unit)? = null
 
     init {
         visibility = GONE
@@ -122,7 +122,7 @@ internal class FamilyWakePanel(context: Context, private val scope: CoroutineSco
         if (adjust && editingNumber != null) test(null) else list()
     }
 
-    fun render(request: WakeTest?) { testUpdate?.invoke(request) }
+    fun render(request: WakeTest?, settling: Boolean = false) { testUpdate?.invoke(request, settling) }
     fun goBack() = back()
 
     fun exit() {
@@ -351,7 +351,7 @@ internal class FamilyWakePanel(context: Context, private val scope: CoroutineSco
         }.apply { enable(clips.isNotEmpty()) }
         val done = clips.size >= goal && clips.isNotEmpty()
         button(text(R.string.wake_finish), 682, 387, 238, done, ::list)
-        val record = button(text(R.string.wake_record, if (member) 3 else 4), 302, 387, 360, !done) {
+        val record = button(text(R.string.wake_record, 4), 302, 387, 360, !done) {
             // The first view is Back. Keep it usable to cancel a recording.
             for (i in 1 until childCount) getChildAt(i).takeIf { it.isClickable }?.enable(false)
             status.setText(R.string.wake_preparing)
@@ -488,7 +488,7 @@ internal class FamilyWakePanel(context: Context, private val scope: CoroutineSco
             if (candidate != null) save({ it.applyCandidate(candidate, cutoff) }, ::exit)
             else saveProfile({ it.copy(threshold = cutoff) }, ::exit)
         }
-        testUpdate = { trial ->
+        testUpdate = { trial, settling ->
             val cutoff = checks.threshold
             checks.record(trial)
             val busy = trial?.running == true
@@ -496,6 +496,7 @@ internal class FamilyWakePanel(context: Context, private val scope: CoroutineSco
                 val running = busy && trial?.kind == kind
                 val ok = result?.passed == true
                 view.setText(when {
+                    running && settling -> R.string.tune_preparing
                     running -> R.string.tune_testing
                     result == null -> R.string.wake_untested
                     result.failed -> R.string.wake_interrupted
@@ -512,6 +513,7 @@ internal class FamilyWakePanel(context: Context, private val scope: CoroutineSco
             status(callStatus, WakeTest.Kind.CALL, checks.call)
             status(otherStatus, WakeTest.Kind.OTHER, checks.other)
             info.setText(when {
+                busy && settling -> R.string.tune_preparing_hint
                 busy && trial?.kind == WakeTest.Kind.OTHER -> R.string.wake_testing_other
                 busy -> R.string.wake_testing
                 trial?.failed == true -> R.string.tune_failed_hint

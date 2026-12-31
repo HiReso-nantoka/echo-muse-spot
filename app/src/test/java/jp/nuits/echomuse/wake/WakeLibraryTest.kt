@@ -56,11 +56,12 @@ class WakeLibraryTest {
     }
 
     @Test fun speechNeedsOneSustainedGroupAndCanIncludeShortPauses() = runBlocking {
-        fun record(active: List<Int>, noise: List<Int> = emptyList()): Enrollment {
+        fun record(active: List<Int>, noise: List<Int> = emptyList(), quietSpeech: Boolean = false, rustle: List<Int> = emptyList()): Enrollment {
             val speech = Enrollment(false)
-            repeat(38) { i ->
+            repeat(ENROLL_STEPS) { i ->
                 speech.append(FloatArray(96) { i.toFloat() }, when (i) {
-                    in active -> 5000f
+                    in active -> if (quietSpeech) 260f else 5000f
+                    in rustle -> 600f
                     in noise -> 9_000_000f
                     else -> 100f
                 })
@@ -69,6 +70,10 @@ class WakeLibraryTest {
         }
         val voice = listOf(9, 10, 11, 14, 15, 16)
         assertEquals(record(voice).result.await(), record(voice, listOf(33, 34)).result.await())
+        // Quiet far-field speech (+4 dB over room floor) and minor early rustles (<20% of speech peak) succeed.
+        assertEquals(record(voice).result.await(), record(voice, quietSpeech = true).result.await())
+        assertEquals(record(listOf(22, 23, 24, 26, 27, 28)).result.await(),
+            record(listOf(22, 23, 24, 26, 27, 28), rustle = listOf(2, 3, 4)).result.await())
         assertEquals(19f, record(voice).result.await().floats(18 * 96).last(), 0f)
         val paused = (4..8).toList() + (17..22).toList()
         assertEquals(25f, record(paused, listOf(36)).result.await().floats(18 * 96).last(), 0f)
