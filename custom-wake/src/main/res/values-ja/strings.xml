@@ -138,6 +138,7 @@
     <string name="cw_dialog_title_trouble">Muse と反応を調整中</string>
     <string name="cw_dialog_pill">● Muse と対話中</string>
     <string name="cw_dialog_muse_badge">Muse の案内</string>
+    <string name="cw_dialog_calling_muse">Muse を呼んでいます…\nまもなく案内が始まります。</string>
     <string name="cw_dialog_default_new">どんな呼び名にしたいですか？ 4〜7 文字くらいがおすすめです。</string>
     <string name="cw_dialog_default_add">「%1$s」に家族の声を追加しますね。声を登録する人のお名前を教えてください。</string>
     <string name="cw_dialog_default_trouble">誤反応や聞き逃しなど、気になっていることをそのままお話しください。</string>

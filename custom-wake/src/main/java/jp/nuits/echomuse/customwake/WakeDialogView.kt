@@ -243,14 +243,7 @@ class WakeDialogView(
         phaseBadge.text = phaseText
 
         val displaySpeech = transcriptText.trim().ifBlank {
-            when (draft.mode) {
-                WakeDialogMode.NEW -> str(R.string.cw_dialog_default_new)
-                WakeDialogMode.ADD_MEMBER -> str(
-                    R.string.cw_dialog_default_add,
-                    draft.wakeName.ifBlank { str(R.string.cw_fallback_wake_name) },
-                )
-                WakeDialogMode.TROUBLESHOOT -> str(R.string.cw_dialog_default_trouble)
-            }
+            str(R.string.cw_dialog_calling_muse)
         }
         if (displaySpeech != lastSpeech) {
             lastSpeech = displaySpeech

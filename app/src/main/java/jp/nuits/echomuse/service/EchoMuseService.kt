@@ -77,8 +77,9 @@ import jp.nuits.muse.protocol.RealtimeVoiceCall
 import jp.nuits.muse.protocol.SavedPairing
 import jp.nuits.muse.protocol.SavedPairingState
 import jp.nuits.muse.protocol.ServerHosts
-import jp.nuits.muse.protocol.sendChat
+import jp.nuits.muse.protocol.chat
 import jp.nuits.muse.protocol.sendEndCall
+import jp.nuits.muse.protocol.streamTts
 import jp.nuits.muse.rtc.RealtimeVideoCall
 import jp.nuits.muse.video.AndroidH264SurfaceDecoder
 import jp.nuits.muse.wakeword.PreRollFrameBuffer
@@ -183,9 +184,16 @@ object EchoMuseRuntime {
         captureStartElapsedMs: Long = nowElapsedMs,
     ): Boolean = soundEchoGuard.overlaps(player, captureStartElapsedMs, nowElapsedMs)
 
-    internal fun callSilenceConfigFor(wakeGeneration: Long?): CallSilenceConfig =
+    internal fun callSilenceConfigFor(
+        wakeGeneration: Long?,
+        wakeSetupWizard: Boolean = false,
+    ): CallSilenceConfig =
         CallSilenceConfig(
-            initialTimeoutMs = if (wakeGeneration != null) WAKE_CALL_INITIAL_SILENCE_MS else MANUAL_CALL_INITIAL_SILENCE_MS,
+            initialTimeoutMs = when {
+                wakeSetupWizard -> WAKE_WIZARD_INITIAL_SILENCE_MS
+                wakeGeneration != null -> WAKE_CALL_INITIAL_SILENCE_MS
+                else -> MANUAL_CALL_INITIAL_SILENCE_MS
+            },
         )
 
     private fun isMediaMuted(): Boolean {
@@ -252,6 +260,7 @@ object EchoMuseRuntime {
     private const val SOUND_ECHO_TAIL_MS = 220L
     private const val WAKE_CALL_INITIAL_SILENCE_MS = 5_000L
     private const val MANUAL_CALL_INITIAL_SILENCE_MS = 7_000L
+    private const val WAKE_WIZARD_INITIAL_SILENCE_MS = 20_000L
     private const val AVATAR_SYNC_INTERVAL_MS = 10_000L
     private const val CALL_AVATAR_SYNC_INTERVAL_MS = 2_000L
 
@@ -657,6 +666,7 @@ ${WakeEngine.defaultGuideSection(s(R.string.wake_default, "Hey Muse"))}
     }
 
     private var enrollmentHangupJob: Job? = null
+    private var wakeWizardJob: Job? = null
 
     private fun onWakeEnrollmentRequested(request: WakeEnrollmentRequest) {
         _state.update { it.copy(pendingWakeEnrollment = request) }
@@ -691,26 +701,145 @@ ${WakeEngine.defaultGuideSection(s(R.string.wake_default, "Hey Muse"))}
         return consumed
     }
 
+    private fun buildWakeWizardPrompt(mode: WakeDialogMode, existingWakeName: String): String = when (mode) {
+        WakeDialogMode.NEW -> """
+[Echo Show 5 カスタム呼び名設定ウィザード開始]
+あなたは Echo Show 5 の画面前で初めて使う人に、好きな呼び名の設定を声でやさしく案内するウィザードです。
+厳守ルール：
+1. 必ず一問一答（1回に1つだけ質問）で短く簡潔に話す。
+2. 今回の最初の返答では、ツールを呼ばずに「新しい呼び名を設定しましょう。どんな呼び名にしたいですか？4〜7文字くらいがおすすめです。」のように**呼び名だけ**を1問聞いて終える。
+3. 次の発話で呼び名を聞いたら、すぐ `wakeword.set_draft(mode="new", wake_name=呼び名)` を呼び出してから「最初に声を登録する人のお名前を教えてください。」と1問だけ聞く。
+4. 登録する人のお名前を聞いたら、すぐ `wakeword.set_draft(mode="new", wake_name=呼び名, member_name=名前)` を呼び出して「『呼び名』を〇〇さんの声で登録しますね。よろしいですか？」と短く確認する。
+5. ユーザーが同意したら `wakeword.start_enrollment(mode="new", wake_name=呼び名, member_name=名前)` を呼び出し、「では録音画面へ切り替えます。最初だけ12秒ほど静かにお待ちください。」と一言伝えて終える。
+        """.trimIndent()
+        WakeDialogMode.ADD_MEMBER -> """
+[Echo Show 5 家族の声追加ウィザード開始]
+Echo Show 5 の呼び名「$existingWakeName」に、ほかの家族の声を追加します。
+厳守ルール：
+1. 必ず一問一答で短く簡潔に話す。
+2. 今回の最初の返答では、ツールを呼ばずに「『$existingWakeName』に家族の声を追加しますね。声を登録する人のお名前を教えてください。」と1問だけ聞いて終える。
+3. 次の発話でお名前を聞いたら、すぐ `wakeword.set_draft(mode="add_member", wake_name="$existingWakeName", member_name=名前)` を呼び出し、続けて `wakeword.start_enrollment(mode="add_member", wake_name="$existingWakeName", member_name=名前)` を呼び出して「〇〇さんの声を登録しますね。録音画面へ切り替えます。」と一言伝えて終える。
+        """.trimIndent()
+        WakeDialogMode.TROUBLESHOOT -> """
+[Echo Show 5 呼び名の反応調整ウィザード開始]
+Echo Show 5 の呼び名「$existingWakeName」の反応を調整します。今回の最初の返答では「誤反応や聞き逃しなど、気になっていることを教えてください。」と1問だけ聞いて終えてください。
+        """.trimIndent()
+    }
+
     fun startWakeSetupCall(mode: WakeDialogMode): Boolean {
         val st = _state.value
-        if (!st.linkConnected || !st.isPaired || st.suspendedVmId != null || !st.hasMicPermission) {
+        val control = activeControlLink.get()
+        if (!st.linkConnected || !st.isPaired || st.suspendedVmId != null || !st.hasMicPermission || control == null) {
             return false
         }
         val engine = wakeEngine ?: return false
+        synchronized(callLock) {
+            if (activeCallGen != 0L || wakeWizardJob?.isActive == true) return false
+        }
         endWakeTuning()
-        val existingWake = if (mode == WakeDialogMode.ADD_MEMBER) {
+        val existingWake = if (mode != WakeDialogMode.NEW) {
             engine.store.library.primaryProfile?.name.orEmpty()
         } else {
             ""
         }
+        val destination = st.chats?.threadId
         engine.clearPendingEnrollment()
-        _state.update { it.copy(pendingWakeEnrollment = null) }
-        engine.setDialogDraft(WakeDialogDraft(mode = mode, wakeName = existingWake))
-        val started = startVoiceCall(wakeSetupMode = mode)
-        if (!started) {
-            engine.clearDialogDraft()
+        _state.update {
+            it.copy(
+                pendingWakeEnrollment = null,
+                callPhase = CallPhase.CONNECTING,
+                transcriptText = "",
+                hangupSeconds = 0,
+                errorSeverity = ErrorSeverity.NONE,
+                errorMessage = "",
+            )
         }
-        return started
+        engine.setDialogDraft(WakeDialogDraft(mode = mode, wakeName = existingWake))
+        wakeDisplayAndBringToFront()
+
+        val wizardPrompt = buildWakeWizardPrompt(mode, existingWake)
+        wakeWizardJob = scope.launch {
+            var openingText = ""
+            try {
+                // Phase 1: Ask Muse to speak the opening wizard question via Chat + TTS on the exact same thread.
+                val wizStart = SystemClock.elapsedRealtime()
+                val replies = withContext(Dispatchers.IO) {
+                    control.session.chat(
+                        message = wizardPrompt,
+                        sessionId = destination,
+                        voice = true,
+                        timeoutMs = 20_000L,
+                    )
+                }
+                val reply = replies.lastOrNull()
+                if (reply != null && reply.text.isNotBlank()) {
+                    openingText = sanitizeDisplayText(reply.text).trim()
+                    Log.i(TAG, "Wake wizard opening reply in ${SystemClock.elapsedRealtime() - wizStart}ms (msgId=${reply.messageId}, len=${openingText.length})")
+                    _state.update {
+                        if (it.wakeDialogDraft != null) {
+                            it.copy(callPhase = CallPhase.SPEAKING, transcriptText = openingText)
+                        } else it
+                    }
+                    val mp3 = withContext(Dispatchers.IO) {
+                        runCatching {
+                            val buf = java.io.ByteArrayOutputStream()
+                            withTimeoutOrNull(12_000L) {
+                                control.session.streamTts(reply.messageId) { chunk -> buf.write(chunk) }
+                            }
+                            buf.toByteArray()
+                        }.onFailure { err ->
+                            Log.w(TAG, "Wake wizard TTS fetch failed: ${err.message}")
+                        }.getOrNull()
+                    }
+                    Log.i(TAG, "Wake wizard TTS bytes=${mp3?.size ?: 0} muted=${isMediaMuted()}")
+                    if (mp3 != null && mp3.isNotEmpty() && !isMediaMuted()) {
+                        val playedMs = runCatching {
+                            runtimeSoundPlayer.play(mp3, limitMs = 30_000) {}
+                        }.onFailure { err ->
+                            Log.w(TAG, "Wake wizard TTS playback failed: ${err.message}")
+                        }.getOrDefault(0)
+                        if (playedMs > 0) {
+                            Log.i(TAG, "Wake wizard TTS playing (${playedMs}ms)")
+                            val endWait = SystemClock.elapsedRealtime() + playedMs.toLong().coerceIn(500L, 30_000L) + 400L
+                            while (runtimeSoundPlayer.state == SoundPlayer.State.BUSY &&
+                                SystemClock.elapsedRealtime() < endWait
+                            ) {
+                                delay(80L)
+                            }
+                            delay(250L)
+                        }
+                    }
+                } else {
+                    Log.w(TAG, "Wake wizard received empty chat replies (${replies.size})")
+                }
+                // Phase 2: Seamlessly open RealtimeVoiceCall on the same thread so the user answers naturally.
+                val started = startVoiceCall(
+                    threadId = destination,
+                    wakeSetupMode = mode,
+                    initialTranscript = openingText,
+                )
+                if (!started) {
+                    engine.clearDialogDraft()
+                    resetCallState(SystemClock.elapsedRealtime())
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Wake setup wizard greeting failed, falling back to live voice call: ${e.message}")
+                val started = startVoiceCall(
+                    threadId = destination,
+                    wakeSetupMode = mode,
+                    initialTranscript = openingText,
+                )
+                if (!started) {
+                    engine.clearDialogDraft()
+                    resetCallState(SystemClock.elapsedRealtime())
+                }
+            } finally {
+                wakeWizardJob = null
+            }
+        }
+        return true
     }
 
     internal fun clearFamilyTest() {
@@ -936,11 +1065,12 @@ ${WakeEngine.defaultGuideSection(s(R.string.wake_default, "Hey Muse"))}
         threadId: String? = null,
         wakeGeneration: Long? = null,
         wakeSetupMode: WakeDialogMode? = null,
+        initialTranscript: String = "",
     ): Boolean {
         if (threadId != null && threadId.isBlank()) return false
         if (_state.value.suspendedVmId != null) return false
         val nowElapsed = SystemClock.elapsedRealtime()
-        if (nowElapsed < _state.value.postHangupGuardUntilElapsedMs) {
+        if (wakeSetupMode == null && nowElapsed < _state.value.postHangupGuardUntilElapsedMs) {
             return false
         }
         val st = store ?: return false
@@ -993,7 +1123,7 @@ ${WakeEngine.defaultGuideSection(s(R.string.wake_default, "Hey Muse"))}
         if (!isCallGenActive(callGen)) return false
         CallDiagnostics.record("call", if (wakeGeneration != null) "wake" else "manual")
         wakeDisplayAndBringToFront()
-        EarconPlayer.playWakeChime()
+        if (wakeSetupMode == null) EarconPlayer.playWakeChime()
 
         _state.update { s ->
             if (isCallGenActive(callGen)) {
@@ -1001,7 +1131,7 @@ ${WakeEngine.defaultGuideSection(s(R.string.wake_default, "Hey Muse"))}
                     callPhase = CallPhase.CONNECTING,
                     activeChatName = if (threadId != null) s(R.string.chat_temporary, "Temporary") else requireNotNull(chats).selected,
                     hangupSeconds = 0,
-                    transcriptText = "",
+                    transcriptText = initialTranscript,
                     liveVideoActive = false,
                     videoTransport = "",
                     errorSeverity = ErrorSeverity.NONE,
@@ -1172,7 +1302,7 @@ ${WakeEngine.defaultGuideSection(s(R.string.wake_default, "Hey Muse"))}
                 ) { isCallGenActive(callGen) }
 
                 val silenceTimer = CallSilenceTimer(
-                    config = callSilenceConfigFor(wakeGeneration),
+                    config = callSilenceConfigFor(wakeGeneration, wakeSetupWizard = wakeSetupMode != null),
                     isBusy = ::shouldMuteCallMicForSound,
                 ) { seconds ->
                     if (isCallGenActive(callGen)) {
@@ -1200,30 +1330,6 @@ ${WakeEngine.defaultGuideSection(s(R.string.wake_default, "Hey Muse"))}
                     }
                     if (threadId == null && destination != null) {
                         check(chats?.vmId == session.vmId) { "Call aborted because chat destination Muse changed" }
-                    }
-                    if (wakeSetupMode != null) {
-                        val cue = when (wakeSetupMode) {
-                            WakeDialogMode.NEW ->
-                                "（Echo Show 5の画面から新しい呼び名設定を開始しました。一問一答ルールに従い、まず呼び名だけを確認してください。）"
-                            WakeDialogMode.ADD_MEMBER -> {
-                                val currentName = wakeEngine?.store?.library?.primaryProfile?.name.orEmpty()
-                                "（Echo Show 5の画面から「$currentName」への家族追加を開始しました。声を登録する人のお名前だけを確認してください。）"
-                            }
-                            WakeDialogMode.TROUBLESHOOT ->
-                                "（Echo Show 5の画面から呼び名の調整相談を開始しました。状況を聞いて対応してください。）"
-                        }
-                        scope.launch(Dispatchers.IO) {
-                            runCatching {
-                                withTimeoutOrNull(2_500L) {
-                                    (control?.session ?: session).sendChat(
-                                        message = cue,
-                                        sessionId = destination,
-                                        voice = false,
-                                        device = pairing.nodeId,
-                                    )
-                                }
-                            }
-                        }
                     }
                     val call: RealtimeCall = if (useVideoCall) {
                         RealtimeVideoCall(
@@ -1409,6 +1515,10 @@ ${WakeEngine.defaultGuideSection(s(R.string.wake_default, "Hey Muse"))}
 
         synchronized(callLock) {
             if (expectedCall != null && activeCallGen != expectedCall) return
+            if (expectedCall == null) {
+                wakeWizardJob?.cancel()
+                wakeWizardJob = null
+            }
             if (activeCallGen != 0L || _state.value.callPhase != CallPhase.IDLE) {
                 wasActive = true
                 activeCallGen = 0L
@@ -1421,6 +1531,9 @@ ${WakeEngine.defaultGuideSection(s(R.string.wake_default, "Hey Muse"))}
             }
         }
 
+        if (expectedCall == null) {
+            wakeEngine?.clearDialogDraft()
+        }
         resetCallState(guardUntil)
         if (wasActive) {
             closeSoundPlayer()

@@ -1422,6 +1422,7 @@ class MainActivity : Activity() {
                     EchoMuseRuntime.consumePendingWakeEnrollment(pending.id)?.let { req ->
                         settingsOverlay.visibility = View.VISIBLE
                         customWakeView.openForEnrollment(req)
+                        return
                     }
                 }
             }

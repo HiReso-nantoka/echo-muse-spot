@@ -138,6 +138,7 @@
     <string name="cw_dialog_title_trouble">Adjusting response with Muse</string>
     <string name="cw_dialog_pill">● Talking with Muse</string>
     <string name="cw_dialog_muse_badge">Muse guide</string>
+    <string name="cw_dialog_calling_muse">Calling Muse…\nVoice guidance will begin in a moment.</string>
     <string name="cw_dialog_default_new">What wake word would you like to use? Around 4–7 characters works best.</string>
     <string name="cw_dialog_default_add">Adding a family voice for “%1$s”. Whose voice will we record?</string>
     <string name="cw_dialog_default_trouble">Tell Muse whether it triggers too often or misses your voice.</string>

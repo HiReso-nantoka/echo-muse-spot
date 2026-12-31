@@ -270,7 +270,8 @@ class CustomWakeView(
             recoveryPage()
             return
         }
-        startLocalEnrollment(request)
+        // Wait for the call end chime and echo guard to clear before opening the first mic capture.
+        startLocalEnrollment(request, initialSettleMs = 950L)
     }
 
     fun goBack() = backAction()
@@ -703,7 +704,7 @@ class CustomWakeView(
     // -------------------------------------------------------------------------
     // Screen ③: Local Hands-Free Enrollment Router
     // -------------------------------------------------------------------------
-    private fun startLocalEnrollment(request: WakeEnrollmentRequest) {
+    private fun startLocalEnrollment(request: WakeEnrollmentRequest, initialSettleMs: Long = 0L) {
         operation?.cancel()
         engine.clearActiveSessionState()
 
@@ -714,12 +715,12 @@ class CustomWakeView(
                     homePage()
                     return
                 }
-                similarPhrasePage(target.number, request.phrase)
+                similarPhrasePage(target.number, request.phrase, initialSettleMs)
             }
             WakeEnrollmentMode.ADD_MEMBER -> {
                 val target = library.primaryProfile
                 if (target == null) {
-                    startLocalEnrollment(request.copy(mode = WakeEnrollmentMode.NEW))
+                    startLocalEnrollment(request.copy(mode = WakeEnrollmentMode.NEW), initialSettleMs)
                     return
                 }
                 val newMemberNum = target.nextMember
@@ -728,9 +729,9 @@ class CustomWakeView(
                     lib.update(target.number) { p -> p.addSpeaker(alias) }
                 }) {
                     if (library.householdSounds.size < MIN_HOUSEHOLD_SOUNDS) {
-                        roomNoisePage(target.number, newMemberNum, request.wakeName.ifBlank { target.name })
+                        roomNoisePage(target.number, newMemberNum, request.wakeName.ifBlank { target.name }, initialSettleMs)
                     } else {
-                        voiceEnrollmentPage(target.number, newMemberNum, displayWakeName = target.name)
+                        voiceEnrollmentPage(target.number, newMemberNum, displayWakeName = target.name, initialSettleMs = initialSettleMs)
                     }
                 }
             }
@@ -751,9 +752,9 @@ class CustomWakeView(
                     added
                 }) {
                     if (library.householdSounds.size < MIN_HOUSEHOLD_SOUNDS) {
-                        roomNoisePage(createdModelNum, createdMemberNum, chosenWake)
+                        roomNoisePage(createdModelNum, createdMemberNum, chosenWake, initialSettleMs)
                     } else {
-                        voiceEnrollmentPage(createdModelNum, createdMemberNum, displayWakeName = chosenWake)
+                        voiceEnrollmentPage(createdModelNum, createdMemberNum, displayWakeName = chosenWake, initialSettleMs = initialSettleMs)
                     }
                 }
             }
@@ -763,7 +764,12 @@ class CustomWakeView(
     // -------------------------------------------------------------------------
     // Screen ③-A: Room Noise (3 x 4s automatic hands-free)
     // -------------------------------------------------------------------------
-    private fun roomNoisePage(modelNumber: Int, memberNumber: Int, displayWakeName: String) {
+    private fun roomNoisePage(
+        modelNumber: Int,
+        memberNumber: Int,
+        displayWakeName: String,
+        initialSettleMs: Long = 0L,
+    ) {
         operation?.cancel()
         val total = MIN_HOUSEHOLD_SOUNDS
         val startCount = library.householdSounds.size.coerceIn(0, total)
@@ -850,6 +856,7 @@ class CustomWakeView(
         }
 
         operation = scope.launch {
+            if (initialSettleMs > 0L) delay(initialSettleMs)
             var collected = startCount
             while (collected < total) {
                 val step = collected + 1
@@ -883,7 +890,12 @@ class CustomWakeView(
     // -------------------------------------------------------------------------
     // Screen ③-B: Voice Enrollment (Hands-Free 5 near -> 3 far -> 2 talk)
     // -------------------------------------------------------------------------
-    private fun voiceEnrollmentPage(modelNumber: Int, memberNumber: Int, displayWakeName: String) {
+    private fun voiceEnrollmentPage(
+        modelNumber: Int,
+        memberNumber: Int,
+        displayWakeName: String,
+        initialSettleMs: Long = 0L,
+    ) {
         operation?.cancel()
         val profile = library.profileOrNull(modelNumber) ?: return homePage()
         val speaker = profile.speakers.firstOrNull { it.number == memberNumber } ?: return homePage()
@@ -1072,7 +1084,7 @@ class CustomWakeView(
             mainSlot.addView(doneCard, LayoutParams(MATCH_PARENT, MATCH_PARENT))
         }
 
-        fun runLoop(initialWarn: String = "") {
+        fun runLoop(initialWarn: String = "", settleMs: Long = 0L) {
             operation?.cancel()
             resumeBtn.visibility = GONE
             val currentSpeaker = library.profileOrNull(modelNumber)?.speakers?.firstOrNull { it.number == memberNumber }
@@ -1099,6 +1111,7 @@ class CustomWakeView(
             }
 
             operation = scope.launch {
+                if (settleMs > 0L) delay(settleMs)
                 var pendingWarn = initialWarn
                 for (step in steps) {
                     resumeBtn.visibility = GONE
@@ -1282,13 +1295,13 @@ class CustomWakeView(
             }
         }
 
-        runLoop()
+        runLoop(settleMs = initialSettleMs)
     }
 
     // -------------------------------------------------------------------------
     // Screen ③-C: Similar Phrase (4s hands-free -> auto retrain -> live test)
     // -------------------------------------------------------------------------
-    private fun similarPhrasePage(modelNumber: Int, phrase: String) {
+    private fun similarPhrasePage(modelNumber: Int, phrase: String, initialSettleMs: Long = 0L) {
         operation?.cancel()
         val body = buildScaffold(
             title = str(R.string.cw_similar_title),
@@ -1334,6 +1347,7 @@ class CustomWakeView(
         body.addView(card, LinearLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
 
         operation = scope.launch {
+            if (initialSettleMs > 0L) delay(initialSettleMs)
             WakeCuePlayer.playStartRecordAndSettle()
             val clip = try {
                 engine.recordNegativeClip {
