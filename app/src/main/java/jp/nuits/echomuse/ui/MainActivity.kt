@@ -317,6 +317,7 @@ class MainActivity : Activity() {
     private lateinit var chatButton: TextView
     private lateinit var chatLabel: TextView
     private var chatDialog: AlertDialog? = null
+    private lateinit var callLimitButton: TextView
     private lateinit var modeButtons: List<TextView>
     private lateinit var sensitivityRow: LinearLayout
     private lateinit var sensitivityValue: TextView
@@ -399,10 +400,14 @@ class MainActivity : Activity() {
         val intent = if (command.brightness) {
             Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:$packageName"))
         } else {
-            Intent(Settings.ACTION_NOTIFICATION_LISTENER_DETAIL_SETTINGS).putExtra(
-                Settings.EXTRA_NOTIFICATION_LISTENER_COMPONENT_NAME,
-                ComponentName(this, MediaAccessService::class.java).flattenToString(),
-            )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Intent(Settings.ACTION_NOTIFICATION_LISTENER_DETAIL_SETTINGS).putExtra(
+                    Settings.EXTRA_NOTIFICATION_LISTENER_COMPONENT_NAME,
+                    ComponentName(this, MediaAccessService::class.java).flattenToString(),
+                )
+            } else {
+                Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+            }
         }
         return try {
             startActivity(intent)
@@ -496,9 +501,22 @@ class MainActivity : Activity() {
     }
 
     private fun applyImmersiveFullscreen() {
-        window.insetsController?.let { ctrl ->
-            ctrl.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
-            ctrl.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.insetsController?.let { ctrl ->
+                ctrl.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+                ctrl.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            }
+        } else {
+            // Android 9-10 (Fire OS 7) has no WindowInsetsController
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = (
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_FULLSCREEN
+                )
         }
     }
 
@@ -948,6 +966,7 @@ class MainActivity : Activity() {
                 if (EchoMuseRuntime.state.value.videoCallEnabled != (index == 1)) EchoMuseRuntime.toggleVideoCallMode()
             }
         }
+        callLimitButton = modes.option("") { showCallLimit() }
         val wake = group(R.string.settings_group_wake, R.drawable.ic_wave, 1)
         wakeSwitch = android.widget.Switch(context).apply {
             contentDescription = getString(R.string.cd_wake_listening)
@@ -1109,12 +1128,14 @@ class MainActivity : Activity() {
             }
             val trial = st.wakeTest
             val running = trial?.running == true
+            val settling = running && st.wakeTestSettling
             val failed = trial?.failed == true
             val result = trial?.takeUnless { running || failed }
             val changed = result != null && result.threshold != draft
             val color = if (failed || result?.detected == false) amber else mint
             status.setTextColor(color)
             status.setText(when {
+                settling -> R.string.tune_preparing
                 running -> R.string.tune_speak
                 failed -> R.string.tune_failed
                 result == null -> R.string.tune_ready
@@ -1127,6 +1148,7 @@ class MainActivity : Activity() {
                 else -> R.drawable.ic_mic
             }, 32, color)
             hint.setText(when {
+                settling -> R.string.tune_preparing_hint
                 failed -> R.string.tune_failed_hint
                 changed -> R.string.tune_changed
                 else -> R.string.tune_hint
@@ -1158,12 +1180,52 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun AlertDialog.Builder.showChatDialog() {
-        chatDialog = show().apply {
+    private fun AlertDialog.Builder.showChatDialog(): AlertDialog =
+        show().apply {
+            chatDialog = this
             getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(mint)
             getButton(AlertDialog.BUTTON_NEGATIVE).setTextColor(Color.WHITE)
             getButton(AlertDialog.BUTTON_NEUTRAL).setTextColor(mint)
             setOnDismissListener { if (chatDialog === it) chatDialog = null }
+        }
+
+    private fun showCallLimit() {
+        val input = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setSingleLine()
+            setText(EchoMuseRuntime.state.value.callLimitMinutes.toString())
+            setSelectAllOnFocus(true)
+        }
+        val presets = LinearLayout(this)
+        for (minutes in listOf(5, 10, 15, 30, 60)) {
+            val button = label(getString(R.string.call_minutes, minutes), 18, true).apply {
+                background = settingsButtonBackground()
+                setOnClickListener {
+                    input.setText(minutes.toString())
+                    input.selectAll()
+                }
+            }
+            presets.addView(button, LinearLayout.LayoutParams(0, 48, 1f).apply { marginEnd = 6 })
+        }
+        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(R.string.call_limit_title)
+            .setView(LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(24, 8, 24, 0)
+                addView(presets, MATCH_PARENT, WRAP_CONTENT)
+                addView(input, MATCH_PARENT, WRAP_CONTENT)
+            })
+            .setNegativeButton(R.string.dialog_cancel, null)
+            .setPositiveButton(R.string.dialog_save, null)
+            .showChatDialog()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val minutes = parseCallLimitMinutes(input.text.toString())
+            if (minutes == null) {
+                input.error = getString(R.string.call_limit_error)
+                return@setOnClickListener
+            }
+            EchoMuseRuntime.setCallLimitMinutes(minutes)
+            dialog.dismiss()
         }
     }
 
@@ -1326,6 +1388,7 @@ class MainActivity : Activity() {
         val sig = when {
             st.callPhase == CallPhase.CONNECTING || st.callPhase == CallPhase.WAKING_VM ->
                 PerimeterFrameView.SignalMode.CONNECTING
+            st.isSoundEffectPlayingInCall -> PerimeterFrameView.SignalMode.SPEAKING
             st.callPhase == CallPhase.LISTENING -> PerimeterFrameView.SignalMode.LISTENING
             st.callPhase == CallPhase.THINKING -> PerimeterFrameView.SignalMode.THINKING
             st.callPhase == CallPhase.SPEAKING -> PerimeterFrameView.SignalMode.SPEAKING
@@ -1438,12 +1501,17 @@ class MainActivity : Activity() {
             st.liveVideoActive -> getString(R.string.call_mode_video_live)
             else -> getString(R.string.call_mode_video)
         }
-        val countdown = st.callPhase == CallPhase.LISTENING && st.hangupSeconds > 0
+        val soundPlaying = st.isSoundEffectPlayingInCall
+        val countdown = st.callPhase == CallPhase.LISTENING && !soundPlaying && st.hangupSeconds > 0
         callHeaderText.setTextColor(if (countdown) 0xFFFFD38A.toInt() else mint)
         callHeaderText.text = when (st.callPhase) {
             CallPhase.CONNECTING -> getString(R.string.call_phase_connecting)
             CallPhase.WAKING_VM -> getString(R.string.call_phase_waking)
-            CallPhase.LISTENING -> if (countdown) getString(R.string.call_phase_countdown, st.hangupSeconds) else getString(R.string.call_phase_listening)
+            CallPhase.LISTENING -> when {
+                soundPlaying -> getString(R.string.call_phase_sound_playing)
+                countdown -> getString(R.string.call_phase_countdown, st.hangupSeconds)
+                else -> getString(R.string.call_phase_listening)
+            }
             CallPhase.THINKING -> getString(R.string.call_phase_thinking)
             CallPhase.SPEAKING -> getString(R.string.call_phase_speaking, st.museName)
             CallPhase.IDLE -> ""
@@ -1472,7 +1540,7 @@ class MainActivity : Activity() {
         stageVisualizer.visibility = if (visualize) View.VISIBLE else View.GONE
         if (visualize) stageVisualizer.updateState(st.callPhase, st.micRms)
         val transcript = st.transcriptText.ifBlank {
-            if (st.callPhase == CallPhase.LISTENING) getString(R.string.call_prompt_speak) else ""
+            if (st.shouldShowListeningPrompt) getString(R.string.call_prompt_speak) else ""
         }
         if (transcript != lastRenderedTranscript) {
             lastRenderedTranscript = transcript
@@ -1585,6 +1653,7 @@ class MainActivity : Activity() {
         sensitivityRow.alpha = if (st.wakeWordEnabled) 1f else 0.45f
         sensitivityValue.text = presets[st.wakeThreshold]?.let { getString(it) }
             ?: getString(R.string.settings_sensitivity_custom, formatThreshold(st.wakeThreshold))
+        callLimitButton.text = getString(R.string.call_limit_value, st.callLimitMinutes)
         modeButtons.forEachIndexed { i, button -> button.selectOption((i == 1) == st.videoCallEnabled) }
         tokenStatus.text = if (st.hasSdkToken) getString(R.string.settings_token_registered) else getString(R.string.settings_token_unregistered)
         pairStatus.text = st.bleName + " • " + if (st.isPaired) st.linkStatusText else getString(R.string.settings_pair_disconnected)
@@ -1718,3 +1787,6 @@ class MainActivity : Activity() {
     private fun dp(v: Int): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
 }
+
+internal fun parseCallLimitMinutes(text: String): Int? =
+    text.toIntOrNull()?.takeIf { it in 1..60 }

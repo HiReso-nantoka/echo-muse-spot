@@ -2,7 +2,7 @@ plugins {
     id("com.android.application")
 }
 
-val museGadgetSdkVersion = "v0.4.0"
+val museGadgetSdkVersion = "v0.5.0"
 
 android {
     namespace = "jp.nuits.echomuse"
@@ -10,7 +10,7 @@ android {
 
     defaultConfig {
         applicationId = "jp.nuits.echomuse"
-        minSdk = 30
+        minSdk = 28
         targetSdk = 34
         versionCode = 1
         versionName = "0.1.0"
