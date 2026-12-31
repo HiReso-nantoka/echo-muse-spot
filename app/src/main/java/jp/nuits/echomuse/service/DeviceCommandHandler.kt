@@ -17,6 +17,7 @@ internal class DeviceCommandHandler(
     private val store: () -> GadgetStateStore?,
     private val appContext: () -> Context?,
     private val closeSoundPlayer: () -> Unit,
+    private val activeProfile: () -> String = { "A" },
 ) {
     private fun GadgetStateStore.matchesPairing(owner: String) = loadPairing()?.pairingId == owner
 
@@ -105,6 +106,22 @@ internal class DeviceCommandHandler(
                 } else {
                     JSONObject().put("pinned", text)
                 }
+            }
+            "status.set_work" -> {
+                if (ownerKey == null || store()?.matchesPairing(ownerKey) != true) {
+                    throw CommandFailure("unpaired", "unpaired")
+                }
+                val status = try {
+                    WorkStatusPolicy.fromParams(params, System.currentTimeMillis())
+                } catch (e: IllegalArgumentException) {
+                    throw CommandFailure("invalid_params", e.message ?: "invalid work status")
+                }
+                _state.update { it.copy(workStatus = status) }
+                appContext()?.let { WorkStatusStore.save(it, activeProfile(), ownerKey, status) }
+                JSONObject()
+                    .put("working", status != null)
+                    .put("text", status?.text ?: "")
+                    .put("expires_at_wall_ms", status?.expiresAtWallMs ?: 0L)
             }
             "settings.apply_space", "settings.get_space_state" -> {
                 // Space settings are authored by the paired Muse's user;

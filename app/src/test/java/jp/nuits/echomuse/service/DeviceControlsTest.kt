@@ -54,6 +54,7 @@ class DeviceControlsTest {
         assertTrue(guide.contains("sound.play"))
         assertTrue(guide.contains("settings.apply_space"))
         assertTrue(guide.contains("settings.get_space_state"))
+        assertTrue(guide.contains("status.set_work"))
 
         val names = dummyCommands().map { it.name }.toSet()
         assertEquals(
@@ -62,6 +63,7 @@ class DeviceControlsTest {
                 "sound.play",
                 "echomuse.health",
                 "display.card",
+                "status.set_work",
                 "audio.set_volume",
                 "audio.set_alarm_volume",
                 "display.set_brightness",
@@ -113,6 +115,13 @@ class DeviceControlsTest {
                 assertEquals("unpaired", failure.code)
             }
         }
+    }
+
+    @Test fun rejectsUnpairedWorkStatusCommand() {
+        val failure = expectFailure {
+            EchoMuseRuntime.executeDeviceCommand("status.set_work", JSONObject().put("working", true))
+        }
+        assertEquals("unpaired", failure.code)
     }
 
     @Test fun rejectsUnpairedSpaceSettingsCommands() {

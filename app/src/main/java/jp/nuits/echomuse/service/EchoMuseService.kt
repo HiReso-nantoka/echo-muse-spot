@@ -140,6 +140,7 @@ data class EchoMuseUiState(
     val transcriptText: String = "",
     val hangupSeconds: Int = 0,
     val pinnedNotice: String = "",
+    val workStatus: WorkStatus? = null,
     val nightDimEnabled: Boolean = false,
     val videoCallEnabled: Boolean = false,
     val avatarAssets: AvatarAssets = AvatarAssets(),
@@ -406,6 +407,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
 - Changing the destination keeps the live call in its original chat. Tell the user to end the call and say "Hey Muse" or tap to start the next one. The selection persists. History is not copied.
 - Supports `echomuse.health` to inspect `sdk_version`, uptime, memory, and wake-word status.
 - Supports `display.card` to pin or clear a short reminder or status note on the ambient clock screen.
+- Push `status.set_work` {working:true, text:"<short summary>"} when starting long background work so standby shows the working avatar and scrolling status; update text on phase changes and push {working:false} when done (default TTL 15 min).
 - Space settings sync: read the settings Space, compare its revision with `settings.get_space_state`, and only when newer push `settings.apply_space` {revision, updatedAt, settings} (strip defaults). Re-sending the same revision is a no-op.
 - Supports `sound.play` to play an MP3 file stored on this VM (up to 512 KiB and 30 seconds).
 - Use `audio.set_volume` for media volume and `audio.set_alarm_volume` for alarm volume (sound.play uses the alarm stream, separate from media) and `display.set_brightness` for system brightness. Both take an integer percent (0-100).
@@ -439,6 +441,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 spaceSettingsUpdatedAt = space?.updatedAt ?: "",
             )
         }
+        restoreWorkStatus(ctx)
         ensureBackgroundLoops()
         registerNetworkCallback(ctx)
         ensureWatchdog()
@@ -485,11 +488,26 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
      * being online (stuck session, dead loop), restart the link loop.
      * Throttled so it cannot fight the normal backoff.
      */
+    private fun restoreWorkStatus(ctx: Context) {
+        val owner = _state.value.pairedOwnerKey
+        val restored = WorkStatusStore.load(ctx, activeProfileSlot, owner, System.currentTimeMillis())
+        _state.update { it.copy(workStatus = restored) }
+    }
+
+    private fun expireWorkStatusIfNeeded() {
+        val status = _state.value.workStatus ?: return
+        if (status.isActive(System.currentTimeMillis())) return
+        _state.update { if (it.workStatus == status) it.copy(workStatus = null) else it }
+        appContext?.let { WorkStatusStore.save(it, activeProfileSlot, _state.value.pairedOwnerKey, null) }
+        DiagLog.log("work status expired")
+    }
+
     private fun ensureWatchdog() {
         if (watchdogJob?.isActive == true) return
         watchdogJob = scope.launch {
             while (isActive) {
-                delay(60_000L)
+                delay(30_000L)
+                expireWorkStatusIfNeeded()
                 val st = _state.value
                 if (st.linkConnected) {
                     lastConnectedElapsedMs = SystemClock.elapsedRealtime()
@@ -904,12 +922,15 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 activeProfile = nextSlot,
                 otherProfileUsername = otherProfileUsername(ctx, nextSlot),
                 setupOverrideStep = null,
+                workStatus = null,
+                pinnedNotice = "",
                 linkConnected = false,
                 errorSeverity = ErrorSeverity.NONE,
                 errorMessage = "",
             )
         }
         refreshStateFromDisk()
+        restoreWorkStatus(ctx)
         // Cancels the old link loop/session (its ownerGuard captured the old store)
         // and starts a fresh loop against the newly active profile.
         restartLinkLoop(forOwnerKey = newOwnerKey, clearVmCache = true)
@@ -1993,6 +2014,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 avatarAssets = AvatarAssets(),
                 museName = "Muse",
                 pinnedNotice = "",
+                workStatus = null,
                 transcriptText = "",
                 setupOverrideStep = if (s.hasSdkToken) 2 else 1,
                 errorSeverity = ErrorSeverity.AUTH_REQUIRED,
@@ -2112,6 +2134,17 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 ),
             ) { params -> invokeGuarded("display.card", params) },
             Command(
+                name = "status.set_work",
+                description = "Show or clear the working avatar and work-status text on standby. Push working=true with a short summary when starting long background work, update text on phase changes, and push working=false when done. Text scrolls on the round display when long. Expires after ttl_seconds (default 900, max 3600).",
+                required = mapOf(
+                    "working" to Parameter(JsonType.BOOLEAN, "True while Muse is working on a long task; false to clear."),
+                ),
+                optional = mapOf(
+                    "text" to Parameter(JsonType.STRING, "Short work summary, up to 200 characters."),
+                    "ttl_seconds" to Parameter(JsonType.INTEGER, "Seconds until the status auto-clears (1-3600, default 900)."),
+                ),
+            ) { params -> invokeGuarded("status.set_work", params) },
+            Command(
                 name = "settings.get_space_state",
                 description = "Report the Space settings revision and updatedAt currently applied on this Echo Spot (-1 when none). Compare with the settings Space revision before pushing.",
             ) { params -> invokeGuarded("settings.get_space_state", params) },
@@ -2166,7 +2199,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         }
     }
 
-    private val deviceCommands = DeviceCommandHandler(_state, { store }, { appContext }, ::closeSoundPlayer)
+    private val deviceCommands = DeviceCommandHandler(_state, { store }, { appContext }, ::closeSoundPlayer) { activeProfileSlot }
 
     internal fun executeDeviceCommand(
         name: String,

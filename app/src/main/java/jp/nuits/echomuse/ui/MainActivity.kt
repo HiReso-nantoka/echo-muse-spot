@@ -81,6 +81,7 @@ import jp.nuits.echomuse.service.CommandPermissions
 import jp.nuits.echomuse.service.EchoMuseRuntime
 import jp.nuits.echomuse.service.EchoMuseService
 import jp.nuits.echomuse.service.EchoMuseUiState
+import jp.nuits.echomuse.service.WorkStatusPolicy
 import jp.nuits.echomuse.service.ErrorSeverity
 import jp.nuits.echomuse.service.MediaAccessService
 import jp.nuits.echomuse.service.ScreenStage
@@ -1004,7 +1005,7 @@ class MainActivity : Activity() {
             }
             // Round: date sits larger at the clock's lower-right.
             place(dateTextView, r(9, 354), r(157, 114), r(410, 112), r(42, 30))
-            pinnedNoticeView = label("", r(17, 16)).apply { gravity = if (isRound) Gravity.CENTER else Gravity.START or Gravity.CENTER_VERTICAL; if (isRound) { maxLines = 1; ellipsize = TextUtils.TruncateAt.END } }
+            pinnedNoticeView = label("", r(17, 16)).apply { gravity = if (isRound) Gravity.CENTER else Gravity.START or Gravity.CENTER_VERTICAL; if (isRound) { maxLines = 1; ellipsize = TextUtils.TruncateAt.END; isFocusable = true; isFocusableInTouchMode = true } }
             place(pinnedNoticeView, r(9, 90), r(200, 366), r(426, 300), r(56, 20))
             registerSpaceElement("clock", clockTextView, clockTextView, r(35, 0), r(105, 0))
             registerSpaceElement("date", dateTextView, dateTextView, r(35, 0), r(105, 0))
@@ -2283,7 +2284,21 @@ class MainActivity : Activity() {
             standbyNightBtn.icon(if (st.nightDimEnabled) R.drawable.ic_sun else R.drawable.ic_moon, 26)
             standbyNightBtn.contentDescription = if (st.nightDimEnabled) getString(R.string.cd_normal_brightness) else getString(R.string.cd_night_mode)
         }
-        pinnedNoticeView.text = st.pinnedNotice.ifEmpty { if (!st.linkConnected) st.linkStatusText else "" }
+        val work = st.workStatus?.takeIf { it.isActive(System.currentTimeMillis()) }
+        val notice = when {
+            !st.linkConnected -> st.linkStatusText
+            work != null && work.text.isNotEmpty() -> work.text
+            else -> st.pinnedNotice
+        }
+        if (pinnedNoticeView.text.toString() != notice) pinnedNoticeView.text = notice
+        // Long work text scrolls within the round-safe chord; short text and
+        // night-dim stay static with end ellipsis.
+        val noticeWidth = pinnedNoticeView.width.takeIf { it > 0 } ?: if (isRound) 300 else 426
+        val scroll = isRound && work != null && notice == work.text &&
+            WorkStatusPolicy.shouldScroll(pinnedNoticeView.paint.measureText(notice), noticeWidth, st.nightDimEnabled)
+        pinnedNoticeView.ellipsize = if (scroll) TextUtils.TruncateAt.MARQUEE else TextUtils.TruncateAt.END
+        pinnedNoticeView.marqueeRepeatLimit = -1
+        pinnedNoticeView.isSelected = scroll
         val otherSlot = if (st.activeProfile == "B") "A" else "B"
         val profileLabel = st.activeProfile + " ⇄"
         if (standbyProfileBtn.text != profileLabel) standbyProfileBtn.text = profileLabel
@@ -2298,7 +2313,15 @@ class MainActivity : Activity() {
             } else {
                 standbyAvatarImage.visibility = View.GONE
             }
-            showClip(standbyAvatarVideo, st.avatarAssets.idleClip, st.avatarAssets)
+            showClip(
+                standbyAvatarVideo,
+                if (WorkStatusPolicy.useWorkingClip(st.workStatus, System.currentTimeMillis())) {
+                    st.avatarAssets.workingClip ?: st.avatarAssets.idleClip
+                } else {
+                    st.avatarAssets.idleClip
+                },
+                st.avatarAssets,
+            )
             standbyPrimaryCard.setOnClickListener {
                 EchoMuseRuntime.startVoiceCall()
             }
