@@ -55,6 +55,7 @@ class DeviceControlsTest {
         assertTrue(guide.contains("settings.apply_space"))
         assertTrue(guide.contains("settings.get_space_state"))
         assertTrue(guide.contains("status.set_work"))
+        assertTrue(guide.contains("status.set_notify"))
 
         val names = dummyCommands().map { it.name }.toSet()
         assertEquals(
@@ -64,6 +65,7 @@ class DeviceControlsTest {
                 "echomuse.health",
                 "display.card",
                 "status.set_work",
+                "status.set_notify",
                 "audio.set_volume",
                 "audio.set_alarm_volume",
                 "display.set_brightness",

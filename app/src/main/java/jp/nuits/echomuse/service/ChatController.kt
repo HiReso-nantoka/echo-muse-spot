@@ -44,6 +44,7 @@ internal class ChatController(
             "invalid_name" -> CommandFailure(e.code, s(R.string.chat_error_invalid_name, "Enter a name other than Main (1–32 characters)."))
             "duplicate_chat" -> CommandFailure(e.code, s(R.string.chat_error_duplicate, "A chat destination with that name already exists."))
             "vm_changed" -> CommandFailure(e.code, s(R.string.chat_error_vm_changed, "The connected Muse has changed."))
+            "invalid_thread_id" -> CommandFailure(e.code, s(R.string.chat_error_invalid_thread_id, "The chat ID must be a UUID."))
             else -> e
         }
     }
@@ -53,6 +54,7 @@ internal class ChatController(
         name: String,
         action: ChatAction,
         session: LinkSession?,
+        threadId: String = "",
     ): ChatTargets = withContext(Dispatchers.IO) {
         if (!chatEdit.tryLock()) throw CommandFailure("busy", s(R.string.chat_error_busy, "A chat destination change is already in progress."))
         try {
@@ -60,6 +62,16 @@ internal class ChatController(
             val dir = storeDir() ?: throw CommandFailure("unpaired", s(R.string.chat_error_unpaired, "Pairing has changed."))
             val next = if (action == ChatAction.SELECT) {
                 localizedChatErrors { current.select(name, mainChatNames()) }
+            } else if (action == ChatAction.REGISTER || action == ChatAction.REGISTER_AND_SELECT) {
+                localizedChatErrors {
+                    current.registerExisting(
+                        name = name,
+                        threadId = threadId,
+                        switch = action == ChatAction.REGISTER_AND_SELECT,
+                        vm = session?.vmId ?: "",
+                        reservedNames = mainChatNames(),
+                    )
+                }
             } else {
                 if (session == null) throw CommandFailure("disconnected", s(R.string.chat_error_disconnected, "Connect to Muse and try again."))
                 localizedChatErrors {

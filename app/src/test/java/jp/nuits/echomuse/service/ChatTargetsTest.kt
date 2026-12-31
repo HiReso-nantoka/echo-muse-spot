@@ -119,4 +119,25 @@ class ChatTargetsTest {
             assertNull(restored.select(ChatTargets.MAIN, names).threadId)
         }
     }
+
+    @Test fun registerExistingSelectsAndPersists() {
+        val dir = temp.newFolder()
+        val id = java.util.UUID.randomUUID().toString()
+        val registered = ChatTargets().registerExisting("echo chat", id.uppercase(), true, "vm")
+        assertEquals("echo chat", registered.selected)
+        assertEquals(id, registered.threadId)
+        registered.save(dir, "owner")
+        val restored = requireNotNull(ChatTargets.load(dir, "owner"))
+        assertEquals(id, restored.threadId)
+        // Re-registering the same chat is a no-op select; conflicts fail.
+        assertEquals(id, registered.registerExisting("echo chat", id, true, "vm").threadId)
+        val badId = runCatching {
+            ChatTargets().registerExisting("x", "not-a-uuid", true, "vm")
+        }.exceptionOrNull()
+        assertEquals("invalid_thread_id", (badId as CommandFailure).code)
+        val dup = runCatching {
+            registered.registerExisting("other", id, true, "vm")
+        }.exceptionOrNull()
+        assertEquals("duplicate_chat", (dup as CommandFailure).code)
+    }
 }

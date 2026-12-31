@@ -123,6 +123,61 @@ internal class DeviceCommandHandler(
                     .put("text", status?.text ?: "")
                     .put("expires_at_wall_ms", status?.expiresAtWallMs ?: 0L)
             }
+            "status.set_notify" -> {
+                if (ownerKey == null || store()?.matchesPairing(ownerKey) != true) {
+                    throw CommandFailure("unpaired", "unpaired")
+                }
+                val status = try {
+                    NotifyStatusPolicy.fromParams(params, System.currentTimeMillis())
+                } catch (e: IllegalArgumentException) {
+                    throw CommandFailure("invalid_params", e.message ?: "invalid notify status")
+                }
+                _state.update { it.copy(notifyStatus = status) }
+                val decision = PhysicalLedPolicy.decide(
+                    micMuted = _state.value.softwareMicMuted || _state.value.hardwareMicMuted,
+                    notify = status,
+                    nowWallMs = System.currentTimeMillis(),
+                    inCall = _state.value.callPhase != CallPhase.IDLE,
+                    wakeListeningActive = _state.value.wakeListeningActive,
+                )
+                JSONObject()
+                    .put("level", status?.level?.name?.lowercase() ?: "clear")
+                    .put("text", status?.text ?: "")
+                    .put("card_id", status?.cardId ?: "")
+                    .put("expires_at_wall_ms", status?.expiresAtWallMs ?: 0L)
+                    .put("physical_led_expires_at_wall_ms", status?.physicalLedExpiresAtWallMs ?: 0L)
+                    .put("physical_led_active", decision.micMayBeGated)
+                    .put("physical_led_pause", decision.physicalPause.name.lowercase())
+            }
+            "status.get_notify" -> {
+                if (ownerKey == null || store()?.matchesPairing(ownerKey) != true) {
+                    throw CommandFailure("unpaired", "unpaired")
+                }
+                val now = System.currentTimeMillis()
+                val active = _state.value.notifyStatus?.takeIf { it.isActive(now) }
+                val result = _state.value.notifyResult
+                val decision = PhysicalLedPolicy.decide(
+                    micMuted = _state.value.softwareMicMuted || _state.value.hardwareMicMuted,
+                    notify = active,
+                    nowWallMs = now,
+                    inCall = _state.value.callPhase != CallPhase.IDLE,
+                    wakeListeningActive = _state.value.wakeListeningActive,
+                )
+                JSONObject()
+                    .put("active", active != null)
+                    .put("level", active?.level?.name?.lowercase() ?: "clear")
+                    .put("card_id", active?.cardId ?: "")
+                    .put("title", active?.title ?: "")
+                    .put("expires_at_wall_ms", active?.expiresAtWallMs ?: 0L)
+                    .put("physical_led_expires_at_wall_ms", active?.physicalLedExpiresAtWallMs ?: 0L)
+                    .put("physical_led_active", decision.micMayBeGated)
+                    .put("physical_led_pause", decision.physicalPause.name.lowercase())
+                    .put("snoozed_until_wall_ms", active?.snoozedUntilWallMs ?: 0L)
+                    .put("last_result", if (result == null) JSONObject.NULL else JSONObject()
+                        .put("card_id", result.cardId)
+                        .put("action_id", result.actionId)
+                        .put("at_wall_ms", result.atWallMs))
+            }
             "settings.apply_space", "settings.get_space_state" -> {
                 // Space settings are authored by the paired Muse's user;
                 // only the paired owner may push or inspect them.

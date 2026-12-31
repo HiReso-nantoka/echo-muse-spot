@@ -26,6 +26,12 @@ internal object Weather {
         val place: String,
         val todayMaxC: Double?,
         val todayMinC: Double?,
+        // Wind + sun times for the animated sky background; null when
+        // the forecast predates these fields or omits them.
+        val windKmh: Double? = null,
+        val windDirDeg: Double? = null,
+        val sunriseMs: Long? = null,
+        val sunsetMs: Long? = null,
     )
 
     private const val CACHE_MS = 30 * 60 * 1000L
@@ -73,8 +79,8 @@ internal object Weather {
             val latLon = resolvePlace(context, language) ?: return cached
             val url = "https://api.open-meteo.com/v1/forecast" +
                 "?latitude=${latLon.first}&longitude=${latLon.second}" +
-                "&current=temperature_2m,weather_code,is_day" +
-                "&daily=weather_code,temperature_2m_max,temperature_2m_min" +
+                "&current=temperature_2m,weather_code,is_day,wind_speed_10m,wind_direction_10m" +
+                "&daily=weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset" +
                 "&timezone=auto&forecast_days=2"
             val json = get(url)
             val now = parseForecast(json, latLon.third) ?: return cached
@@ -125,13 +131,31 @@ internal object Weather {
             place = place,
             todayMaxC = daily?.optJSONArray("temperature_2m_max")?.optDouble(0),
             todayMinC = daily?.optJSONArray("temperature_2m_min")?.optDouble(0),
+            windKmh = current.optDouble("wind_speed_10m", Double.NaN).takeIf { !it.isNaN() },
+            windDirDeg = current.optDouble("wind_direction_10m", Double.NaN).takeIf { !it.isNaN() },
+            sunriseMs = sunTimeMs(daily?.optJSONArray("sunrise")?.optString(0),
+                root.optLong("utc_offset_seconds", 0L)),
+            sunsetMs = sunTimeMs(daily?.optJSONArray("sunset")?.optString(0),
+                root.optLong("utc_offset_seconds", 0L)),
         )
+    }
+
+    /** Open-Meteo local ISO time ("2027-01-01T06:51") + UTC offset → epoch ms. */
+    private fun sunTimeMs(iso: String?, utcOffsetSec: Long): Long? {
+        if (iso.isNullOrBlank()) return null
+        return try {
+            val fmt = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm", java.util.Locale.US)
+            fmt.timeZone = java.util.TimeZone.getTimeZone("UTC")
+            fmt.parse(iso)!!.time - utcOffsetSec * 1000L
+        } catch (e: Exception) { null }
     }
 
     private fun serialize(n: Now): String = JSONObject().apply {
         put("icon", n.icon); put("tempC", n.tempC); put("code", n.code)
         put("isDay", n.isDay); put("place", n.place)
         n.todayMaxC?.let { put("max", it) }; n.todayMinC?.let { put("min", it) }
+        n.windKmh?.let { put("wind", it) }; n.windDirDeg?.let { put("windDir", it) }
+        n.sunriseMs?.let { put("sunrise", it) }; n.sunsetMs?.let { put("sunset", it) }
     }.toString()
 
     private fun parse(s: String): Now? = try {
@@ -139,7 +163,11 @@ internal object Weather {
         Now(o.getString("icon"), o.getDouble("tempC"), o.getInt("code"),
             o.getBoolean("isDay"), o.getString("place"),
             if (o.has("max")) o.getDouble("max") else null,
-            if (o.has("min")) o.getDouble("min") else null)
+            if (o.has("min")) o.getDouble("min") else null,
+            if (o.has("wind")) o.getDouble("wind") else null,
+            if (o.has("windDir")) o.getDouble("windDir") else null,
+            if (o.has("sunrise")) o.getLong("sunrise") else null,
+            if (o.has("sunset")) o.getLong("sunset") else null)
     } catch (e: Exception) { null }
 
     fun clearCache(context: Context) {

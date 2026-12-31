@@ -111,4 +111,53 @@ class SpaceSettingsTest {
         assertEquals(300, SpaceSettings.parseWeight("light"))
         assertEquals(600, SpaceSettings.parseWeight(600))
     }
+
+    @Test fun genericCurrentLocationWithQueryOrCoordsSeedsWeather() {
+        val settings = sampleSettings()
+        val weather = settings.getJSONObject("weather")
+        weather.put("activeLocationId", "loc-now")
+        val now = weather.getJSONArray("locations").getJSONObject(1)
+        now.put("query", "Example Town")
+        var place = SpaceSettings.parse(settings, 2L, "").weatherPlaceCandidate()
+        assertEquals("Example Town", place?.city)
+        now.remove("query")
+        now.put("lat", 35.0).put("lon", 140.0)
+        place = SpaceSettings.parse(settings, 3L, "").weatherPlaceCandidate()
+        assertEquals("", place?.city)
+        assertEquals(35.0, place!!.lat!!, 0.001)
+        assertEquals(140.0, place.lon!!, 0.001)
+    }
+
+    @Test fun settingsOrderAndLanguage() {
+        val settings = JSONObject(
+            """
+            {"language":"en-US",
+             "settingsOrder":["language","media-volume",
+               {"id":"token","enabled":false},{"id":"bogus"},"language"],
+             "audio":{"alarmVolume":30}}
+            """.trimIndent(),
+        )
+        val data = SpaceSettings.parse(settings, 7L, "")
+        assertEquals("en", data.language)
+        assertEquals(listOf("language", "mediaVolume"), data.settingsOrder)
+        assertEquals(setOf("token"), data.settingsHiddenRows)
+        val order = SpaceSettings.effectiveSettingsOrder(data)
+        assertEquals(listOf("language", "mediaVolume"), order.take(2))
+        assertFalse("token" in order)
+        assertEquals(
+            SpaceSettings.DEFAULT_SETTINGS_ORDER.size - 1, order.size,
+        )
+        assertEquals(30, data.alarmVolumePercent)
+    }
+
+    @Test fun settingsOrderNestedAndLanguageAliases() {
+        val settings = JSONObject(
+            """{"ui":{"language":"日本語","settingsOrder":["volume","boot"]}}""",
+        )
+        val data = SpaceSettings.parse(settings, 8L, "")
+        assertEquals("ja", data.language)
+        assertEquals(listOf("mediaVolume", "boot"), data.settingsOrder)
+        assertNull(SpaceSettings.normalizeLanguage("fr"))
+        assertNull(SpaceSettings.normalizeSettingsRowId("nope"))
+    }
 }

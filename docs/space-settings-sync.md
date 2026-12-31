@@ -23,7 +23,7 @@ MainActivity re-renders standby in place (no restart)
 Device commands (paired owner only, like `audio.set_volume`):
 
 - `settings.get_space_state` → `{applied, revision, updated_at,
-  applied_at_ms, elements, pages}` (`revision: -1` when nothing applied yet)
+  applied_at_ms, elements, pages, settings_order, language}` (`revision: -1` when nothing applied yet)
 - `settings.apply_space` with params
   `{revision: <int>, updatedAt: <string>, settings: <object>}` →
   `{applied, reason, revision, updated_at, previous_revision,
@@ -78,11 +78,56 @@ python3 scripts/space-settings-payload.py getsettings.json > payload.json
 | `pages[]` `id/enabled` (order) | Swipe page order after the clock page. `weather` shows real weather; `alarm` shows the Space alarm time/label; `battery` shows the real battery level; `schedule`, `radio`, `memo`, `delivery`, `nowPlaying`, `rainRadar` are placeholder pages (title + "data integration not implemented yet") until a data source exists. Swipe left = next, right = previous, Back = clock page. |
 | `alarm.time/label/showOnClock/enabled` | Alarm badge (`⏰ HH:MM label`) under the clock when `showOnClock` is true. This is display only — it does not schedule or ring an alarm. |
 | `weather.swipeEnabled` | `false` disables standby swipe pages entirely. |
-| `weather.locations[]/activeLocationId` | The active (else `home`, else first) location's `name` becomes the local weather city when it is a concrete place name. Generic names (`自宅`, `現在地`, `home`, `current location`, …) preserve the city already set on the device. Locally set lat/lon and home SSIDs are left untouched. |
+| `weather.locations[]/activeLocationId` | The active (else `home`, else `current`, else first) location seeds local weather: a concrete `query`/`city`/`place` (or concrete `name`) becomes the weather city, and `lat`/`lon` (or `latitude`/`longitude`) become the coordinates. Generic names (`自宅`, `現在地`, `home`, `current location`, …) with neither query nor coordinates preserve the place already set on the device — so a 現在地 entry must carry a query or coordinates in the Space for weather to appear. Values are stored only in device preferences. Home SSIDs are left untouched. |
 | `layout.showSeconds` | Clock shows `HH:mm:ss`. |
 | `layout.pageIndicator` | Dot indicator for the swipe pages. |
 | `audio.mediaVolume/musicVolume`, `audio.alarmVolume` | Applied via `AudioManager` (media / alarm stream) once per accepted revision. Values may be 0–100 or a 0–1 ratio. Local slider changes afterwards are not fought until the next revision. |
+| `language` (also `ui.language` / `general.language` / `locale`) | UI language: `ja`/`ja-JP`/`日本語` or `en`/`en-US`/`English`. Written to the same preference as the on-device language row; the activity recreates itself, exactly like a local change. Unknown values are ignored. |
+| `settingsOrder` | Order of the device settings-screen (gear) rows; see "Settings screen mirror" below. |
 | `display.brightness` | Applied as manual system brightness (clamped to ≥5% so the panel never goes fully dark) when the app may write system settings; otherwise reported in `skipped`. Night dim still overrides while active. |
+
+## Settings screen mirror (gear screen)
+
+The Space mirrors the on-device settings screen: the same items, in an
+authored order. `settingsOrder` is an array of row ids (strings), or of
+objects `{id, enabled}` where `enabled:false` (or `visible:false`) hides
+the row. It may also live at `settings.order` or `ui.settingsOrder`.
+Rows not mentioned keep their relative default order after the mentioned
+ones, so a partial order never loses a row; unknown ids are ignored and
+the result is never empty.
+
+Row ids, in built-in default order (the Space should present the same
+list, with drag-to-reorder):
+
+`profile`, `chat`, `callMode`, `wake`, `micMute`, `sensitivity`,
+`pairing`, `token`, `update`, `language`, `mediaVolume`, `alarmVolume`,
+`weather`, `light`, `sky`, `space`, `boot`
+
+Common aliases are accepted (`account`→`profile`, `subchat`→`chat`,
+`wakeword`→`wake`, `mute`→`micMute`, `volume`→`mediaVolume`,
+`lux`→`light`, `skyBackground`→`sky`, `bootScreen`→`boot`, …;
+case/`-`/`_` are ignored).
+
+Example:
+
+```json
+{
+  "language": "ja",
+  "audio": {"mediaVolume": 40, "alarmVolume": 80},
+  "settingsOrder": [
+    "language", "mediaVolume", "alarmVolume", "chat",
+    {"id": "token", "enabled": false}
+  ]
+}
+```
+
+On a new revision the gear screen is rebuilt in place (visibility
+preserved), so order, language and volume sliders reflect the Space
+without an app restart. `settings.get_space_state` also reports the
+effective `settings_order` and `language`, so the Space side can read
+back what the device actually shows. Volume values keep the existing
+semantics: applied once per accepted revision, local slider changes
+afterwards are not fought until the next revision.
 
 Unknown element/page ids and unimplemented fields are stored with the
 settings but reported in the result's `skipped` list; they never crash the

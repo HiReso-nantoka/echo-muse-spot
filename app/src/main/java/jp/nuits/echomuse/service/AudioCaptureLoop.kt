@@ -65,12 +65,16 @@ internal class AudioCaptureLoop(
                     val muteSamples = RealtimeVoiceCall.SAMPLE_RATE * 600 / 1000
 
                     while (isActive && _state.value.hasMicPermission) {
-                        val pcmBytes = record.nextFrame()
+                        val rawFrame = record.nextFrame()
+                        // Software mute: zero frames here so neither wake
+                        // detection nor call audio ever sees real samples,
+                        // even if the HAL ignores AudioManager mic mute.
+                        val pcmBytes = if (_state.value.softwareMicMuted) ByteArray(rawFrame.size) else rawFrame
                         val nowElapsed = SystemClock.elapsedRealtime()
                         silentSamples = if (pcmBytes.all { it == 0.toByte() }) {
                             (silentSamples + pcmBytes.size / 2).coerceAtMost(muteSamples)
                         } else 0
-                        val hwMuted = silentSamples >= muteSamples
+                        val hwMuted = !_state.value.softwareMicMuted && silentSamples >= muteSamples
 
                         val callActive = isCallActive()
                         if (callActive) {
@@ -90,7 +94,7 @@ internal class AudioCaptureLoop(
                         val curState = _state.value
                         val shouldDetect = !callActive && canListen() &&
                             !inCooldown &&
-                            curState.wakeWordEnabled &&
+                            curState.wakeWordEnabled && !curState.softwareMicMuted &&
                             curState.suspendedVmId == null &&
                             curState.isPaired &&
                             curState.effectiveStage == ScreenStage.STANDBY &&

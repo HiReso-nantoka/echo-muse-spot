@@ -134,6 +134,10 @@ data class EchoMuseUiState(
     val wakeSensitivity: WakeSensitivity = WakeSensitivity.DEFAULT,
     val wakeListeningActive: Boolean = false,
     val hardwareMicMuted: Boolean = false,
+    // Software mic mute (tap mic icon / settings / remapped top button).
+    // Persisted; while true wake detection is off, calls cannot start,
+    // and call audio frames are zeroed before leaving the capture loop.
+    val softwareMicMuted: Boolean = false,
     val micRms: Int = 0,
     val lastWakeScore: Float = 0f,
     val callPhase: CallPhase = CallPhase.IDLE,
@@ -141,6 +145,12 @@ data class EchoMuseUiState(
     val hangupSeconds: Int = 0,
     val pinnedNotice: String = "",
     val workStatus: WorkStatus? = null,
+    // Attention notification (approval card / important / info) rendered
+    // as a blinking perimeter ring; see docs/led-notification.md.
+    val notifyStatus: NotifyStatus? = null,
+    // Last notify-card button tapped on the device; Muse reads it back
+    // via status.get_notify. Persisted so a restart does not lose it.
+    val notifyResult: NotifyResult? = null,
     val nightDimEnabled: Boolean = false,
     val videoCallEnabled: Boolean = false,
     val avatarAssets: AvatarAssets = AvatarAssets(),
@@ -402,12 +412,14 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
 - Supports hands-free realtime voice conversations and live captions on screen.
 - Echo Muse can start realtime voice and video calls in side chats. The first text message creates the chat. Echo Muse then targets it by thread ID when starting a call. Users do not need to supply IDs. Never speak IDs.
 - When asked to use a side chat for calls, check `chat.list` for local names. For an existing name use `chat.switch`. To return to main, switch to Main. Use `chat.current` to distinguish the active call from the next one.
+- A side chat created in the app/browser is not in `chat.list` until registered: the device cannot list existing chats. If you know that chat's UUID (e.g. it is the chat you are running in), call `chat.register_existing` {name, thread_id, select:true} to make it the standard destination for future calls. No message is sent by registering.
 - For a new side chat, ask for any missing local name and whether to use it for future calls. Explain that creation sends "$firstMsg" to the new chat and ask permission. If declined, stop. Only after explicit consent call `chat.create` with confirmed=true and select=true for a requested switch (select=false for creation only).
 - Example request "Use a side chat called Living Room from next time" means select Living Room for future calls. If missing, follow the creation steps above. Report success only from the result. Never retry a failed creation automatically.
 - Changing the destination keeps the live call in its original chat. Tell the user to end the call and say "Hey Muse" or tap to start the next one. The selection persists. History is not copied.
 - Supports `echomuse.health` to inspect `sdk_version`, uptime, memory, and wake-word status.
 - Supports `display.card` to pin or clear a short reminder or status note on the ambient clock screen.
 - Push `status.set_work` {working:true, text:"<short summary>"} when starting long background work so standby shows the working avatar and scrolling status; update text on phase changes and push {working:false} when done (default TTL 15 min).
+- Push `status.set_notify` {level:"card"} when an approval card or user decision is waiting, {level:"important"} for important content, {level:"info"} for a plain notice; the standby ring blinks until {level:"clear"} or TTL expiry (default 30 min); the physical LED blink is time-boxed separately (physical_led_seconds, default 120, max 300) and suppressed during calls/wake-word listening because it may gate the mic, while the screen ring continues. Clear it once the user has acted. Add card_id/title/body/actions (JSON array string of {id,label}, max 3) to show a tappable card on standby; the tap result is read back with `status.get_notify`. A device tap only records the choice; it cannot press a Muse platform approval card.
 - Space settings sync: read the settings Space, compare its revision with `settings.get_space_state`, and only when newer push `settings.apply_space` {revision, updatedAt, settings} (strip defaults). Re-sending the same revision is a no-op.
 - Supports `sound.play` to play an MP3 file stored on this VM (up to 512 KiB and 30 seconds).
 - Use `audio.set_volume` for media volume and `audio.set_alarm_volume` for alarm volume (sound.play uses the alarm stream, separate from media) and `display.set_brightness` for system brightness. Both take an integer percent (0-100).
@@ -442,6 +454,21 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             )
         }
         restoreWorkStatus(ctx)
+        val micMuted = ctx.getSharedPreferences("mic_mute", Context.MODE_PRIVATE)
+            .getBoolean("software_mic_muted", false)
+        _state.update { it.copy(softwareMicMuted = micMuted) }
+        applySystemMicMute(micMuted)
+        val notifyPrefs = ctx.getSharedPreferences("notify_card", Context.MODE_PRIVATE)
+        val savedAction = notifyPrefs.getString("action_id", null)
+        if (savedAction != null) {
+            _state.update {
+                it.copy(notifyResult = NotifyResult(
+                    notifyPrefs.getString("card_id", "") ?: "",
+                    savedAction,
+                    notifyPrefs.getLong("at_wall_ms", 0L),
+                ))
+            }
+        }
         ensureBackgroundLoops()
         registerNetworkCallback(ctx)
         ensureWatchdog()
@@ -502,12 +529,20 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         DiagLog.log("work status expired")
     }
 
+    private fun expireNotifyStatusIfNeeded() {
+        val status = _state.value.notifyStatus ?: return
+        if (status.isActive(System.currentTimeMillis())) return
+        _state.update { if (it.notifyStatus == status) it.copy(notifyStatus = null) else it }
+        DiagLog.log("notify status expired")
+    }
+
     private fun ensureWatchdog() {
         if (watchdogJob?.isActive == true) return
         watchdogJob = scope.launch {
             while (isActive) {
                 delay(30_000L)
                 expireWorkStatusIfNeeded()
+                expireNotifyStatusIfNeeded()
                 val st = _state.value
                 if (st.linkConnected) {
                     lastConnectedElapsedMs = SystemClock.elapsedRealtime()
@@ -693,6 +728,68 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         if (enabled) wakePausedForEnd.set(null)
         _state.update { it.copy(wakeWordEnabled = enabled).clearEndWarning() }
         detectorResetRequested.set(true)
+    }
+
+    fun setSoftwareMicMuted(muted: Boolean) {
+        appContext?.getSharedPreferences("mic_mute", Context.MODE_PRIVATE)
+            ?.edit()?.putBoolean("software_mic_muted", muted)?.apply()
+        _state.update { it.copy(softwareMicMuted = muted, wakeListeningActive = if (muted) false else it.wakeListeningActive) }
+        applySystemMicMute(muted)
+        detectorResetRequested.set(true)
+        DiagLog.log("software mic muted=$muted")
+    }
+
+    /**
+     * Records a notify-card button tap from standby, clears the card,
+     * and persists the result for status.get_notify. Returns false when
+     * there is no active card or the action is not one of its buttons
+     * (the built-in "ack"/"later" actions are always accepted).
+     */
+    fun answerNotifyCard(actionId: String): Boolean {
+        val now = System.currentTimeMillis()
+        val active = _state.value.notifyStatus?.takeIf { it.isActive(now) } ?: return false
+        val known = active.actions.any { it.id == actionId } ||
+            actionId == "ack" || actionId == "later"
+        if (!known) return false
+        val result = NotifyResult(active.cardId, actionId, now)
+        appContext?.getSharedPreferences("notify_card", Context.MODE_PRIVATE)?.edit()
+            ?.putString("card_id", result.cardId)
+            ?.putString("action_id", result.actionId)
+            ?.putLong("at_wall_ms", result.atWallMs)?.apply()
+        _state.update { it.copy(notifyStatus = null, notifyResult = result) }
+        DiagLog.log("notify card answered card=${result.cardId} action=$actionId")
+        return true
+    }
+
+    /**
+     * Tap-to-snooze: hide the notify message/card/ring for a few
+     * minutes and restore the mic immediately (physical LED window
+     * closes for good). The notification reappears after the snooze
+     * if its TTL remains. Returns false when nothing is showing.
+     */
+    fun snoozeNotify(minutes: Int = NotifyStatus.DEFAULT_SNOOZE_MINUTES): Boolean {
+        val now = System.currentTimeMillis()
+        val active = _state.value.notifyStatus?.takeIf { it.isShowing(now) } ?: return false
+        val snoozed = active.snoozed(now, minutes)
+        _state.update { if (it.notifyStatus == active) it.copy(notifyStatus = snoozed) else it }
+        DiagLog.log("notify snoozed until=${snoozed.snoozedUntilWallMs}")
+        return true
+    }
+
+    fun toggleSoftwareMicMuted(): Boolean {
+        val next = !_state.value.softwareMicMuted
+        setSoftwareMicMuted(next)
+        return next
+    }
+
+    private fun applySystemMicMute(muted: Boolean) {
+        // Best effort: AudioManager mic mute is global but some HALs ignore
+        // it; the capture loop zeroing is the guarantee for this app.
+        try {
+            appContext?.getSystemService(AudioManager::class.java)?.isMicrophoneMute = muted
+        } catch (e: Exception) {
+            DiagLog.log("setMicrophoneMute($muted) failed: ${e.message}")
+        }
     }
 
     fun setWakeSensitivity(next: WakeSensitivity) {
@@ -923,6 +1020,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 otherProfileUsername = otherProfileUsername(ctx, nextSlot),
                 setupOverrideStep = null,
                 workStatus = null,
+                notifyStatus = null,
                 pinnedNotice = "",
                 linkConnected = false,
                 errorSeverity = ErrorSeverity.NONE,
@@ -931,6 +1029,10 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         }
         refreshStateFromDisk()
         restoreWorkStatus(ctx)
+        val micMuted = ctx.getSharedPreferences("mic_mute", Context.MODE_PRIVATE)
+            .getBoolean("software_mic_muted", false)
+        _state.update { it.copy(softwareMicMuted = micMuted) }
+        applySystemMicMute(micMuted)
         // Cancels the old link loop/session (its ownerGuard captured the old store)
         // and starts a fresh loop against the newly active profile.
         restartLinkLoop(forOwnerKey = newOwnerKey, clearVmCache = true)
@@ -988,6 +1090,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
     fun startVoiceCall(threadId: String? = null, fromWakeWord: Boolean = false): Boolean {
         if (threadId != null && threadId.isBlank()) return false
         if (_state.value.suspendedVmId != null) return false
+        if (_state.value.softwareMicMuted) return false
         val nowElapsed = SystemClock.elapsedRealtime()
         if (nowElapsed < _state.value.postHangupGuardUntilElapsedMs) {
             return false
@@ -2015,6 +2118,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 museName = "Muse",
                 pinnedNotice = "",
                 workStatus = null,
+                notifyStatus = null,
                 transcriptText = "",
                 setupOverrideStep = if (s.hasSdkToken) 2 else 1,
                 errorSeverity = ErrorSeverity.AUTH_REQUIRED,
@@ -2057,7 +2161,8 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         name: String,
         action: ChatAction,
         session: LinkSession? = activeControlLink.get()?.session,
-    ): ChatTargets = chat.changeChat(owner, name, action, session)
+        threadId: String = "",
+    ): ChatTargets = chat.changeChat(owner, name, action, session, threadId)
 
     private fun chatCommands(session: LinkSession, owner: String): List<Command> {
         val firstMsg = s(R.string.chat_first_message, ChatTargets.FIRST_MESSAGE)
@@ -2103,6 +2208,20 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 val action = if (it.getBoolean("select")) ChatAction.CREATE_AND_SELECT else ChatAction.CREATE
                 status(changeChat(owner, it.getString("name"), action, session))
             },
+            Command(
+                "chat.register_existing",
+                "Register an existing Muse side chat (created in the app/browser) as a call destination on Echo Muse, by its thread/chat UUID. " +
+                    "The device cannot list existing chats, so supply the ID. No message is sent. " +
+                    "Set select=true to make it the standard destination for future voice and video calls; the selection persists across restarts.",
+                required = mapOf(
+                    "name" to name,
+                    "thread_id" to Parameter(JsonType.STRING, "UUID of the existing side chat."),
+                    "select" to Parameter(JsonType.BOOLEAN, "Use for future calls if true."),
+                ),
+            ) {
+                val action = if (it.getBoolean("select")) ChatAction.REGISTER_AND_SELECT else ChatAction.REGISTER
+                status(changeChat(owner, it.getString("name"), action, session, it.getString("thread_id")))
+            },
         )
     }
 
@@ -2144,6 +2263,26 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                     "ttl_seconds" to Parameter(JsonType.INTEGER, "Seconds until the status auto-clears (1-3600, default 900)."),
                 ),
             ) { params -> invokeGuarded("status.set_work", params) },
+            Command(
+                name = "status.set_notify",
+                description = "Blink the standby perimeter ring to get the user's attention: level=card (amber double-blink) when an approval card or decision is waiting, level=important (slow red blink) for important content, level=info (gentle cyan pulse) for a plain notice, level=clear to stop. Optional text is shown with the notice. Expires after ttl_seconds (default 1800, max 86400). Clear it once the user has acted. The physical LED blink is separately time-boxed by physical_led_seconds (default 120, max 300) and never runs during a call or wake-word listening, since it may gate the mic; the screen ring continues regardless.",
+                required = mapOf(
+                    "level" to Parameter(JsonType.STRING, "info | important | card | clear."),
+                ),
+                optional = mapOf(
+                    "text" to Parameter(JsonType.STRING, "Short notice text, up to 200 characters."),
+                    "ttl_seconds" to Parameter(JsonType.INTEGER, "Seconds until the blink auto-clears (1-86400, default 1800)."),
+                    "card_id" to Parameter(JsonType.STRING, "Caller-chosen card ID echoed back in the tap result."),
+                    "title" to Parameter(JsonType.STRING, "Card title shown on standby, up to 60 characters."),
+                    "body" to Parameter(JsonType.STRING, "Card body shown on standby, up to 300 characters."),
+                    "physical_led_seconds" to Parameter(JsonType.INTEGER, "Seconds the physical mute LED may blink (0-300, default 120; 0 = screen ring only). Driving it may gate the mic, so it is time-boxed, suppressed during calls and wake-word listening, and auto-restores; the screen ring continues for the full ttl_seconds."),
+                    "actions" to Parameter(JsonType.STRING, "JSON array string of up to 3 {id,label} buttons shown on the card, e.g. [{\"id\":\"approve\",\"label\":\"Approve\"}]. Tapping records the result; read it with status.get_notify."),
+                ),
+            ) { params -> invokeGuarded("status.set_notify", params) },
+            Command(
+                name = "status.get_notify",
+                description = "Report the active notify card and the last card button tapped on this Echo Spot (card_id, action_id, at_wall_ms). Poll after pushing a card with actions; a tap clears the card.",
+            ) { params -> invokeGuarded("status.get_notify", params) },
             Command(
                 name = "settings.get_space_state",
                 description = "Report the Space settings revision and updatedAt currently applied on this Echo Spot (-1 when none). Compare with the settings Space revision before pushing.",
@@ -2359,6 +2498,8 @@ class AdminCommandReceiver : BroadcastReceiver() {
         const val ACTION_START_CALL = "jp.nuits.echomuse.ACTION_START_CALL"
         const val ACTION_HANGUP = "jp.nuits.echomuse.ACTION_HANGUP"
         const val ACTION_TOGGLE_WAKEWORD = "jp.nuits.echomuse.ACTION_TOGGLE_WAKEWORD"
+        const val ACTION_TOGGLE_MIC_MUTE = "jp.nuits.echomuse.ACTION_TOGGLE_MIC_MUTE"
+        const val ACTION_SET_MIC_MUTE = "jp.nuits.echomuse.ACTION_SET_MIC_MUTE"
         // Space settings manual import/state. This receiver is exported
         // only with android.permission.DUMP, so in practice only adb shell
         // / system callers can use it; other apps cannot push settings.
@@ -2413,6 +2554,17 @@ class AdminCommandReceiver : BroadcastReceiver() {
                 EchoMuseRuntime.setWakeWordEnabled(next)
                 resultCode = 0
                 resultData = "OK: wakeWordEnabled=$next"
+            }
+            ACTION_TOGGLE_MIC_MUTE -> {
+                val next = EchoMuseRuntime.toggleSoftwareMicMuted()
+                resultCode = 0
+                resultData = "OK: softwareMicMuted=$next"
+            }
+            ACTION_SET_MIC_MUTE -> {
+                val next = intent.getBooleanExtra("muted", true)
+                EchoMuseRuntime.setSoftwareMicMuted(next)
+                resultCode = 0
+                resultData = "OK: softwareMicMuted=$next"
             }
             ACTION_APPLY_SETTINGS -> {
                 // Extras: json (payload string) or json_base64 (same,

@@ -7,7 +7,7 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.UUID
 
-internal enum class ChatAction { SELECT, CREATE, CREATE_AND_SELECT }
+internal enum class ChatAction { SELECT, CREATE, CREATE_AND_SELECT, REGISTER, REGISTER_AND_SELECT }
 
 /** The label is local. Only the generated ID is used as a Muse thread ID. */
 data class ChatTargets(
@@ -45,6 +45,47 @@ data class ChatTargets(
         // Never forward dictated labels or previous conversations as a prompt.
         send(firstMessage, id)
         return ChatTargets(if (switch) key else selected, threads + (key to id), vm)
+    }
+
+    /**
+     * Register a side chat that already exists in Muse (created in the
+     * app/browser, so this device never saw it). The SDK has no chat-list
+     * API, so the existing thread ID is supplied by the paired Muse or
+     * typed in manually. No message is sent to the chat.
+     */
+    internal fun registerExisting(
+        name: String,
+        threadId: String,
+        switch: Boolean,
+        vm: String,
+        reservedNames: Set<String> = emptySet(),
+    ): ChatTargets {
+        val key = name.trim()
+        if (!validName(key) || isMain(key) || key in reservedNames) {
+            throw CommandFailure("invalid_name", "Enter a name other than Main (1-32 characters)")
+        }
+        val id = threadId.trim().lowercase()
+        val canonical = try {
+            UUID.fromString(id).toString()
+        } catch (_: Exception) {
+            throw CommandFailure("invalid_thread_id", "Thread ID must be a UUID")
+        }
+        if (canonical != id) throw CommandFailure("invalid_thread_id", "Thread ID must be a UUID")
+        if (threads.isNotEmpty() && vm.isNotBlank() && vm != vmId) {
+            throw CommandFailure("vm_changed", "The connected Muse has changed")
+        }
+        val existingName = threads.entries.firstOrNull { it.value == id }?.key
+        if (existingName != null && existingName != key) {
+            throw CommandFailure("duplicate_chat", "That chat is already registered as $existingName")
+        }
+        if (key in threads && threads[key] != id) {
+            throw CommandFailure("duplicate_chat", "A chat destination with that name already exists")
+        }
+        return ChatTargets(
+            selected = if (switch) key else selected,
+            threads = threads + (key to id),
+            vmId = vm.ifBlank { vmId },
+        )
     }
 
     internal fun save(dir: File, owner: String) {

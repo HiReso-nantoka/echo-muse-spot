@@ -20,6 +20,7 @@
     <string name="chat_error_busy">A chat destination change is already in progress.</string>
     <string name="chat_error_create_unconfirmed">Could not confirm creation. Please check in Muse.</string>
     <string name="chat_error_storage">Could not save the chat destination on this device.</string>
+    <string name="chat_error_invalid_thread_id">The chat ID must be a UUID.</string>
     <string name="chat_error_confirmation_required">Confirmation is required before creating a chat.</string>
 
     <string name="perm_expired">Canceled because the time limit expired</string>
@@ -136,6 +137,13 @@
     <string name="dialog_new_chat_title">Create side chat</string>
     <string name="dialog_new_chat_message">This message will be sent to the new chat:\n\"%1$s\"</string>
     <string name="dialog_new_chat_confirm">Create &amp; Switch</string>
+    <string name="dialog_chat_register_button">＋ Register existing</string>
+    <string name="dialog_register_chat_title">Register existing side chat</string>
+    <string name="dialog_register_chat_message">Register a side chat created in the app/browser by its ID, and use it from the next call. No message is sent. Ask Muse to register it for you if typing the ID is hard.</string>
+    <string name="dialog_register_chat_name_hint">Name on this device (e.g. echo chat)</string>
+    <string name="dialog_register_chat_id_hint">Chat ID (UUID)</string>
+    <string name="dialog_register_chat_confirm">Register &amp; Switch</string>
+    <string name="weather_unset_short">No place set</string>
     <string name="dialog_token_counter_initial">0 / 48 chars (starts with mgst_)</string>
     <string name="dialog_token_counter_valid">%1$d / 48 chars ✓ Valid format</string>
     <string name="dialog_token_counter_progress">%1$d / 48 chars</string>
@@ -210,6 +218,9 @@
     <string name="weather_lon_hint">Longitude (optional)</string>
     <string name="weather_ssids_hint">Home Wi-Fi SSIDs, comma-separated (optional)</string>
     <string name="weather_settings_note">Stored only on this device. With home SSIDs set, weather shows only while connected to one of them.</string>
+    <string name="settings_row_sky">Sky background</string>
+    <string name="cd_sky_background">Animated sky background</string>
+    <string name="weather_wind">Wind %1$d km/h</string>
     <string name="weather_range">High %1$d° / Low %2$d°</string>
     <string name="settings_row_space">Space settings</string>
     <string name="settings_space_none">Not synced</string>
@@ -233,4 +244,14 @@
     <string name="page_alarm_none">No alarm time is set.</string>
     <string name="page_battery_body">%1$d%% remaining</string>
     <string name="page_hint">Swipe to change page</string>
+    <string name="standby_action_unmute_tap">Mic OFF — tap mic icon to turn on</string>
+    <string name="settings_row_mic_mute">Mic mute</string>
+    <string name="cd_mic_mute">Microphone mute</string>
+    <string name="cd_mic_off_tap">Microphone off. Tap to turn on</string>
+    <string name="cd_mic_on_tap">Microphone on. Tap to mute</string>
+    <string name="toast_mic_muted">Mic muted</string>
+    <string name="toast_mic_unmuted">Mic on</string>
+    <string name="notify_ack">Got it</string>
+    <string name="notify_later">Later</string>
+    <string name="notify_card_default_title">Notice</string>
 </resources>

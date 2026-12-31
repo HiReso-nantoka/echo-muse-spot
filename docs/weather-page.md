@@ -31,3 +31,17 @@ precipitation probability, next 3 days. Keep text inside the round safe
 area (title/body/hint coordinates in `buildWeatherLayout` are the frame).
 Refresh at most every 30 minutes and only while the page is shown or on
 first swipe after the cache expires.
+
+## Animated sky background (beta.9)
+
+The standby background is a sky synced to the configured place: the
+gradient follows that day's Open-Meteo sunrise/sunset (warm horizon at
+dawn/dusk, blue day, dark night; fixed 06:00/18:00 clock fallback when
+no forecast), with a sun arc by day and moon/stars on clear nights.
+Current weather code drives particles — rain streaks, snow, drifting
+clouds, fog bands, rare thunder flash — and wind speed/direction
+(`wind_speed_10m`/`wind_direction_10m`) tilts and speeds them, so wind
+strength is visible. Settings > 空の背景 toggles it (off restores the
+lake image). Animation is ~20 fps with ≤90 particles, slows under
+auto-dim, and stops (static frame) in manual night mode. Logic:
+`SkyPolicy` in `ui/SkyBackground.kt`, tested by `SkyPolicyTest`.

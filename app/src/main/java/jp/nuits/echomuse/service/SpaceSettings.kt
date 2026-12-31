@@ -42,6 +42,10 @@ internal data class SpaceLocation(
     val kind: String,
     val name: String,
     val note: String,
+    /** Concrete place query (city name) when name is generic like 現在地. */
+    val query: String = "",
+    val lat: Double? = null,
+    val lon: Double? = null,
 )
 
 internal data class SpaceSettingsData(
@@ -64,25 +68,46 @@ internal data class SpaceSettingsData(
     val mediaVolumePercent: Int?,
     val alarmVolumePercent: Int?,
     val brightnessPercent: Int?,
+    /** Device settings-screen row ids in authored order (known ids only). */
+    val settingsOrder: List<String> = emptyList(),
+    /** Settings rows the Space explicitly disabled (enabled/visible false). */
+    val settingsHiddenRows: Set<String> = emptySet(),
+    /** "ja" / "en" when the Space sets the UI language. */
+    val language: String? = null,
     val rawSettingsJson: String,
 ) {
     /** Enabled swipe pages in authored order, excluding the clock itself. */
     val swipePages: List<String>
         get() = pages.filter { it.enabled && it.id != "clock" }.map { it.id }
 
-    /** Location whose name may seed the local weather city, if any. */
-    fun weatherCityCandidate(): String? {
+    /** Place that may seed local weather: concrete city and/or coordinates. */
+    data class WeatherPlace(val city: String, val lat: Double?, val lon: Double?)
+
+    fun weatherPlaceCandidate(): WeatherPlace? {
         val chosen = weatherLocations.firstOrNull { it.id == weatherActiveLocationId }
             ?: weatherLocations.firstOrNull { it.kind == "home" }
+            ?: weatherLocations.firstOrNull { it.kind == "current" }
             ?: weatherLocations.firstOrNull()
             ?: return null
-        val name = chosen.name.trim()
-        if (name.isEmpty() || name.lowercase() in GENERIC_LOCATION_NAMES) return null
-        if (chosen.kind !in setOf("home", "custom", "") &&
+        if (chosen.kind !in setOf("home", "custom", "current", "") &&
             chosen.id != weatherActiveLocationId
         ) return null
-        return name.take(64)
+        val query = chosen.query.trim()
+        val name = chosen.name.trim()
+        val city = when {
+            query.isNotEmpty() && query.lowercase() !in GENERIC_LOCATION_NAMES -> query
+            name.isNotEmpty() && name.lowercase() !in GENERIC_LOCATION_NAMES -> name
+            else -> ""
+        }.take(64)
+        val lat = chosen.lat?.takeIf { it in -90.0..90.0 }
+        val lon = chosen.lon?.takeIf { it in -180.0..180.0 }
+        if (city.isEmpty() && (lat == null || lon == null)) return null
+        return WeatherPlace(city, lat, lon)
     }
+
+    /** Location whose name may seed the local weather city, if any. */
+    fun weatherCityCandidate(): String? =
+        weatherPlaceCandidate()?.city?.ifEmpty { null }
 
     companion object {
         private val GENERIC_LOCATION_NAMES = setOf(
@@ -107,6 +132,31 @@ internal object SpaceSettings {
         "clock", "weather", "schedule", "alarm", "radio", "memo",
         "delivery", "battery", "nowPlaying", "rainRadar",
     )
+
+    /**
+     * Device settings-screen (gear) row ids, in the built-in default order.
+     * The Space mirrors this screen: it may reorder rows via
+     * `settingsOrder` and hide rows with `{id, enabled:false}` entries.
+     * Rows the Space does not mention keep their relative default order
+     * after the mentioned ones, so a partial order never loses a row.
+     */
+    val DEFAULT_SETTINGS_ORDER = listOf(
+        "profile", "chat", "callMode", "wake", "micMute", "sensitivity",
+        "pairing", "token", "update", "language", "mediaVolume",
+        "alarmVolume", "weather", "light", "sky", "space", "boot",
+    )
+    val KNOWN_SETTINGS_ROWS = DEFAULT_SETTINGS_ORDER.toSet()
+
+    /** Resolve the effective row order: authored first, then unmentioned
+     *  defaults, minus hidden rows. Never empty. */
+    fun effectiveSettingsOrder(data: SpaceSettingsData?): List<String> {
+        val authored = data?.settingsOrder.orEmpty()
+            .filter { it in KNOWN_SETTINGS_ROWS }
+        val hidden = data?.settingsHiddenRows.orEmpty()
+        val order = (authored + DEFAULT_SETTINGS_ORDER.filter { it !in authored })
+            .filter { it !in hidden }
+        return order.ifEmpty { DEFAULT_SETTINGS_ORDER }
+    }
 
     /** Incremented whenever settings change in-process (even a forced
      *  re-apply of the same revision), so collectors always re-render. */
@@ -145,6 +195,8 @@ internal object SpaceSettings {
             .put("applied_at_ms", prefs.getLong(KEY_APPLIED_AT_MS, 0L))
             .put("elements", JSONArray(data?.elements?.keys?.toList() ?: emptyList<String>()))
             .put("pages", JSONArray(data?.swipePages ?: emptyList<String>()))
+            .put("settings_order", JSONArray(effectiveSettingsOrder(data)))
+            .put("language", data?.language ?: JSONObject.NULL)
     }
 
     /**
@@ -181,18 +233,45 @@ internal object SpaceSettings {
         if (data.weatherSwipeEnabled != null) appliedFields += "weather.swipeEnabled"
         if (data.showSeconds != null) appliedFields += "layout.showSeconds"
         if (data.pageIndicator != null) appliedFields += "layout.pageIndicator"
-
-        // Weather city: only a concrete place name replaces the local one;
-        // a generic name (自宅 / 現在地 / ...) preserves what is on device.
-        val city = data.weatherCityCandidate()
-        if (city != null) {
+        if (data.settingsOrder.isNotEmpty() || data.settingsHiddenRows.isNotEmpty()) {
+            appliedFields += "settingsOrder"
+        }
+        if (data.language != null) {
+            // Persisted to the same preference the on-device language row
+            // uses; MainActivity recreates itself when it differs from the
+            // running locale, exactly like a local language change.
             val ui = context.getSharedPreferences("ui", Context.MODE_PRIVATE)
-            if (ui.getString("weather_city", "") != city) {
-                ui.edit()
-                    .putString("weather_city", city)
-                    .remove("weather_cache")
-                    .remove("weather_cache_at")
-                    .apply()
+            if (ui.getString("language", "ja") != data.language) {
+                ui.edit().putString("language", data.language).apply()
+            }
+            appliedFields += "language"
+        }
+
+        // Weather place: a concrete city name and/or coordinates replace
+        // the local ones; a generic name (自宅 / 現在地 / ...) without a
+        // query or coordinates preserves what is on device. Stored only
+        // in local preferences, never in the repo.
+        val place = data.weatherPlaceCandidate()
+        if (place != null) {
+            val ui = context.getSharedPreferences("ui", Context.MODE_PRIVATE)
+            val edit = ui.edit()
+            var changed = false
+            if (place.city.isNotEmpty() && ui.getString("weather_city", "") != place.city) {
+                edit.putString("weather_city", place.city)
+                changed = true
+            }
+            if (place.lat != null && place.lon != null) {
+                val latS = place.lat.toString()
+                val lonS = place.lon.toString()
+                if (ui.getString("weather_lat", "") != latS ||
+                    ui.getString("weather_lon", "") != lonS
+                ) {
+                    edit.putString("weather_lat", latS).putString("weather_lon", lonS)
+                    changed = true
+                }
+            }
+            if (changed) {
+                edit.remove("weather_cache").remove("weather_cache_at").apply()
             }
             appliedFields += "weather.city"
         }
@@ -355,17 +434,34 @@ internal object SpaceSettings {
         val design = settings.optJSONObject("design")
         val audio = settings.optJSONObject("audio")
         val display = settings.optJSONObject("display")
+        val ui = settings.optJSONObject("ui")
+        val general = settings.optJSONObject("general")
+        val settingsSection = settings.optJSONObject("settings")
 
         val locations = mutableListOf<SpaceLocation>()
         val locationArray = weather?.optJSONArray("locations")
         if (locationArray != null) {
             for (i in 0 until minOf(locationArray.length(), 32)) {
                 val l = locationArray.optJSONObject(i) ?: continue
+                fun num(vararg keys: String): Double? =
+                    keys.firstNotNullOfOrNull { k ->
+                        when (val v = l.opt(k)) {
+                            is Number -> v.toDouble()
+                            is String -> v.trim().toDoubleOrNull()
+                            else -> null
+                        }
+                    }
                 locations += SpaceLocation(
                     id = l.optString("id", "").trim().take(48),
                     kind = l.optString("kind", "").trim().lowercase().take(24),
                     name = l.optString("name", "").trim().take(64),
                     note = l.optString("note", "").trim().take(128),
+                    query = listOf("query", "city", "place", "address")
+                        .firstNotNullOfOrNull { k ->
+                            l.optString(k, "").trim().ifBlank { null }
+                        }?.take(64) ?: "",
+                    lat = num("lat", "latitude"),
+                    lon = num("lon", "lng", "longitude"),
                 )
             }
         }
@@ -379,6 +475,44 @@ internal object SpaceSettings {
             paths.firstNotNullOfOrNull { (obj, key) ->
                 if (obj != null && obj.has(key)) parsePercent(obj.opt(key)) else null
             }
+
+        // Settings-screen row order. Accepted shapes:
+        //   "settingsOrder": ["language", "mediaVolume", ...]
+        //   "settingsOrder": [{"id":"language"}, {"id":"token","enabled":false}]
+        //   also under settings.settings.order / ui.settingsOrder.
+        val orderArray = settings.optJSONArray("settingsOrder")
+            ?: settings.optJSONArray("settings_order")
+            ?: settingsSection?.optJSONArray("order")
+            ?: settingsSection?.optJSONArray("settingsOrder")
+            ?: ui?.optJSONArray("settingsOrder")
+        val settingsOrder = mutableListOf<String>()
+        val settingsHidden = mutableSetOf<String>()
+        if (orderArray != null) {
+            for (i in 0 until minOf(orderArray.length(), 64)) {
+                val entry = orderArray.optJSONObject(i)
+                val rawId = entry?.optString("id", "")
+                    ?: orderArray.optString(i, "")
+                val id = normalizeSettingsRowId(rawId) ?: continue
+                val enabled = entry?.let {
+                    it.optBooleanLoose("enabled", true) &&
+                        it.optBooleanLoose("visible", true)
+                } ?: true
+                if (!enabled) {
+                    settingsHidden += id
+                    settingsOrder.remove(id)
+                } else if (id !in settingsHidden && id !in settingsOrder) {
+                    settingsOrder += id
+                }
+            }
+        }
+
+        val language = listOf(
+            settings to "language", settings to "locale",
+            ui to "language", ui to "locale",
+            general to "language", general to "locale",
+        ).firstNotNullOfOrNull { (obj, key) ->
+            obj?.optString(key, "")?.let { normalizeLanguage(it) }
+        }
 
         return SpaceSettingsData(
             revision = revision,
@@ -413,15 +547,75 @@ internal object SpaceSettings {
                 audio to "mediaVolume", audio to "musicVolume",
                 audio to "media_volume", audio to "music_volume",
                 audio to "volume",
+                settings to "mediaVolume", settings to "musicVolume",
+                ui to "mediaVolume",
             ),
             alarmVolumePercent = percentAt(
                 audio to "alarmVolume", audio to "alarm_volume",
+                settings to "alarmVolume", ui to "alarmVolume",
             ),
             brightnessPercent = percentAt(
                 display to "brightness", display to "brightnessPercent",
             ),
+            settingsOrder = settingsOrder,
+            settingsHiddenRows = settingsHidden,
+            language = language,
             rawSettingsJson = settings.toString(),
         )
+    }
+
+    /** Canonical settings row id from Space spellings, or null if unknown. */
+    internal fun normalizeSettingsRowId(raw: String?): String? {
+        val key = raw?.trim()?.lowercase()
+            ?.replace("-", "")?.replace("_", "")?.replace(" ", "")
+            ?: return null
+        if (key.isEmpty()) return null
+        return SETTINGS_ROW_ALIASES[key]
+    }
+
+    private val SETTINGS_ROW_ALIASES: Map<String, String> = buildMap {
+        for (id in DEFAULT_SETTINGS_ORDER) put(id.lowercase(), id)
+        putAll(
+            mapOf(
+                "account" to "profile", "profiles" to "profile",
+                "subchat" to "chat", "destination" to "chat",
+                "conversation" to "chat", "chatdestination" to "chat",
+                "call" to "callMode", "mode" to "callMode",
+                "videocall" to "callMode",
+                "wakeword" to "wake", "wakeuplistening" to "wake",
+                "mute" to "micMute", "mic" to "micMute",
+                "microphone" to "micMute", "micmute" to "micMute",
+                "wakesensitivity" to "sensitivity",
+                "pair" to "pairing", "repair" to "pairing",
+                "sdktoken" to "token",
+                "updates" to "update", "version" to "update",
+                "lang" to "language", "locale" to "language",
+                "volume" to "mediaVolume", "musicvolume" to "mediaVolume",
+                "mediavol" to "mediaVolume",
+                "alarmvol" to "alarmVolume",
+                "weatherlocation" to "weather", "weatherplace" to "weather",
+                "lux" to "light", "ambientlight" to "light",
+                "brightnesssensor" to "light",
+                "skybackground" to "sky", "background" to "sky",
+                "spacesettings" to "space", "sync" to "space",
+                "bootscreen" to "boot", "homeapp" to "boot",
+                "startup" to "boot",
+            ),
+        )
+    }
+
+    /** "ja" / "en" from Space spellings, or null when unset/unknown. */
+    internal fun normalizeLanguage(raw: String?): String? {
+        val value = raw?.trim()?.lowercase() ?: return null
+        return when {
+            value.isEmpty() -> null
+            value == "ja" || value.startsWith("ja-") ||
+                value.startsWith("ja_") || value == "日本語" ||
+                value == "japanese" -> "ja"
+            value == "en" || value.startsWith("en-") ||
+                value.startsWith("en_") || value == "english" -> "en"
+            else -> null
+        }
     }
 
     /** 0..100 percent; a fractional 0..1 value is read as a ratio. */
