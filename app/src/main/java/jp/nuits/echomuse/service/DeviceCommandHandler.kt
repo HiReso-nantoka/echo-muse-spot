@@ -4,22 +4,20 @@ import android.content.Context
 import android.media.AudioManager
 import android.os.SystemClock
 import android.provider.Settings
-import kotlin.math.roundToInt
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.update
 import jp.nuits.echomuse.BuildConfig
-import jp.nuits.echomuse.customwake.WakeCommandException
-import jp.nuits.echomuse.customwake.WakeEngine
 import jp.nuits.muse.protocol.CommandFailure
 import jp.nuits.muse.protocol.GadgetStateStore
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import org.json.JSONObject
+import kotlin.math.roundToInt
 
 internal class DeviceCommandHandler(
     private val _state: MutableStateFlow<EchoMuseUiState>,
     private val store: () -> GadgetStateStore?,
     private val appContext: () -> Context?,
     private val closeSoundPlayer: () -> Unit,
-    private val wakeEngine: () -> WakeEngine? = { null },
+    private val wakeCommands: WakeCommandController,
 ) {
     private fun GadgetStateStore.matchesPairing(owner: String) = loadPairing()?.pairingId == owner
 
@@ -38,16 +36,11 @@ internal class DeviceCommandHandler(
                 if (!MediaControls.hasAccess(ctx)) throw CommandPermissions.missingAccess()
                 MediaControls.execute(ctx, name)
             }
-            WakeEngine.isWakeCommandName(name) -> {
+            WakeCommandController.isWakeCommandName(name) -> {
                 if (ownerKey == null || store()?.matchesPairing(ownerKey) != true) {
                     throw CommandFailure("unpaired", "unpaired")
                 }
-                val engine = wakeEngine() ?: throw CommandFailure("unavailable", "device unavailable")
-                try {
-                    engine.executeCommand(name, params)
-                } catch (e: WakeCommandException) {
-                    throw CommandFailure(e.code, e.message)
-                }
+                wakeCommands.execute(name, params)
             }
             name == "audio.set_volume" || name == "display.set_brightness" -> {
                 val value = (params.opt("percent") as? Number)?.toDouble()

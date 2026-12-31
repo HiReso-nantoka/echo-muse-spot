@@ -1,6 +1,5 @@
 package jp.nuits.echomuse.service
 
-import jp.nuits.echomuse.customwake.WAKE_TEST_STEPS
 import jp.nuits.muse.protocol.RealtimeVoiceCall
 
 /** Thresholds use hundredths so that repeated +/- taps never drift. */
@@ -57,7 +56,7 @@ internal class WakeMeasurement(val request: WakeTest) {
     private var detected = false
     private var preparedFrames = 0
     private val prepareTarget = if (request.kind == WakeTest.Kind.STANDARD) PREPARE_FRAMES else CUSTOM_PREPARE_FRAMES
-    private val durationMs = if (request.kind == WakeTest.Kind.STANDARD) 3000 else WAKE_TEST_STEPS * 80
+    private val durationMs = if (request.kind == WakeTest.Kind.STANDARD) 3000 else 38 * 80
 
     /**
      * [captureEndElapsedMs] is when the frame was recorded, not when it was read, so a late

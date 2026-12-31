@@ -336,4 +336,64 @@ class DeviceControlsTest {
         assertEquals(5_000L, EchoMuseRuntime.callSilenceConfigFor(wakeGeneration = 1L).initialTimeoutMs)
         assertEquals(7_000L, EchoMuseRuntime.callSilenceConfigFor(wakeGeneration = null).initialTimeoutMs)
     }
+
+    @Test fun wakeCommandControllerRoutesDraftEnrollmentRenameAndRetrainOnRemove() {
+        val dir = kotlin.io.path.createTempDirectory().toFile()
+        val file = java.io.File(dir, "wake.json")
+        val engine = jp.nuits.echomuse.customwake.WakeEngine(
+            store = jp.nuits.echomuse.customwake.WakeStore(file),
+            assetLoader = { ByteArray(1) },
+        )
+        var draft: WakeDialogDraft? = null
+        val enrollments = mutableListOf<WakeEnrollmentRequest>()
+        val retrained = mutableListOf<Int>()
+        val returnTarget: WakeReturnTarget = WakeReturnTarget.WakeManage(1)
+        val ctrl = WakeCommandController(
+            engineProvider = { engine },
+            standardWakeLabel = { "Hey Muse" },
+            defaultMemberLabel = { "Member $it" },
+            currentDraft = { draft },
+            currentReturnTarget = { returnTarget },
+            onDraftChanged = { draft = it },
+            onEnrollmentRequested = { enrollments += it },
+            onMemberRemovedRetrain = { retrained += it },
+        )
+        try {
+            // 1. Draft -> Enrollment preserves returnTarget
+            ctrl.execute("wakeword.set_draft", JSONObject().put("mode", "new").put("wake_name", "へいくろすけ"))
+            assertEquals("へいくろすけ", draft?.wakeName)
+            ctrl.execute("wakeword.set_draft", JSONObject().put("member_name", "パパ"))
+            val ack = ctrl.execute("wakeword.start_enrollment", JSONObject().put("mode", "new"))
+            assertTrue(ack.getBoolean("ok"))
+            assertEquals(1, enrollments.size)
+            assertEquals(returnTarget, enrollments.single().returnTarget)
+            assertEquals("パパ", enrollments.single().memberName)
+
+            // 2. Commit 2 speakers -> rename -> remove_member triggers background retrain
+            var d1 = jp.nuits.echomuse.customwake.SpeakerDraft(alias = "パパ")
+            var d2 = jp.nuits.echomuse.customwake.SpeakerDraft(alias = "ママ")
+            repeat(5) { i ->
+                d1 = d1.appendUtterance(jp.nuits.echomuse.customwake.EnrolledUtterance("p$i"))
+                d2 = d2.appendUtterance(jp.nuits.echomuse.customwake.EnrolledUtterance("m$i"))
+            }
+            val p = engine.commitNewProfile("へいくろすけ", d1, newHouseholdSounds = listOf("h1", "h2", "h3"))
+            engine.commitAddedSpeaker(p.number, d2)
+
+            val renamed = ctrl.execute(
+                "wakeword.rename",
+                JSONObject().put("wake_name", "ねえくろすけ").put("member_name", "パパ").put("new_member_name", "お父さん"),
+            )
+            assertEquals("ねえくろすけ", renamed.getJSONObject("custom").getString("name"))
+            assertEquals("お父さん", renamed.getJSONObject("custom").getJSONArray("members").getJSONObject(0).getString("name"))
+
+            val removed = ctrl.execute("wakeword.remove_member", JSONObject().put("member_name", "ママ"))
+            assertTrue(removed.getBoolean("retraining"))
+            assertEquals(listOf(p.number), retrained)
+            assertEquals(1, removed.getJSONObject("custom").getJSONArray("members").length())
+        } finally {
+            engine.close()
+            file.delete()
+            dir.delete()
+        }
+    }
 }

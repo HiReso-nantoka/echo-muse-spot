@@ -45,6 +45,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import jp.nuits.echomuse.R
 import jp.nuits.echomuse.audio.EarconPlayer
+import jp.nuits.echomuse.audio.WakeCuePlayer
 import jp.nuits.echomuse.ui.MainActivity
 import jp.nuits.muse.audio.AndroidPcm24kTrack
 import kotlinx.coroutines.withTimeoutOrNull
@@ -83,15 +84,8 @@ import jp.nuits.muse.protocol.streamTts
 import jp.nuits.muse.rtc.RealtimeVideoCall
 import jp.nuits.muse.video.AndroidH264SurfaceDecoder
 import jp.nuits.muse.wakeword.PreRollFrameBuffer
-import jp.nuits.muse.wakeword.WakeWordDetector
-import jp.nuits.echomuse.customwake.StandardWakeDetector
-import jp.nuits.echomuse.customwake.WakeCommandException
-import jp.nuits.echomuse.customwake.WakeCommandParam
-import jp.nuits.echomuse.customwake.WakeDialogDraft
-import jp.nuits.echomuse.customwake.WakeDialogMode
 import jp.nuits.echomuse.customwake.WakeEngine
-import jp.nuits.echomuse.customwake.WakeEnrollmentRequest
-import jp.nuits.echomuse.customwake.WakeParamType
+import jp.nuits.echomuse.customwake.WakeSensitivity
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.Closeable
@@ -294,18 +288,36 @@ object EchoMuseRuntime {
 
     internal fun requireWakeEngine(): WakeEngine = checkNotNull(wakeEngine) { "WakeEngine not initialized" }
 
-    private fun sdkStandardWakeDetector(): StandardWakeDetector {
-        val delegate = WakeWordDetector()
-        return object : StandardWakeDetector {
-            override fun setSuppressed(suppressed: Boolean) = delegate.setSuppressed(suppressed)
-            override fun resetWithThreshold(cutoff: Float) = delegate.resetWithThreshold(cutoff)
-            override fun resetWindow(cutoff: Float) = delegate.resetWindow(cutoff)
-            override fun reset() = delegate.reset()
-            override fun feed24k(pcm: ShortArray, size: Int) = delegate.feed24k(pcm, size)
-            override fun feedPcm(pcm: ByteArray, sampleRateHz: Int) = delegate.feedPcm(pcm, sampleRateHz)
-            override fun takePeakScore() = delegate.takePeakScore()
-            override fun takePeakWindowMean() = delegate.takePeakWindowMean()
-            override fun close() = delegate.close()
+    private val wakeCommandController = WakeCommandController(
+        engineProvider = { wakeEngine },
+        standardWakeLabel = { s(R.string.wake_default, "Hey Muse") },
+        defaultMemberLabel = { num -> sf(R.string.cw_member_default, "Member %1\$d", num) },
+        currentDraft = { _state.value.wakeDialogDraft },
+        currentReturnTarget = { _state.value.pendingWakeReturnTarget },
+        onDraftChanged = { draft -> _state.update { it.copy(wakeDialogDraft = draft) } },
+        onEnrollmentRequested = ::onWakeEnrollmentRequested,
+        onMemberRemovedRetrain = ::retrainAfterVoiceMemberRemoval,
+    )
+
+    private var voiceRetrainJob: Job? = null
+
+    private fun retrainAfterVoiceMemberRemoval(modelNumber: Int) {
+        val engine = wakeEngine ?: return
+        voiceRetrainJob?.cancel()
+        voiceRetrainJob = scope.launch {
+            try {
+                val profile = engine.store.library.profileOrNull(modelNumber) ?: return@launch
+                if (!engine.store.library.canTrain(profile)) return@launch
+                val candidate = engine.trainOnDevice(modelNumber = modelNumber)
+                val level = profile.sensitivityLevel.coerceIn(WakeSensitivity.MIN_LEVEL, WakeSensitivity.MAX_LEVEL)
+                val cutoff = WakeSensitivity.thresholdForLevel(candidate.evaluation.recommendedThreshold, level)
+                engine.applyTrainedCandidate(candidate, cutoff, level)
+                Log.i(TAG, "Background retrain completed after voice member removal (model=$modelNumber)")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Background retrain after voice member removal failed: ${e.message}")
+            }
         }
     }
 
@@ -352,7 +364,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
 - Supports `sound.play` to play an MP3 file stored on this VM (up to 512 KiB and 30 seconds).
 - Use `audio.set_volume` for media volume and `display.set_brightness` for system brightness. Both take an integer percent (0-100).
 - Use `media.play`, `media.pause`, `media.next`, `media.previous`, and `media.now_playing` for the active Android media player. Use pause for stop requests. These commands cannot launch a player.
-${WakeEngine.defaultGuideSection(s(R.string.wake_default, "Hey Muse"))}
+${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))}
 - On permission_required, explain the requested access and ask the user to allow it and return to Echo Muse. On permission_pending, wait for the user. Do not repeat the command or claim success. The device retries once on return and displays the result locally."""
 
     fun initialize(context: Context) {
@@ -360,14 +372,15 @@ ${WakeEngine.defaultGuideSection(s(R.string.wake_default, "Hey Muse"))}
         synchronized(this) {
             if (appContext == null) {
                 appContext = ctx
+                WakeCuePlayer.onCuePlayback = { durationMs ->
+                    soundEchoGuard.suppressFor(durationMs + SOUND_ECHO_TAIL_MS)
+                }
                 val engine = WakeEngine(
                     context = ctx,
-                    standardDetectorFactory = ::sdkStandardWakeDetector,
-                    standardWakeLabel = { s(R.string.wake_default, "Hey Muse") },
                     onLibraryChanged = ::refreshFamilySettings,
-                    onDialogDraftChanged = { draft -> _state.update { it.copy(wakeDialogDraft = draft) } },
-                    onEnrollmentRequested = ::onWakeEnrollmentRequested,
                 )
+                runCatching { engine.verifyRequiredAssets() }
+                    .onFailure { Log.e(TAG, "Custom wake-word assets missing: ${it.message}") }
                 wakeEngine = engine
                 val prefs = ctx.getSharedPreferences("wake", Context.MODE_PRIVATE)
                 val wakeEnabled = prefs.getBoolean("enabled", true)
@@ -694,13 +707,27 @@ ${WakeEngine.defaultGuideSection(s(R.string.wake_default, "Hey Muse"))}
     }
 
     fun consumePendingWakeEnrollment(id: Long): WakeEnrollmentRequest? {
-        val consumed = wakeEngine?.consumePendingEnrollment(id)
-        wakeEngine?.clearDialogDraft()
-        _state.update {
-            it.copy(
-                pendingWakeEnrollment = if (it.pendingWakeEnrollment?.id == id) null else it.pendingWakeEnrollment,
-                wakeDialogDraft = null,
-            )
+        var consumed: WakeEnrollmentRequest? = null
+        _state.update { s ->
+            if (s.pendingWakeEnrollment?.id == id) {
+                consumed = s.pendingWakeEnrollment
+                s.copy(
+                    pendingWakeEnrollment = null,
+                    pendingWakeReturnTarget = null,
+                    wakeDialogDraft = null,
+                )
+            } else {
+                s
+            }
+        }
+        return consumed
+    }
+
+    fun consumePendingWakeReturnTarget(): WakeReturnTarget? {
+        var consumed: WakeReturnTarget? = null
+        _state.update { s ->
+            consumed = s.pendingWakeReturnTarget
+            if (consumed != null) s.copy(pendingWakeReturnTarget = null) else s
         }
         return consumed
     }
@@ -725,7 +752,9 @@ Echo Show 5 の呼び方「$existingWakeName」に、ほかの家族の声を追
 3. 次の発話でお名前を聞いたら、すぐ `wakeword.set_draft(mode="add_member", wake_name="$existingWakeName", member_name=名前)` を呼び出し、続けて `wakeword.start_enrollment(mode="add_member", wake_name="$existingWakeName", member_name=名前)` を呼び出して「〇〇さんの声を登録しますね。録音画面へ切り替えます。」と一言伝えて終える。
         """.trimIndent()
         WakeDialogMode.EDIT -> {
-            val members = wakeEngine?.store?.library?.primaryProfile?.speakers
+            val lib = wakeEngine?.store?.library
+            val primary = lib?.let { it.active ?: it.profiles.firstOrNull() }
+            val members = primary?.speakers
                 ?.joinToString("、") { it.alias.ifBlank { "${it.number}人目" } }.orEmpty()
             """
 [Echo Show 5 呼び方・家族名の編集ウィザード開始]
@@ -742,7 +771,10 @@ Echo Show 5 の呼び方「$existingWakeName」の反応を調整します。今
         """.trimIndent()
     }
 
-    fun startWakeSetupCall(mode: WakeDialogMode): Boolean {
+    fun startWakeSetupCall(
+        mode: WakeDialogMode,
+        returnTarget: WakeReturnTarget = WakeReturnTarget.WakeHome,
+    ): Boolean {
         val st = _state.value
         val control = activeControlLink.get()
         if (!st.linkConnected || !st.isPaired || st.suspendedVmId != null || !st.hasMicPermission || control == null) {
@@ -754,15 +786,17 @@ Echo Show 5 の呼び方「$existingWakeName」の反応を調整します。今
         }
         endWakeTuning()
         val existingWake = if (mode != WakeDialogMode.NEW) {
-            engine.store.library.primaryProfile?.name.orEmpty()
+            val lib = engine.store.library
+            (lib.active ?: lib.profiles.firstOrNull())?.name.orEmpty()
         } else {
             ""
         }
         val destination = st.chats?.threadId
-        engine.clearPendingEnrollment()
         _state.update {
             it.copy(
                 pendingWakeEnrollment = null,
+                pendingWakeReturnTarget = returnTarget,
+                wakeDialogDraft = WakeDialogDraft(mode = mode, wakeName = existingWake),
                 callPhase = CallPhase.CONNECTING,
                 transcriptText = "",
                 hangupSeconds = 0,
@@ -770,7 +804,6 @@ Echo Show 5 の呼び方「$existingWakeName」の反応を調整します。今
                 errorMessage = "",
             )
         }
-        engine.setDialogDraft(WakeDialogDraft(mode = mode, wakeName = existingWake))
         wakeDisplayAndBringToFront()
 
         val wizardPrompt = buildWakeWizardPrompt(mode, existingWake)
@@ -835,7 +868,6 @@ Echo Show 5 の呼び方「$existingWakeName」の反応を調整します。今
                     initialTranscript = openingText,
                 )
                 if (!started) {
-                    engine.clearDialogDraft()
                     resetCallState(SystemClock.elapsedRealtime())
                 }
             } catch (e: CancellationException) {
@@ -848,7 +880,6 @@ Echo Show 5 の呼び方「$existingWakeName」の反応を調整します。今
                     initialTranscript = openingText,
                 )
                 if (!started) {
-                    engine.clearDialogDraft()
                     resetCallState(SystemClock.elapsedRealtime())
                 }
             } finally {
@@ -1140,7 +1171,6 @@ Echo Show 5 の呼び方「$existingWakeName」の反応を調整します。今
         CallDiagnostics.record("call", if (wakeGeneration != null) "wake" else "manual")
         wakeDisplayAndBringToFront()
         if (wakeSetupMode == null) {
-            wakeEngine?.clearDialogDraft()
             EarconPlayer.playWakeChime()
         }
 
@@ -1152,6 +1182,7 @@ Echo Show 5 の呼び方「$existingWakeName」の反応を調整します。今
                     hangupSeconds = 0,
                     transcriptText = initialTranscript,
                     wakeDialogDraft = if (wakeSetupMode == null) null else s.wakeDialogDraft,
+                    pendingWakeReturnTarget = if (wakeSetupMode == null) null else s.pendingWakeReturnTarget,
                     liveVideoActive = false,
                     videoTransport = "",
                     errorSeverity = ErrorSeverity.NONE,
@@ -1460,7 +1491,6 @@ Echo Show 5 の呼び方「$existingWakeName」の反応を調整します。今
                 if (endedAsActiveCall) {
                     enrollmentHangupJob?.cancel()
                     enrollmentHangupJob = null
-                    wakeEngine?.clearDialogDraft()
                     closeSoundPlayer()
                     soundEchoGuard.suppressFor(END_CHIME_MUTE_MS)
                     resetCallState(SystemClock.elapsedRealtime() + POST_HANGUP_GUARD_MS)
@@ -1551,7 +1581,7 @@ Echo Show 5 の呼び方「$existingWakeName」の反応を調整します。今
             }
         }
 
-        resetCallState(guardUntil)
+        resetCallState(guardUntil, clearPendingEnrollment = reason == "wake_dialog_cancel")
         if (wasActive) {
             closeSoundPlayer()
             soundEchoGuard.suppressFor(END_CHIME_MUTE_MS)
@@ -1563,8 +1593,7 @@ Echo Show 5 の呼び方「$existingWakeName」の反応を調整します。今
         if (wasActive) resumeAfterCall(700L)
     }
 
-    private fun resetCallState(guardUntil: Long) {
-        wakeEngine?.clearDialogDraft()
+    private fun resetCallState(guardUntil: Long, clearPendingEnrollment: Boolean = false) {
         preRollBuffer.reset()
         wakeCalls.reset()
         h264Decoder.resetSession()
@@ -1572,6 +1601,7 @@ Echo Show 5 の呼び方「$existingWakeName」の反応を調整します。今
             it.copy(
                 callPhase = CallPhase.IDLE,
                 wakeDialogDraft = null,
+                pendingWakeEnrollment = if (clearPendingEnrollment) null else it.pendingWakeEnrollment,
                 soundEffectActive = false,
                 hangupSeconds = 0,
                 micRms = 0,
@@ -2155,23 +2185,8 @@ Echo Show 5 の呼び方「$existingWakeName」の反応を調整します。今
         val percentParam = mapOf(
             "percent" to Parameter(JsonType.INTEGER, "Absolute percentage from 0 to 100 inclusive."),
         )
-        fun Map<String, WakeCommandParam>.toSdkParams() = mapValues { (_, p) ->
-            val t = when (p.type) {
-                WakeParamType.STRING -> JsonType.STRING
-                WakeParamType.INTEGER -> JsonType.INTEGER
-                WakeParamType.BOOLEAN -> JsonType.BOOLEAN
-            }
-            Parameter(t, p.description)
-        }
-        val wakeCommands = WakeEngine.commandSpecsFor {
-            wakeEngine ?: throw WakeCommandException("unavailable", "device unavailable")
-        }.map { spec ->
-            Command(
-                name = spec.name,
-                description = spec.description,
-                required = spec.required.toSdkParams(),
-                optional = spec.optional.toSdkParams(),
-            ) { params -> invokeGuarded(spec.name, params) }
+        val wakeCommands = WakeCommandController.buildCommands { cmdName, params ->
+            invokeGuarded(cmdName, params)
         }
         return listOf(
             session.soundPlayCommand(player),
@@ -2220,7 +2235,7 @@ Echo Show 5 の呼び方「$existingWakeName」の反応を調整します。今
         }
     }
 
-    private val deviceCommands = DeviceCommandHandler(_state, { store }, { appContext }, ::closeSoundPlayer, { wakeEngine })
+    private val deviceCommands = DeviceCommandHandler(_state, { store }, { appContext }, ::closeSoundPlayer, wakeCommandController)
 
     internal fun executeDeviceCommand(
         name: String,

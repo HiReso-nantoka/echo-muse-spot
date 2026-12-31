@@ -6,7 +6,7 @@ plugins {
 }
 
 val museGadgetSdkVersion = "v0.5.0"
-val customWakeVersion = "v0.1.0"
+val customWakeVersion = "v0.2.0"
 val ortVersion = "1.24.3"
 
 // Fetch immutable openWakeWord ONNX feature-extraction models & ONNX Runtime notices at build time
