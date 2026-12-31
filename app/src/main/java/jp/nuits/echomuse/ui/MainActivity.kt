@@ -65,6 +65,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import jp.nuits.echomuse.customwake.CustomWakeHost
+import jp.nuits.echomuse.customwake.CustomWakeView
+import jp.nuits.echomuse.customwake.WakeDialogMode
+import jp.nuits.echomuse.customwake.WakeDialogPhase
+import jp.nuits.echomuse.customwake.WakeDialogView
+import jp.nuits.echomuse.customwake.WakeScoreChartView
+import jp.nuits.echomuse.customwake.R as CustomWakeR
 import jp.nuits.echomuse.service.CallPhase
 import jp.nuits.echomuse.service.CommandPermissions
 import jp.nuits.echomuse.service.EchoMuseRuntime
@@ -314,9 +321,13 @@ class MainActivity : Activity() {
     private lateinit var tokenStatus: TextView
     private lateinit var pairStatus: TextView
     private lateinit var wakeSwitch: android.widget.Switch
+    private lateinit var wakeName: TextView
+    private lateinit var customWakeView: CustomWakeView
+    private lateinit var wakeDialogView: WakeDialogView
     private lateinit var chatButton: TextView
     private lateinit var chatLabel: TextView
     private var chatDialog: AlertDialog? = null
+    private lateinit var callLimitButton: TextView
     private lateinit var modeButtons: List<TextView>
     private lateinit var sensitivityRow: LinearLayout
     private lateinit var sensitivityValue: TextView
@@ -399,10 +410,14 @@ class MainActivity : Activity() {
         val intent = if (command.brightness) {
             Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:$packageName"))
         } else {
-            Intent(Settings.ACTION_NOTIFICATION_LISTENER_DETAIL_SETTINGS).putExtra(
-                Settings.EXTRA_NOTIFICATION_LISTENER_COMPONENT_NAME,
-                ComponentName(this, MediaAccessService::class.java).flattenToString(),
-            )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Intent(Settings.ACTION_NOTIFICATION_LISTENER_DETAIL_SETTINGS).putExtra(
+                    Settings.EXTRA_NOTIFICATION_LISTENER_COMPONENT_NAME,
+                    ComponentName(this, MediaAccessService::class.java).flattenToString(),
+                )
+            } else {
+                Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+            }
         }
         return try {
             startActivity(intent)
@@ -450,7 +465,8 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         if (::settingsOverlay.isInitialized && settingsOverlay.visibility == View.VISIBLE) {
-            if (tuning.visibility == View.VISIBLE) EchoMuseRuntime.endWakeTuning()
+            if (customWakeView.visibility == View.VISIBLE) customWakeView.goBack()
+            else if (tuning.visibility == View.VISIBLE) EchoMuseRuntime.endWakeTuning()
             else settingsOverlay.visibility = View.GONE
             return
         }
@@ -476,6 +492,7 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        customWakeView.exit()
         if (EchoMuseRuntime.state.value.wakeTuning) EchoMuseRuntime.endWakeTuning()
         EchoMuseRuntime.commandPermissions.openSettings = null
         resumed = false
@@ -496,9 +513,22 @@ class MainActivity : Activity() {
     }
 
     private fun applyImmersiveFullscreen() {
-        window.insetsController?.let { ctrl ->
-            ctrl.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
-            ctrl.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.insetsController?.let { ctrl ->
+                ctrl.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+                ctrl.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            }
+        } else {
+            // Android 9-10 (Fire OS 7) has no WindowInsetsController
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = (
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_FULLSCREEN
+                )
         }
     }
 
@@ -530,6 +560,22 @@ class MainActivity : Activity() {
         rootFrame = FrameLayout(this).apply {
             setBackgroundColor(0xFF11172E.toInt())
         }
+        // The window may still be portrait here, so take the landscape size from the physical display.
+        val screen = android.graphics.Point().also {
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay.getRealSize(it)
+        }
+        val screenW = maxOf(screen.x, screen.y)
+        val screenH = minOf(screen.x, screen.y)
+        val uiScale = minOf(screenW / 960f, screenH / 480f)
+        extraH = (kotlin.math.ceil(screenH / uiScale).toInt() - 480).coerceAtLeast(0)
+        val stage = FrameLayout(this).apply {
+            pivotX = 0f
+            pivotY = 0f
+            scaleX = uiScale
+            scaleY = uiScale
+            translationX = (screenW - 960 * uiScale) / 2f
+        }
 
         standbyContainer = buildStandbyLayout()
         callContainer = buildCallLayout()
@@ -537,10 +583,31 @@ class MainActivity : Activity() {
         suspendedPanel = buildSuspendedLayout()
         settingsList = buildSettingsList()
         tuning = WakeTuning()
+        customWakeView = CustomWakeView(
+            context = this,
+            scope = uiScope,
+            engine = EchoMuseRuntime.requireWakeEngine(),
+            host = object : CustomWakeHost {
+                override val standardWakeName: String
+                    get() = getString(R.string.wake_default)
+
+                override fun beginTuningSession(): Boolean = EchoMuseRuntime.beginWakeTuning()
+
+                override fun endTuningSession() {
+                    EchoMuseRuntime.clearFamilyTest()
+                    EchoMuseRuntime.endWakeTuning()
+                }
+
+                override fun startMuseSetup(mode: WakeDialogMode): Boolean =
+                    EchoMuseRuntime.startWakeSetupCall(mode)
+            },
+        )
+        wakeDialogView = WakeDialogView(this) { EchoMuseRuntime.hangupCall() }
         settingsOverlay = FrameLayout(this).apply {
             visibility = View.GONE
             addView(settingsList, MATCH_PARENT, MATCH_PARENT)
             addView(tuning, MATCH_PARENT, MATCH_PARENT)
+            addView(customWakeView, MATCH_PARENT, MATCH_PARENT)
         }
 
         perimeterView = PerimeterFrameView(this)
@@ -550,11 +617,13 @@ class MainActivity : Activity() {
             isClickable = false
         }
 
-        rootFrame.addView(standbyContainer, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
-        rootFrame.addView(callContainer, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
-        rootFrame.addView(setupContainer, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
-        rootFrame.addView(suspendedPanel, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
-        rootFrame.addView(settingsOverlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        stage.addView(standbyContainer, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        stage.addView(callContainer, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        stage.addView(wakeDialogView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        stage.addView(setupContainer, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        stage.addView(suspendedPanel, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        stage.addView(settingsOverlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        rootFrame.addView(stage, FrameLayout.LayoutParams(960, 480 + extraH))
         rootFrame.addView(perimeterView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         rootFrame.addView(dimScrimView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
 
@@ -582,7 +651,10 @@ class MainActivity : Activity() {
         setCompoundDrawables(image, null, null, null)
     }
 
-    // Pixel coordinates match the fixed 960x480 Echo Show panel.
+    // Extra design-space height on panels taller than 2:1 (0 on the Echo Show, 83 on a 1024x600 Fire 7).
+    private var extraH = 0
+
+    // Coordinates are in the 960x480 Echo Show design space; buildLayout() scales them to the panel.
     private fun FrameLayout.place(view: View, x: Int, y: Int, w: Int, h: Int) {
         addView(view, FrameLayout.LayoutParams(w, h).apply { leftMargin = x; topMargin = y })
     }
@@ -620,25 +692,25 @@ class MainActivity : Activity() {
             renderSettings(EchoMuseRuntime.state.value)
             settingsOverlay.visibility = View.VISIBLE
         }, 866, 24, 54, 54)
-        place(label(getString(R.string.suspended_title), 46, true), 0, 91, 960, 66)
-        place(label(getString(R.string.suspended_subtitle), 30), 0, 170, 960, 54)
-        place(label("muse.ai", 88, true).apply { setTextColor(mint) }, 0, 230, 960, 114)
-        place(label(getString(R.string.suspended_footer), 24), 0, 383, 960, 48)
+        place(label(getString(R.string.suspended_title), 46, true), 0, 91 + extraH / 2, 960, 66)
+        place(label(getString(R.string.suspended_subtitle), 30), 0, 170 + extraH / 2, 960, 54)
+        place(label("muse.ai", 88, true).apply { setTextColor(mint) }, 0, 230 + extraH / 2, 960, 114)
+        place(label(getString(R.string.suspended_footer), 24), 0, 383 + extraH / 2, 960, 48)
     }
 
     private fun buildStandbyLayout() = FrameLayout(this).apply {
         val lake = ImageView(context).apply {
             setImageResource(R.drawable.lake)
-            scaleType = ImageView.ScaleType.FIT_XY
+            scaleType = ImageView.ScaleType.CENTER_CROP
             translationX = 55f
         }
-        place(lake, -67, -34, 1094, 548)
+        place(lake, -67, -34, 1094, 548 + extraH)
         val shade = View(context).apply {
             background = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
                 intArrayOf(0x000A1536, 0x9E0A1536.toInt(), 0xBB0B1639.toInt()))
             alpha = 0f
         }
-        place(shade, 240, 0, 720, 480)
+        place(shade, 240, 0, 720, 480 + extraH)
         val panel = FrameLayout(context).apply { clipChildren = false }
         addView(panel, MATCH_PARENT, MATCH_PARENT)
         val brand = LinearLayout(context).apply {
@@ -674,13 +746,13 @@ class MainActivity : Activity() {
             pinnedNoticeView = label("", 17).apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL }
             place(pinnedNoticeView, 9, 200, 426, 56)
         }
-        panel.place(clock, 35, 105, 440, 256)
+        panel.place(clock, 35, 105 + extraH / 2, 440, 256)
         clock.pivotY = 105f
         clock.pivotX = 172f
         val portrait = FrameLayout(context).apply {
             background = roundedBg(0x17FFFFFF, 224f)
         }
-        panel.place(portrait, 496, 16, 448, 448)
+        panel.place(portrait, 496, 16 + extraH / 2, 448, 448)
         val rim = View(context).apply { background = roundedBg(0x75FFFFFF, 214f) }
         portrait.place(rim, 10, 10, 428, 428)
         standbyPrimaryCard = object : FrameLayout(context) {
@@ -710,7 +782,7 @@ class MainActivity : Activity() {
             maxLines = 1
             setOnClickListener { standbyPrimaryCard.performClick() }
         }
-        panel.place(talk, 40, 372, 438, 74)
+        panel.place(talk, 40, 372 + extraH, 438, 74)
         walk = StandbyMotion(panel, lake, shade, portrait, clock, talk, listOf(gear, standbyNightBtn, brand))
     }
 
@@ -741,7 +813,7 @@ class MainActivity : Activity() {
             outlineProvider = roundedOutline(210f)
             clipToOutline = true
         }
-        place(callBodyFrame, 30, 30, 420, 420)
+        place(callBodyFrame, 30, 30 + extraH / 2, 420, 420)
         callLiveVideoView = TextureView(context).apply {
             visibility = View.GONE
             surfaceTextureListener = object : TextureView.SurfaceTextureListener {
@@ -810,7 +882,7 @@ class MainActivity : Activity() {
             }
             addView(captionTextView, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         }
-        place(captionScrollView, 484, 146, 456, 220)
+        place(captionScrollView, 484, 146, 456, 220 + extraH)
         jumpLatestBtn = TextView(context).apply {
             text = getString(R.string.call_jump_latest)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
@@ -827,7 +899,7 @@ class MainActivity : Activity() {
                 captionScrollView.post { captionScrollView.fullScroll(View.FOCUS_DOWN) }
             }
         }
-        place(jumpLatestBtn, 739, 308, 176, 54)
+        place(jumpLatestBtn, 739, 308 + extraH, 176, 54)
         bargeInBtn = label(getString(R.string.call_barge_in), 22, true).apply {
             setTextColor(ink)
             background = roundedBg(mint, 32f)
@@ -835,7 +907,7 @@ class MainActivity : Activity() {
                 if (EchoMuseRuntime.state.value.callPhase == CallPhase.SPEAKING) EchoMuseRuntime.bargeInCall()
             }
         }
-        place(bargeInBtn, 484, 382, 190, 64)
+        place(bargeInBtn, 484, 382 + extraH, 190, 64)
         val hangup = label(getString(R.string.call_hangup), 23, true).apply {
             background = roundedBg(0xFFFA686D.toInt(), 32f)
             setTextColor(0xFF240D14.toInt())
@@ -843,7 +915,7 @@ class MainActivity : Activity() {
             setPadding(30, 0, 30, 0)
             setOnClickListener { EchoMuseRuntime.hangupCall() }
         }
-        place(hangup, 766, 382, 154, 64)
+        place(hangup, 766, 382 + extraH, 154, 64)
     }
 
     private fun buildSetupLayout() = FrameLayout(this).apply {
@@ -853,16 +925,16 @@ class MainActivity : Activity() {
         setupCloseBtn = roundButton(R.drawable.ic_close, getString(R.string.cd_back_to_standby)) { EchoMuseRuntime.openSetupStep(null) }
         place(setupCloseBtn, 866, 28, 54, 54)
         setupTitle = label("", 26, true)
-        place(setupTitle, 40, 94, 880, 44)
+        place(setupTitle, 40, 94 + extraH / 2, 880, 44)
         setupStatus = label("", 20).apply { setTextColor(mint) }
-        place(setupStatus, 40, 140, 880, 74)
+        place(setupStatus, 40, 140 + extraH / 2, 880, 74)
         setupHelpTitle = label("", 20, true)
-        place(setupHelpTitle, 40, 218, 880, 36)
+        place(setupHelpTitle, 40, 218 + extraH / 2, 880, 36)
         setupHelp = label("", 19).apply {
             setTextColor(0xFFD4DAEF.toInt())
             setLineSpacing(6f, 1f)
         }
-        place(setupHelp, 40, 256, 880, 108)
+        place(setupHelp, 40, 256 + extraH / 2, 880, 108)
         val actions = LinearLayout(context).apply { gravity = Gravity.CENTER }
         setupSecondaryBtn = label("", 20, true).apply {
             background = roundedBg(0x12FFFFFF, 30f, 0x2BFFFFFF, 1)
@@ -874,7 +946,7 @@ class MainActivity : Activity() {
             setPadding(30, 0, 30, 0)
         }
         actions.addView(setupPrimaryBtn, WRAP_CONTENT, 60)
-        place(actions, 40, 380, 880, 60)
+        place(actions, 40, 380 + extraH / 2, 880, 60)
     }
 
     private fun settingsButtonBackground() = roundedBg(0xFF415576.toInt(), 24f, 0xFF7389A9.toInt(), 2)
@@ -889,21 +961,23 @@ class MainActivity : Activity() {
         place(roundButton(R.drawable.ic_close, getString(R.string.cd_close)) {
             settingsOverlay.visibility = View.GONE
         }.apply { background = roundedBg(0xFF314161.toInt(), 27f) }, 866, 11, 54, 54)
-        fun group(title: Int, image: Int, y: Int): FrameLayout {
+        val rowH = 56 + extraH / 6
+        val groupH = 8 + 2 * rowH
+        fun group(title: Int, image: Int, index: Int): FrameLayout {
             val panel = settingsPanel()
-            panel.place(label(getString(title), 24, true).apply {
+            panel.place(label(getString(title), if (title == R.string.settings_group_wake) 21 else 24, true).apply {
                 gravity = Gravity.START or Gravity.CENTER_VERTICAL
                 setTextColor(mint)
                 icon(image, 32, mint)
                 compoundDrawablePadding = 12
-            }, 20, 0, 208, 120)
-            place(panel, 20, y, 920, 120)
+            }, 20, 0, 208, groupH)
+            place(panel, 20, 76 + index * (groupH + 12), 920, groupH)
             return panel
         }
         fun FrameLayout.row(title: Int, index: Int): LinearLayout {
             val line = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
             line.addView(label(getString(title), 22).apply { gravity = Gravity.CENTER_VERTICAL }, LinearLayout.LayoutParams(0, 56, 1f))
-            place(line, 240, 4 + index * 56, 660, 56)
+            place(line, 240, 4 + index * rowH, 660, rowH)
             return line
         }
         fun LinearLayout.option(name: String, action: () -> Unit): TextView {
@@ -915,7 +989,7 @@ class MainActivity : Activity() {
             addView(button, LinearLayout.LayoutParams(WRAP_CONTENT, 48).apply { marginStart = 14 })
             return button
         }
-        val conversation = group(R.string.settings_group_chat, R.drawable.ic_chat, 76)
+        val conversation = group(R.string.settings_group_chat, R.drawable.ic_chat, 0)
         chatButton = conversation.row(R.string.settings_row_chat, 0).option("") { showChatPicker() }.apply {
             minWidth = 128
             maxWidth = 416
@@ -928,7 +1002,8 @@ class MainActivity : Activity() {
                 if (EchoMuseRuntime.state.value.videoCallEnabled != (index == 1)) EchoMuseRuntime.toggleVideoCallMode()
             }
         }
-        val wake = group(R.string.settings_group_wake, R.drawable.ic_wave, 208)
+        callLimitButton = modes.option("") { showCallLimit() }
+        val wake = group(R.string.settings_group_wake, R.drawable.ic_wave, 1)
         wakeSwitch = android.widget.Switch(context).apply {
             contentDescription = getString(R.string.cd_wake_listening)
             thumbTintList = android.content.res.ColorStateList(
@@ -938,7 +1013,13 @@ class MainActivity : Activity() {
             switchMinWidth = 70
             setOnClickListener { EchoMuseRuntime.setWakeWordEnabled(isChecked) }
         }
-        wake.row(R.string.settings_row_wake, 0).addView(wakeSwitch, 80, 56)
+        val listening = wake.row(R.string.settings_row_wake, 0)
+        wakeName = listening.option("") { customWakeView.open() }.apply {
+            maxWidth = 298
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        listening.addView(wakeSwitch, LinearLayout.LayoutParams(80, 56).apply { marginStart = 24 })
         sensitivityRow = wake.row(R.string.settings_row_sensitivity, 1)
         sensitivityValue = label("", 19, true).apply {
             minWidth = 128
@@ -953,11 +1034,12 @@ class MainActivity : Activity() {
         }
         sensitivityRow.addView(sensitivityValue, WRAP_CONTENT, 48)
         sensitivityRow.setOnClickListener {
-            if (!EchoMuseRuntime.beginWakeTuning()) {
+            if (EchoMuseRuntime.state.value.customWakeName != null) customWakeView.open(adjustActiveSensitivity = true)
+            else if (!EchoMuseRuntime.beginWakeTuning()) {
                 Toast.makeText(context, R.string.tune_unavailable, Toast.LENGTH_SHORT).show()
             }
         }
-        val connection = group(R.string.settings_group_link, R.drawable.ic_link, 340)
+        val connection = group(R.string.settings_group_link, R.drawable.ic_link, 2)
         val pairing = connection.row(R.string.settings_row_pairing, 0)
         pairStatus = label("", 18).apply {
             setTextColor(0xFFDFE9FF.toInt())
@@ -992,7 +1074,7 @@ class MainActivity : Activity() {
         private val score = label("", 26, true)
         private val thresholdTitle = caption(Gravity.END)
         private val threshold = label("", 27, true)
-        private val chart = WakeScoreChart(context)
+        private val chart = WakeScoreChartView(context)
         private val raw = caption(Gravity.END)
         private val current = label("", 26, true)
         private val note = caption()
@@ -1029,18 +1111,18 @@ class MainActivity : Activity() {
             place(save, 808, 12, 112, 52)
 
             val trial = settingsPanel()
-            place(trial, 20, 76, 376, 236)
-            trial.place(status, 20, 20, 336, 52)
-            trial.place(hint, 20, 72, 336, 56)
+            place(trial, 20, 76, 376, 236 + extraH)
+            trial.place(status, 20, 20 + extraH / 2, 336, 52)
+            trial.place(hint, 20, 72 + extraH / 2, 336, 56)
             // Wrap the icon and translated text together, with equal space on both sides.
             test.icon(R.drawable.ic_mic, 26)
             test.setPadding(32, 0, 32, 0)
             trial.addView(test, FrameLayout.LayoutParams(WRAP_CONTENT, 58, Gravity.CENTER_HORIZONTAL).apply {
-                topMargin = 149
+                topMargin = 149 + extraH / 2
             })
 
             val results = settingsPanel()
-            place(results, 408, 76, 532, 236)
+            place(results, 408, 76, 532, 236 + extraH)
             results.place(caption().apply {
                 text = getString(R.string.tune_score)
                 setTextColor(mint)
@@ -1049,12 +1131,12 @@ class MainActivity : Activity() {
             thresholdTitle.setTextColor(amber)
             results.place(thresholdTitle, 222, 10, 210, 40)
             results.place(threshold, 434, 10, 82, 40)
-            results.place(chart, 20, 55, 492, 129)
-            results.place(caption().apply { text = getString(R.string.tune_mean) }, 20, 189, 280, 36)
-            results.place(raw, 300, 189, 212, 36)
+            results.place(chart, 20, 55, 492, 129 + extraH)
+            results.place(caption().apply { text = getString(R.string.tune_mean) }, 20, 189 + extraH, 280, 36)
+            results.place(raw, 300, 189 + extraH, 212, 36)
 
             val adjustment = settingsPanel()
-            place(adjustment, 20, 324, 920, 136)
+            place(adjustment, 20, 324 + extraH, 920, 136)
             adjustment.place(label(getString(R.string.tune_sensitivity), 22, true).apply {
                 setTextColor(mint)
                 gravity = Gravity.START or Gravity.CENTER_VERTICAL
@@ -1089,12 +1171,14 @@ class MainActivity : Activity() {
             }
             val trial = st.wakeTest
             val running = trial?.running == true
+            val settling = running && st.wakeTestSettling
             val failed = trial?.failed == true
             val result = trial?.takeUnless { running || failed }
             val changed = result != null && result.threshold != draft
             val color = if (failed || result?.detected == false) amber else mint
             status.setTextColor(color)
             status.setText(when {
+                settling -> R.string.tune_preparing
                 running -> R.string.tune_speak
                 failed -> R.string.tune_failed
                 result == null -> R.string.tune_ready
@@ -1107,6 +1191,7 @@ class MainActivity : Activity() {
                 else -> R.drawable.ic_mic
             }, 32, color)
             hint.setText(when {
+                settling -> R.string.tune_preparing_hint
                 failed -> R.string.tune_failed_hint
                 changed -> R.string.tune_changed
                 else -> R.string.tune_hint
@@ -1138,12 +1223,52 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun AlertDialog.Builder.showChatDialog() {
-        chatDialog = show().apply {
+    private fun AlertDialog.Builder.showChatDialog(): AlertDialog =
+        show().apply {
+            chatDialog = this
             getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(mint)
             getButton(AlertDialog.BUTTON_NEGATIVE).setTextColor(Color.WHITE)
             getButton(AlertDialog.BUTTON_NEUTRAL).setTextColor(mint)
             setOnDismissListener { if (chatDialog === it) chatDialog = null }
+        }
+
+    private fun showCallLimit() {
+        val input = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setSingleLine()
+            setText(EchoMuseRuntime.state.value.callLimitMinutes.toString())
+            setSelectAllOnFocus(true)
+        }
+        val presets = LinearLayout(this)
+        for (minutes in listOf(5, 10, 15, 30, 60)) {
+            val button = label(getString(R.string.call_minutes, minutes), 18, true).apply {
+                background = settingsButtonBackground()
+                setOnClickListener {
+                    input.setText(minutes.toString())
+                    input.selectAll()
+                }
+            }
+            presets.addView(button, LinearLayout.LayoutParams(0, 48, 1f).apply { marginEnd = 6 })
+        }
+        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(R.string.call_limit_title)
+            .setView(LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(24, 8, 24, 0)
+                addView(presets, MATCH_PARENT, WRAP_CONTENT)
+                addView(input, MATCH_PARENT, WRAP_CONTENT)
+            })
+            .setNegativeButton(R.string.dialog_cancel, null)
+            .setPositiveButton(R.string.dialog_save, null)
+            .showChatDialog()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val minutes = parseCallLimitMinutes(input.text.toString())
+            if (minutes == null) {
+                input.error = getString(R.string.call_limit_error)
+                return@setOnClickListener
+            }
+            EchoMuseRuntime.setCallLimitMinutes(minutes)
+            dialog.dismiss()
         }
     }
 
@@ -1280,6 +1405,7 @@ class MainActivity : Activity() {
     private fun renderState(st: EchoMuseUiState) {
         val stage = st.effectiveStage
         if (stage != ScreenStage.STANDBY || !st.isPaired) {
+            customWakeView.exit()
             chatDialog?.dismiss()
             settingsOverlay.visibility = View.GONE
             if (st.wakeTuning) EchoMuseRuntime.endWakeTuning()
@@ -1306,6 +1432,7 @@ class MainActivity : Activity() {
         val sig = when {
             st.callPhase == CallPhase.CONNECTING || st.callPhase == CallPhase.WAKING_VM ->
                 PerimeterFrameView.SignalMode.CONNECTING
+            st.isSoundEffectPlayingInCall -> PerimeterFrameView.SignalMode.SPEAKING
             st.callPhase == CallPhase.LISTENING -> PerimeterFrameView.SignalMode.LISTENING
             st.callPhase == CallPhase.THINKING -> PerimeterFrameView.SignalMode.THINKING
             st.callPhase == CallPhase.SPEAKING -> PerimeterFrameView.SignalMode.SPEAKING
@@ -1317,9 +1444,11 @@ class MainActivity : Activity() {
         perimeterView.setCountdown(if (sig == PerimeterFrameView.SignalMode.LISTENING) st.hangupSeconds else 0)
 
         val showSuspended = stage == ScreenStage.STANDBY && st.suspendedVmId != null
+        val showWakeDialog = stage == ScreenStage.CALL && st.wakeDialogDraft != null
         suspendedPanel.visibility = if (showSuspended) View.VISIBLE else View.GONE
         standbyContainer.visibility = if (stage == ScreenStage.STANDBY && !showSuspended) View.VISIBLE else View.GONE
-        callContainer.visibility = if (stage == ScreenStage.CALL) View.VISIBLE else View.GONE
+        callContainer.visibility = if (stage == ScreenStage.CALL && !showWakeDialog) View.VISIBLE else View.GONE
+        wakeDialogView.visibility = if (showWakeDialog) View.VISIBLE else View.GONE
         setupContainer.visibility = if (stage == ScreenStage.SETUP) View.VISIBLE else View.GONE
 
         if (stage != ScreenStage.STANDBY || showSuspended) walk.stop()
@@ -1328,8 +1457,31 @@ class MainActivity : Activity() {
         ensureStillBitmapLoaded(st.avatarAssets)
 
         when (stage) {
-            ScreenStage.STANDBY -> if (!showSuspended) renderStandby(st) else releaseClip()
-            ScreenStage.CALL -> renderCall(st)
+            ScreenStage.STANDBY -> {
+                if (!showSuspended) renderStandby(st) else releaseClip()
+                val pending = st.pendingWakeEnrollment
+                if (pending != null && st.isPaired && customWakeView.visibility != View.VISIBLE) {
+                    EchoMuseRuntime.consumePendingWakeEnrollment(pending.id)?.let { req ->
+                        settingsOverlay.visibility = View.VISIBLE
+                        customWakeView.openForEnrollment(req)
+                        return
+                    }
+                }
+            }
+            ScreenStage.CALL -> {
+                if (showWakeDialog) {
+                    val dialogPhase = when (st.callPhase) {
+                        CallPhase.CONNECTING, CallPhase.WAKING_VM -> WakeDialogPhase.CALLING
+                        CallPhase.SPEAKING -> WakeDialogPhase.SPEAKING
+                        CallPhase.LISTENING -> WakeDialogPhase.LISTENING
+                        CallPhase.THINKING -> WakeDialogPhase.THINKING
+                        CallPhase.IDLE -> WakeDialogPhase.CALLING
+                    }
+                    wakeDialogView.render(st.wakeDialogDraft!!, st.transcriptText, dialogPhase, st.hangupSeconds)
+                } else {
+                    renderCall(st)
+                }
+            }
             ScreenStage.SETUP -> renderSetup(st)
         }
         if (settingsOverlay.visibility == View.VISIBLE) renderSettings(st)
@@ -1418,12 +1570,17 @@ class MainActivity : Activity() {
             st.liveVideoActive -> getString(R.string.call_mode_video_live)
             else -> getString(R.string.call_mode_video)
         }
-        val countdown = st.callPhase == CallPhase.LISTENING && st.hangupSeconds > 0
+        val soundPlaying = st.isSoundEffectPlayingInCall
+        val countdown = st.callPhase == CallPhase.LISTENING && !soundPlaying && st.hangupSeconds > 0
         callHeaderText.setTextColor(if (countdown) 0xFFFFD38A.toInt() else mint)
         callHeaderText.text = when (st.callPhase) {
             CallPhase.CONNECTING -> getString(R.string.call_phase_connecting)
             CallPhase.WAKING_VM -> getString(R.string.call_phase_waking)
-            CallPhase.LISTENING -> if (countdown) getString(R.string.call_phase_countdown, st.hangupSeconds) else getString(R.string.call_phase_listening)
+            CallPhase.LISTENING -> when {
+                soundPlaying -> getString(R.string.call_phase_sound_playing)
+                countdown -> getString(R.string.call_phase_countdown, st.hangupSeconds)
+                else -> getString(R.string.call_phase_listening)
+            }
             CallPhase.THINKING -> getString(R.string.call_phase_thinking)
             CallPhase.SPEAKING -> getString(R.string.call_phase_speaking, st.museName)
             CallPhase.IDLE -> ""
@@ -1452,7 +1609,7 @@ class MainActivity : Activity() {
         stageVisualizer.visibility = if (visualize) View.VISIBLE else View.GONE
         if (visualize) stageVisualizer.updateState(st.callPhase, st.micRms)
         val transcript = st.transcriptText.ifBlank {
-            if (st.callPhase == CallPhase.LISTENING) getString(R.string.call_prompt_speak) else ""
+            if (st.shouldShowListeningPrompt) getString(R.string.call_prompt_speak) else ""
         }
         if (transcript != lastRenderedTranscript) {
             lastRenderedTranscript = transcript
@@ -1546,8 +1703,22 @@ class MainActivity : Activity() {
 
     private fun formatThreshold(value: Int) = String.format(Locale.ROOT, "%.2f", value / 100f)
 
+    private fun customSensitivityLabel(level: Int): String = getString(
+        when (level.coerceIn(1, 5)) {
+            1 -> CustomWakeR.string.cw_sens_1_name
+            2 -> CustomWakeR.string.cw_sens_2_name
+            3 -> CustomWakeR.string.cw_sens_3_name
+            4 -> CustomWakeR.string.cw_sens_4_name
+            else -> CustomWakeR.string.cw_sens_5_name
+        },
+    )
+
     private fun renderSettings(st: EchoMuseUiState) {
         settingsList.visibility = if (st.wakeTuning) View.GONE else View.VISIBLE
+        if (customWakeView.visibility == View.VISIBLE) {
+            if (st.wakeTuning) return
+            customWakeView.exit()
+        }
         if (st.wakeTuning) {
             tuning.render(st)
             return
@@ -1561,10 +1732,20 @@ class MainActivity : Activity() {
         }
         chatButton.isEnabled = st.isPaired && st.chats != null
         wakeSwitch.isChecked = st.wakeWordEnabled
+        wakeSwitch.isEnabled = !st.wakeDataError
+        wakeName.text = if (st.wakeDataError) getString(R.string.wake_data_error)
+            else getString(R.string.wake_choice, st.customWakeName ?: getString(R.string.wake_default))
+        wakeName.isEnabled = st.wakeWordEnabled || st.wakeDataError
+        wakeName.alpha = if (wakeName.isEnabled) 1f else 0.45f
         sensitivityRow.isEnabled = st.wakeWordEnabled
         sensitivityRow.alpha = if (st.wakeWordEnabled) 1f else 0.45f
-        sensitivityValue.text = presets[st.wakeThreshold]?.let { getString(it) }
-            ?: getString(R.string.settings_sensitivity_custom, formatThreshold(st.wakeThreshold))
+        sensitivityValue.text = if (st.customWakeName != null) {
+            customSensitivityLabel(st.customWakeSensitivityLevel ?: 3)
+        } else {
+            presets[st.wakeThreshold]?.let { getString(it) }
+                ?: getString(R.string.settings_sensitivity_custom, formatThreshold(st.wakeThreshold))
+        }
+        callLimitButton.text = getString(R.string.call_limit_value, st.callLimitMinutes)
         modeButtons.forEachIndexed { i, button -> button.selectOption((i == 1) == st.videoCallEnabled) }
         tokenStatus.text = if (st.hasSdkToken) getString(R.string.settings_token_registered) else getString(R.string.settings_token_unregistered)
         pairStatus.text = st.bleName + " • " + if (st.isPaired) st.linkStatusText else getString(R.string.settings_pair_disconnected)
@@ -1698,3 +1879,6 @@ class MainActivity : Activity() {
     private fun dp(v: Int): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
 }
+
+internal fun parseCallLimitMinutes(text: String): Int? =
+    text.toIntOrNull()?.takeIf { it in 1..60 }
