@@ -65,4 +65,27 @@ class CallRoutingTest {
             runtime.attachStoreForTest(null, initialState = EchoMuseUiState())
         }
     }
+
+    @Test fun hangupAlwaysClearsWakeDialogDraftSoNextWakeCallOpensNormalScreen() {
+        val runtime = EchoMuseRuntime
+        val draft = jp.nuits.echomuse.customwake.WakeDialogDraft(
+            mode = jp.nuits.echomuse.customwake.WakeDialogMode.NEW,
+            wakeName = "へいくろすけ",
+            memberName = "パパ",
+        )
+        runtime.attachStoreForTest(
+            null,
+            initialState = EchoMuseUiState(
+                callPhase = CallPhase.LISTENING,
+                wakeDialogDraft = draft,
+            ),
+        )
+        try {
+            runtime.hangupCall(reason = "enrollment_handoff")
+            assertNull(runtime.state.value.wakeDialogDraft)
+            assertEquals(CallPhase.IDLE, runtime.state.value.callPhase)
+        } finally {
+            runtime.attachStoreForTest(null, initialState = EchoMuseUiState())
+        }
+    }
 }

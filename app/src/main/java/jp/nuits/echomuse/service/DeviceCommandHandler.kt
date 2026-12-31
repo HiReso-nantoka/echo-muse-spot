@@ -8,6 +8,8 @@ import kotlin.math.roundToInt
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import jp.nuits.echomuse.BuildConfig
+import jp.nuits.echomuse.customwake.WakeCommandException
+import jp.nuits.echomuse.customwake.WakeEngine
 import jp.nuits.muse.protocol.CommandFailure
 import jp.nuits.muse.protocol.GadgetStateStore
 import org.json.JSONObject
@@ -17,6 +19,7 @@ internal class DeviceCommandHandler(
     private val store: () -> GadgetStateStore?,
     private val appContext: () -> Context?,
     private val closeSoundPlayer: () -> Unit,
+    private val wakeEngine: () -> WakeEngine? = { null },
 ) {
     private fun GadgetStateStore.matchesPairing(owner: String) = loadPairing()?.pairingId == owner
 
@@ -26,8 +29,8 @@ internal class DeviceCommandHandler(
         ownerKey: String? = null,
         onBeforeStateUpdateForTest: (() -> Unit)? = null,
     ): JSONObject {
-        return when (name) {
-            in MediaControls.descriptions -> {
+        return when {
+            name in MediaControls.descriptions -> {
                 if (ownerKey == null || store()?.matchesPairing(ownerKey) != true) {
                     throw CommandFailure("unpaired", "unpaired")
                 }
@@ -35,7 +38,18 @@ internal class DeviceCommandHandler(
                 if (!MediaControls.hasAccess(ctx)) throw CommandPermissions.missingAccess()
                 MediaControls.execute(ctx, name)
             }
-            "audio.set_volume", "display.set_brightness" -> {
+            WakeEngine.isWakeCommandName(name) -> {
+                if (ownerKey == null || store()?.matchesPairing(ownerKey) != true) {
+                    throw CommandFailure("unpaired", "unpaired")
+                }
+                val engine = wakeEngine() ?: throw CommandFailure("unavailable", "device unavailable")
+                try {
+                    engine.executeCommand(name, params)
+                } catch (e: WakeCommandException) {
+                    throw CommandFailure(e.code, e.message)
+                }
+            }
+            name == "audio.set_volume" || name == "display.set_brightness" -> {
                 val value = (params.opt("percent") as? Number)?.toDouble()
                 if (value == null || value !in 0.0..100.0 || value % 1.0 != 0.0) {
                     throw CommandFailure("invalid_params", "percent must be an integer from 0 to 100")
@@ -70,7 +84,7 @@ internal class DeviceCommandHandler(
                 }
                 payload
             }
-            "echomuse.health" -> {
+            name == "echomuse.health" -> {
                 val rt = Runtime.getRuntime()
                 val s = _state.value
                 JSONObject()
@@ -81,7 +95,7 @@ internal class DeviceCommandHandler(
                     .put("wake_listening_active", s.wakeListeningActive)
                     .put("hardware_mic_muted", s.hardwareMicMuted)
             }
-            "display.card" -> {
+            name == "display.card" -> {
                 val st = store()
                 if (ownerKey != null && st != null && !st.matchesPairing(ownerKey)) {
                     throw CommandFailure("unpaired", "unpaired")

@@ -17,23 +17,27 @@ internal class MuseRingView(context: Context, private val rim: Int) : View(conte
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val bounds = RectF()
     private var problem = ErrorSeverity.NONE
+    private var dimFactor = 1f
     private var phase = CallPhase.IDLE
     private var phaseStart = 0L
     private var countdownEnd = 0L
 
-    fun showProblem(severity: ErrorSeverity) {
-        if (problem == severity) return
+    fun showProblem(severity: ErrorSeverity, nightDim: Boolean = false) {
+        val nextDim = if (nightDim) NIGHT_DIM_FACTOR else 1f
+        if (problem == severity && dimFactor == nextDim) return
         problem = severity
+        dimFactor = nextDim
         invalidate()
     }
 
-    fun showCall(newPhase: CallPhase, hangupSeconds: Int) {
-        if (phase != newPhase) {
-            phase = newPhase
+    fun showCall(newPhase: CallPhase, hangupSeconds: Int, soundEffectPlaying: Boolean = false) {
+        val effectivePhase = if (soundEffectPlaying) CallPhase.SPEAKING else newPhase
+        if (phase != effectivePhase) {
+            phase = effectivePhase
             phaseStart = SystemClock.uptimeMillis()
             invalidate()
         }
-        val counting = newPhase == CallPhase.LISTENING && hangupSeconds > 0
+        val counting = effectivePhase == CallPhase.LISTENING && hangupSeconds > 0
         if (counting != (countdownEnd != 0L)) {
             countdownEnd = if (counting) SystemClock.uptimeMillis() + hangupSeconds * 1000L else 0L
             invalidate()
@@ -89,7 +93,8 @@ internal class MuseRingView(context: Context, private val rim: Int) : View(conte
         val edge = inset + thickness / 2f
         bounds.set(edge, edge, width - edge, height - edge)
         paint.strokeWidth = thickness
-        paint.color = (color and 0x00FFFFFF) or ((255 * alpha).toInt() shl 24)
+        val channelAlpha = (255 * alpha * dimFactor).toInt().coerceIn(0, 255)
+        paint.color = (color and 0x00FFFFFF) or (channelAlpha shl 24)
         canvas.drawArc(bounds, start, sweep, false, paint)
     }
 
@@ -102,6 +107,7 @@ internal class MuseRingView(context: Context, private val rim: Int) : View(conte
         const val CALL_RIM = 10
 
         private const val OUTER_ALPHA = 0.4f
+        private const val NIGHT_DIM_FACTOR = 0.55f
 
         private const val FRAME_MS = 33L
         private const val COUNTDOWN_MS = 5000f

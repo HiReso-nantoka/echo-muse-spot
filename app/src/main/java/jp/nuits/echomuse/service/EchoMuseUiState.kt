@@ -1,5 +1,7 @@
 package jp.nuits.echomuse.service
 
+import jp.nuits.echomuse.customwake.WakeDialogDraft
+import jp.nuits.echomuse.customwake.WakeEnrollmentRequest
 import jp.nuits.muse.protocol.AvatarAssets
 
 enum class ScreenStage {
@@ -46,17 +48,25 @@ data class EchoMuseUiState(
     val pairingStatusText: String = "",
     val wakeWordEnabled: Boolean = true,
     val wakeThreshold: Int = WakeTest.DEFAULT,
+    val customWakeName: String? = null,
+    val customWakeSensitivityLevel: Int? = null,
+    val wakeDialogDraft: WakeDialogDraft? = null,
+    val pendingWakeEnrollment: WakeEnrollmentRequest? = null,
+    val wakeDataError: Boolean = false,
     val wakeTuning: Boolean = false,
     val wakeTest: WakeTest? = null,
+    val wakeTestSettling: Boolean = false,
     val wakeListeningActive: Boolean = false,
     val hardwareMicMuted: Boolean = false,
     val micRms: Int = 0,
     val lastWakeScore: Float = 0f,
     val callPhase: CallPhase = CallPhase.IDLE,
+    val soundEffectActive: Boolean = false,
     val transcriptText: String = "",
     val hangupSeconds: Int = 0,
     val pinnedNotice: String = "",
     val nightDimEnabled: Boolean = false,
+    val callLimitMinutes: Int = 5,
     val videoCallEnabled: Boolean = false,
     val avatarAssets: AvatarAssets = AvatarAssets(),
     val liveVideoActive: Boolean = false,
@@ -75,6 +85,12 @@ data class EchoMuseUiState(
         if (!suspended) return copy(suspendedVmId = null)
         return copy(suspendedVmId = vmId, errorSeverity = ErrorSeverity.NONE, errorMessage = "")
     }
+
+    val isSoundEffectPlayingInCall: Boolean
+        get() = callPhase == CallPhase.LISTENING && soundEffectActive
+
+    val shouldShowListeningPrompt: Boolean
+        get() = callPhase == CallPhase.LISTENING && !soundEffectActive && transcriptText.isBlank()
 
     val effectiveStage: ScreenStage
         get() = when {
