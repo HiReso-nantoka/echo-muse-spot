@@ -548,6 +548,22 @@ class MainActivity : Activity() {
         rootFrame = FrameLayout(this).apply {
             setBackgroundColor(0xFF11172E.toInt())
         }
+        // The window may still be portrait here, so take the landscape size from the physical display.
+        val screen = android.graphics.Point().also {
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay.getRealSize(it)
+        }
+        val screenW = maxOf(screen.x, screen.y)
+        val screenH = minOf(screen.x, screen.y)
+        val uiScale = minOf(screenW / 960f, screenH / 480f)
+        extraH = (kotlin.math.ceil(screenH / uiScale).toInt() - 480).coerceAtLeast(0)
+        val stage = FrameLayout(this).apply {
+            pivotX = 0f
+            pivotY = 0f
+            scaleX = uiScale
+            scaleY = uiScale
+            translationX = (screenW - 960 * uiScale) / 2f
+        }
 
         standbyContainer = buildStandbyLayout()
         callContainer = buildCallLayout()
@@ -568,11 +584,12 @@ class MainActivity : Activity() {
             isClickable = false
         }
 
-        rootFrame.addView(standbyContainer, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
-        rootFrame.addView(callContainer, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
-        rootFrame.addView(setupContainer, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
-        rootFrame.addView(suspendedPanel, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
-        rootFrame.addView(settingsOverlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        stage.addView(standbyContainer, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        stage.addView(callContainer, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        stage.addView(setupContainer, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        stage.addView(suspendedPanel, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        stage.addView(settingsOverlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        rootFrame.addView(stage, FrameLayout.LayoutParams(960, 480 + extraH))
         rootFrame.addView(perimeterView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         rootFrame.addView(dimScrimView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
 
@@ -600,7 +617,10 @@ class MainActivity : Activity() {
         setCompoundDrawables(image, null, null, null)
     }
 
-    // Pixel coordinates match the fixed 960x480 Echo Show panel.
+    // Extra design-space height on panels taller than 2:1 (0 on the Echo Show, 83 on a 1024x600 Fire 7).
+    private var extraH = 0
+
+    // Coordinates are in the 960x480 Echo Show design space; buildLayout() scales them to the panel.
     private fun FrameLayout.place(view: View, x: Int, y: Int, w: Int, h: Int) {
         addView(view, FrameLayout.LayoutParams(w, h).apply { leftMargin = x; topMargin = y })
     }
@@ -638,25 +658,25 @@ class MainActivity : Activity() {
             renderSettings(EchoMuseRuntime.state.value)
             settingsOverlay.visibility = View.VISIBLE
         }, 866, 24, 54, 54)
-        place(label(getString(R.string.suspended_title), 46, true), 0, 91, 960, 66)
-        place(label(getString(R.string.suspended_subtitle), 30), 0, 170, 960, 54)
-        place(label("muse.ai", 88, true).apply { setTextColor(mint) }, 0, 230, 960, 114)
-        place(label(getString(R.string.suspended_footer), 24), 0, 383, 960, 48)
+        place(label(getString(R.string.suspended_title), 46, true), 0, 91 + extraH / 2, 960, 66)
+        place(label(getString(R.string.suspended_subtitle), 30), 0, 170 + extraH / 2, 960, 54)
+        place(label("muse.ai", 88, true).apply { setTextColor(mint) }, 0, 230 + extraH / 2, 960, 114)
+        place(label(getString(R.string.suspended_footer), 24), 0, 383 + extraH / 2, 960, 48)
     }
 
     private fun buildStandbyLayout() = FrameLayout(this).apply {
         val lake = ImageView(context).apply {
             setImageResource(R.drawable.lake)
-            scaleType = ImageView.ScaleType.FIT_XY
+            scaleType = ImageView.ScaleType.CENTER_CROP
             translationX = 55f
         }
-        place(lake, -67, -34, 1094, 548)
+        place(lake, -67, -34, 1094, 548 + extraH)
         val shade = View(context).apply {
             background = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
                 intArrayOf(0x000A1536, 0x9E0A1536.toInt(), 0xBB0B1639.toInt()))
             alpha = 0f
         }
-        place(shade, 240, 0, 720, 480)
+        place(shade, 240, 0, 720, 480 + extraH)
         val panel = FrameLayout(context).apply { clipChildren = false }
         addView(panel, MATCH_PARENT, MATCH_PARENT)
         val brand = LinearLayout(context).apply {
@@ -692,13 +712,13 @@ class MainActivity : Activity() {
             pinnedNoticeView = label("", 17).apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL }
             place(pinnedNoticeView, 9, 200, 426, 56)
         }
-        panel.place(clock, 35, 105, 440, 256)
+        panel.place(clock, 35, 105 + extraH / 2, 440, 256)
         clock.pivotY = 105f
         clock.pivotX = 172f
         val portrait = FrameLayout(context).apply {
             background = roundedBg(0x17FFFFFF, 224f)
         }
-        panel.place(portrait, 496, 16, 448, 448)
+        panel.place(portrait, 496, 16 + extraH / 2, 448, 448)
         val rim = View(context).apply { background = roundedBg(0x75FFFFFF, 214f) }
         portrait.place(rim, 10, 10, 428, 428)
         standbyPrimaryCard = object : FrameLayout(context) {
@@ -728,7 +748,7 @@ class MainActivity : Activity() {
             maxLines = 1
             setOnClickListener { standbyPrimaryCard.performClick() }
         }
-        panel.place(talk, 40, 372, 438, 74)
+        panel.place(talk, 40, 372 + extraH, 438, 74)
         walk = StandbyMotion(panel, lake, shade, portrait, clock, talk, listOf(gear, standbyNightBtn, brand))
     }
 
@@ -759,7 +779,7 @@ class MainActivity : Activity() {
             outlineProvider = roundedOutline(210f)
             clipToOutline = true
         }
-        place(callBodyFrame, 30, 30, 420, 420)
+        place(callBodyFrame, 30, 30 + extraH / 2, 420, 420)
         callLiveVideoView = TextureView(context).apply {
             visibility = View.GONE
             surfaceTextureListener = object : TextureView.SurfaceTextureListener {
@@ -826,7 +846,7 @@ class MainActivity : Activity() {
             }
             addView(captionTextView, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         }
-        place(captionScrollView, 484, 146, 436, 220)
+        place(captionScrollView, 484, 146, 436, 220 + extraH)
         jumpLatestBtn = TextView(context).apply {
             text = getString(R.string.call_jump_latest)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
@@ -843,7 +863,7 @@ class MainActivity : Activity() {
                 captionScrollView.post { captionScrollView.fullScroll(View.FOCUS_DOWN) }
             }
         }
-        place(jumpLatestBtn, 739, 308, 176, 54)
+        place(jumpLatestBtn, 739, 308 + extraH, 176, 54)
         bargeInBtn = label(getString(R.string.call_barge_in), 22, true).apply {
             setTextColor(ink)
             background = roundedBg(mint, 32f)
@@ -851,7 +871,7 @@ class MainActivity : Activity() {
                 if (EchoMuseRuntime.state.value.callPhase == CallPhase.SPEAKING) EchoMuseRuntime.bargeInCall()
             }
         }
-        place(bargeInBtn, 484, 382, 190, 64)
+        place(bargeInBtn, 484, 382 + extraH, 190, 64)
         val hangup = label(getString(R.string.call_hangup), 23, true).apply {
             background = roundedBg(0xFFFA686D.toInt(), 32f)
             setTextColor(0xFF240D14.toInt())
@@ -859,7 +879,7 @@ class MainActivity : Activity() {
             setPadding(30, 0, 30, 0)
             setOnClickListener { EchoMuseRuntime.hangupCall() }
         }
-        place(hangup, 766, 382, 154, 64)
+        place(hangup, 766, 382 + extraH, 154, 64)
     }
 
     private fun buildSetupLayout() = FrameLayout(this).apply {
@@ -869,16 +889,16 @@ class MainActivity : Activity() {
         setupCloseBtn = roundButton(R.drawable.ic_close, getString(R.string.cd_back_to_standby)) { EchoMuseRuntime.openSetupStep(null) }
         place(setupCloseBtn, 866, 28, 54, 54)
         setupTitle = label("", 26, true)
-        place(setupTitle, 40, 94, 880, 44)
+        place(setupTitle, 40, 94 + extraH / 2, 880, 44)
         setupStatus = label("", 20).apply { setTextColor(mint) }
-        place(setupStatus, 40, 140, 880, 74)
+        place(setupStatus, 40, 140 + extraH / 2, 880, 74)
         setupHelpTitle = label("", 20, true)
-        place(setupHelpTitle, 40, 218, 880, 36)
+        place(setupHelpTitle, 40, 218 + extraH / 2, 880, 36)
         setupHelp = label("", 19).apply {
             setTextColor(0xFFD4DAEF.toInt())
             setLineSpacing(6f, 1f)
         }
-        place(setupHelp, 40, 256, 880, 108)
+        place(setupHelp, 40, 256 + extraH / 2, 880, 108)
         val actions = LinearLayout(context).apply { gravity = Gravity.CENTER }
         setupSecondaryBtn = label("", 20, true).apply {
             background = roundedBg(0x12FFFFFF, 30f, 0x2BFFFFFF, 1)
@@ -890,7 +910,7 @@ class MainActivity : Activity() {
             setPadding(30, 0, 30, 0)
         }
         actions.addView(setupPrimaryBtn, WRAP_CONTENT, 60)
-        place(actions, 40, 380, 880, 60)
+        place(actions, 40, 380 + extraH / 2, 880, 60)
     }
 
     private fun settingsButtonBackground() = roundedBg(0xFF415576.toInt(), 24f, 0xFF7389A9.toInt(), 2)
@@ -905,21 +925,23 @@ class MainActivity : Activity() {
         place(roundButton(R.drawable.ic_close, getString(R.string.cd_close)) {
             settingsOverlay.visibility = View.GONE
         }.apply { background = roundedBg(0xFF314161.toInt(), 27f) }, 866, 11, 54, 54)
-        fun group(title: Int, image: Int, y: Int): FrameLayout {
+        val rowH = 56 + extraH / 6
+        val groupH = 8 + 2 * rowH
+        fun group(title: Int, image: Int, index: Int): FrameLayout {
             val panel = settingsPanel()
             panel.place(label(getString(title), 24, true).apply {
                 gravity = Gravity.START or Gravity.CENTER_VERTICAL
                 setTextColor(mint)
                 icon(image, 32, mint)
                 compoundDrawablePadding = 12
-            }, 20, 0, 208, 120)
-            place(panel, 20, y, 920, 120)
+            }, 20, 0, 208, groupH)
+            place(panel, 20, 76 + index * (groupH + 12), 920, groupH)
             return panel
         }
         fun FrameLayout.row(title: Int, index: Int): LinearLayout {
             val line = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
             line.addView(label(getString(title), 22).apply { gravity = Gravity.CENTER_VERTICAL }, LinearLayout.LayoutParams(0, 56, 1f))
-            place(line, 240, 4 + index * 56, 660, 56)
+            place(line, 240, 4 + index * rowH, 660, rowH)
             return line
         }
         fun LinearLayout.option(name: String, action: () -> Unit): TextView {
@@ -931,7 +953,7 @@ class MainActivity : Activity() {
             addView(button, LinearLayout.LayoutParams(WRAP_CONTENT, 48).apply { marginStart = 14 })
             return button
         }
-        val conversation = group(R.string.settings_group_chat, R.drawable.ic_chat, 76)
+        val conversation = group(R.string.settings_group_chat, R.drawable.ic_chat, 0)
         chatButton = conversation.row(R.string.settings_row_chat, 0).option("") { showChatPicker() }.apply {
             minWidth = 128
             maxWidth = 416
@@ -945,7 +967,7 @@ class MainActivity : Activity() {
             }
         }
         callLimitButton = modes.option("") { showCallLimit() }
-        val wake = group(R.string.settings_group_wake, R.drawable.ic_wave, 208)
+        val wake = group(R.string.settings_group_wake, R.drawable.ic_wave, 1)
         wakeSwitch = android.widget.Switch(context).apply {
             contentDescription = getString(R.string.cd_wake_listening)
             thumbTintList = android.content.res.ColorStateList(
@@ -974,7 +996,7 @@ class MainActivity : Activity() {
                 Toast.makeText(context, R.string.tune_unavailable, Toast.LENGTH_SHORT).show()
             }
         }
-        val connection = group(R.string.settings_group_link, R.drawable.ic_link, 340)
+        val connection = group(R.string.settings_group_link, R.drawable.ic_link, 2)
         val pairing = connection.row(R.string.settings_row_pairing, 0)
         pairStatus = label("", 18).apply {
             setTextColor(0xFFDFE9FF.toInt())
@@ -1046,18 +1068,18 @@ class MainActivity : Activity() {
             place(save, 808, 12, 112, 52)
 
             val trial = settingsPanel()
-            place(trial, 20, 76, 376, 236)
-            trial.place(status, 20, 20, 336, 52)
-            trial.place(hint, 20, 72, 336, 56)
+            place(trial, 20, 76, 376, 236 + extraH)
+            trial.place(status, 20, 20 + extraH / 2, 336, 52)
+            trial.place(hint, 20, 72 + extraH / 2, 336, 56)
             // Wrap the icon and translated text together, with equal space on both sides.
             test.icon(R.drawable.ic_mic, 26)
             test.setPadding(32, 0, 32, 0)
             trial.addView(test, FrameLayout.LayoutParams(WRAP_CONTENT, 58, Gravity.CENTER_HORIZONTAL).apply {
-                topMargin = 149
+                topMargin = 149 + extraH / 2
             })
 
             val results = settingsPanel()
-            place(results, 408, 76, 532, 236)
+            place(results, 408, 76, 532, 236 + extraH)
             results.place(caption().apply {
                 text = getString(R.string.tune_score)
                 setTextColor(mint)
@@ -1066,12 +1088,12 @@ class MainActivity : Activity() {
             thresholdTitle.setTextColor(amber)
             results.place(thresholdTitle, 222, 10, 210, 40)
             results.place(threshold, 434, 10, 82, 40)
-            results.place(chart, 20, 55, 492, 129)
-            results.place(caption().apply { text = getString(R.string.tune_mean) }, 20, 189, 280, 36)
-            results.place(raw, 300, 189, 212, 36)
+            results.place(chart, 20, 55, 492, 129 + extraH)
+            results.place(caption().apply { text = getString(R.string.tune_mean) }, 20, 189 + extraH, 280, 36)
+            results.place(raw, 300, 189 + extraH, 212, 36)
 
             val adjustment = settingsPanel()
-            place(adjustment, 20, 324, 920, 136)
+            place(adjustment, 20, 324 + extraH, 920, 136)
             adjustment.place(label(getString(R.string.tune_sensitivity), 22, true).apply {
                 setTextColor(mint)
                 gravity = Gravity.START or Gravity.CENTER_VERTICAL
