@@ -154,6 +154,9 @@ data class EchoMuseUiState(
     // Two-account profiles: "A" (legacy musegadget dir) or "B" (musegadget-b dir).
     val activeProfile: String = "A",
     val otherProfileUsername: String = "",
+    // Space settings sync (docs/space-settings-sync.md); -1 = none applied.
+    val spaceSettingsRevision: Long = -1L,
+    val spaceSettingsUpdatedAt: String = "",
 ) {
     internal fun observeVm(owner: String, vmId: String, suspended: Boolean): EchoMuseUiState {
         if (!isPaired || pairedOwnerKey != owner || linkConnected) return this
@@ -403,6 +406,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
 - Changing the destination keeps the live call in its original chat. Tell the user to end the call and say "Hey Muse" or tap to start the next one. The selection persists. History is not copied.
 - Supports `echomuse.health` to inspect `sdk_version`, uptime, memory, and wake-word status.
 - Supports `display.card` to pin or clear a short reminder or status note on the ambient clock screen.
+- Space settings sync: read the settings Space, compare its revision with `settings.get_space_state`, and only when newer push `settings.apply_space` {revision, updatedAt, settings} (strip defaults). Re-sending the same revision is a no-op.
 - Supports `sound.play` to play an MP3 file stored on this VM (up to 512 KiB and 30 seconds).
 - Use `audio.set_volume` for media volume and `audio.set_alarm_volume` for alarm volume (sound.play uses the alarm stream, separate from media) and `display.set_brightness` for system brightness. Both take an integer percent (0-100).
 - Use `media.play`, `media.pause`, `media.next`, `media.previous`, and `media.now_playing` for the active Android media player. Use pause for stop requests. These commands cannot launch a player.
@@ -426,10 +430,13 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             }
         }
         refreshStateFromDisk()
+        val space = SpaceSettings.current(ctx)
         _state.update {
             it.copy(
                 activeProfile = activeProfileSlot,
                 otherProfileUsername = otherProfileUsername(ctx, activeProfileSlot),
+                spaceSettingsRevision = space?.revision ?: -1L,
+                spaceSettingsUpdatedAt = space?.updatedAt ?: "",
             )
         }
         ensureBackgroundLoops()
@@ -2105,6 +2112,22 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 ),
             ) { params -> invokeGuarded("display.card", params) },
             Command(
+                name = "settings.get_space_state",
+                description = "Report the Space settings revision and updatedAt currently applied on this Echo Spot (-1 when none). Compare with the settings Space revision before pushing.",
+            ) { params -> invokeGuarded("settings.get_space_state", params) },
+            Command(
+                name = "settings.apply_space",
+                description = "Apply Echo Muse settings authored in the settings Space. Pass revision, updatedAt, and the settings object exactly as read from the Space (strip defaults). Only a strictly newer revision is applied; re-sending the same revision is a no-op. Applies standby element layout/visibility, swipe pages, alarm badge, weather place/swipe, seconds/page indicator, and audio/display levels.",
+                required = mapOf(
+                    "revision" to Parameter(JsonType.INTEGER, "Space settings revision; must be newer than the applied revision."),
+                    "settings" to Parameter(JsonType.OBJECT, "The settings object from the Space getsettings result, unchanged."),
+                ),
+                optional = mapOf(
+                    "updatedAt" to Parameter(JsonType.STRING, "Space settings updatedAt timestamp, passed through unchanged."),
+                ),
+                timeoutMs = 30_000L,
+            ) { params -> invokeGuarded("settings.apply_space", params) },
+            Command(
                 name = "audio.set_volume",
                 description = "Set media volume to the nearest supported step. Zero mutes playback.",
                 required = percentParam,
@@ -2303,6 +2326,11 @@ class AdminCommandReceiver : BroadcastReceiver() {
         const val ACTION_START_CALL = "jp.nuits.echomuse.ACTION_START_CALL"
         const val ACTION_HANGUP = "jp.nuits.echomuse.ACTION_HANGUP"
         const val ACTION_TOGGLE_WAKEWORD = "jp.nuits.echomuse.ACTION_TOGGLE_WAKEWORD"
+        // Space settings manual import/state. This receiver is exported
+        // only with android.permission.DUMP, so in practice only adb shell
+        // / system callers can use it; other apps cannot push settings.
+        const val ACTION_APPLY_SETTINGS = "jp.nuits.echomuse.APPLY_SETTINGS"
+        const val ACTION_GET_SPACE_STATE = "jp.nuits.echomuse.GET_SPACE_STATE"
 
         internal fun startCall(intent: Intent, start: (String?) -> Boolean): Boolean {
             if (!intent.hasExtra("thread_id")) return start(null)
@@ -2352,6 +2380,38 @@ class AdminCommandReceiver : BroadcastReceiver() {
                 EchoMuseRuntime.setWakeWordEnabled(next)
                 resultCode = 0
                 resultData = "OK: wakeWordEnabled=$next"
+            }
+            ACTION_APPLY_SETTINGS -> {
+                // Extras: json (payload string) or json_base64 (same,
+                // base64-encoded to avoid shell quoting), force (boolean,
+                // apply even when the revision is not newer; local use).
+                try {
+                    val payload = when {
+                        intent.hasExtra("json_base64") ->
+                            SpaceSettings.decodeBase64Payload(
+                                intent.getStringExtra("json_base64") ?: "",
+                            )
+                        intent.hasExtra("json") ->
+                            JSONObject(intent.getStringExtra("json") ?: "")
+                        else -> throw IllegalArgumentException(
+                            "pass --es json '...' or --es json_base64 '...'",
+                        )
+                    }
+                    val result = SpaceSettings.apply(
+                        context,
+                        payload,
+                        force = intent.getBooleanExtra("force", false),
+                    )
+                    resultCode = 0
+                    resultData = result.toString()
+                } catch (e: Exception) {
+                    resultCode = 1
+                    resultData = "ERROR: ${e.message}"
+                }
+            }
+            ACTION_GET_SPACE_STATE -> {
+                resultCode = 0
+                resultData = SpaceSettings.stateJson(context).toString()
             }
             "jp.nuits.echomuse.ACTION_PREVIEW_UI" -> {
                 val mode = intent.getStringExtra("mode") ?: "reset"

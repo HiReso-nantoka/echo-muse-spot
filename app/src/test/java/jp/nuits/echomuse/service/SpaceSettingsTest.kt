@@ -1,0 +1,114 @@
+package jp.nuits.echomuse.service
+
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Test
+
+class SpaceSettingsTest {
+    private fun sampleSettings() = JSONObject(
+        """
+        {
+          "elements": [
+            {"id":"clock","x":70,"y":34,"w":340,"h":78,"size":68,"weight":300,
+             "opacity":0.9,"visible":true,"showWhen":"always","font":"light"},
+            {"id":"gear","x":378,"y":216,"w":48,"h":48,"visible":false},
+            {"id":"mystery","x":1,"y":2}
+          ],
+          "pages": [
+            {"id":"clock","enabled":true},
+            {"id":"weather","enabled":true},
+            {"id":"schedule","enabled":false},
+            {"id":"battery","enabled":true}
+          ],
+          "alarm": {"time":"06:30","showOnClock":true,"enabled":true,
+                    "autoStopSeconds":10,"label":"wake"},
+          "weather": {
+            "swipeEnabled": true,
+            "activeLocationId": "loc-home",
+            "locations": [
+              {"id":"loc-home","kind":"home","name":"Example City","note":""},
+              {"id":"loc-now","kind":"current","name":"現在地","note":""}
+            ]
+          },
+          "layout": {"showSeconds": true, "pageIndicator": true},
+          "audio": {"mediaVolume": 40, "alarmVolume": 0.8},
+          "display": {"brightness": 70}
+        }
+        """.trimIndent(),
+    )
+
+    @Test fun parsesGenericSettings() {
+        val data = SpaceSettings.parse(sampleSettings(), 42L, "2027-01-01T00:00:00Z")
+        assertEquals(42L, data.revision)
+        assertFalse(data.elementsArePercent)
+        assertEquals(68.0, data.elements["clock"]!!.size!!, 0.001)
+        assertEquals(300, data.elements["clock"]!!.weight)
+        assertEquals(0.9f, data.elements["clock"]!!.opacity!!, 0.001f)
+        assertFalse(data.elements["gear"]!!.visible)
+        assertEquals(listOf("weather", "battery"), data.swipePages)
+        assertEquals("06:30", data.alarmTime)
+        assertEquals(true, data.alarmShowOnClock)
+        assertEquals(10, data.alarmAutoStopSeconds)
+        assertEquals(true, data.weatherSwipeEnabled)
+        assertEquals("Example City", data.weatherCityCandidate())
+        assertEquals(true, data.showSeconds)
+        assertEquals(true, data.pageIndicator)
+        assertEquals(40, data.mediaVolumePercent)
+        assertEquals(80, data.alarmVolumePercent)
+        assertEquals(70, data.brightnessPercent)
+    }
+
+    @Test fun genericLocationNamePreservesLocalCity() {
+        val settings = sampleSettings()
+        settings.getJSONObject("weather")
+            .getJSONArray("locations").getJSONObject(0).put("name", "自宅")
+        val data = SpaceSettings.parse(settings, 1L, "")
+        assertNull(data.weatherCityCandidate())
+    }
+
+    @Test fun detectsPercentCoordinates() {
+        val settings = JSONObject(
+            """{"elements":[{"id":"clock","x":15,"y":7,"w":70,"h":16}]}""",
+        )
+        assertTrue(SpaceSettings.parse(settings, 1L, "").elementsArePercent)
+    }
+
+    @Test fun unwrapAcceptsGetSettingsResultAndStripsDefaults() {
+        val payload = JSONObject()
+            .put("revision", 1142)
+            .put("updatedAt", "2027-01-01T00:00:00Z")
+            .put("settings", sampleSettings())
+            .put("defaults", JSONObject().put("elements", "ignored"))
+        val (settings, revision, updatedAt) = SpaceSettings.unwrap(payload)
+        assertEquals(1142L, revision)
+        assertEquals("2027-01-01T00:00:00Z", updatedAt)
+        assertTrue(settings.has("elements"))
+        assertFalse(settings.has("defaults"))
+    }
+
+    @Test fun unwrapRequiresRevision() {
+        try {
+            SpaceSettings.unwrap(JSONObject().put("settings", sampleSettings()))
+            fail("expected IllegalArgumentException")
+        } catch (e: IllegalArgumentException) {
+            assertTrue(e.message!!.contains("revision"))
+        }
+    }
+
+    @Test fun percentAndOpacityAndWeightForms() {
+        assertEquals(1, SpaceSettings.parsePercent(1))
+        assertEquals(100, SpaceSettings.parsePercent(1.0))
+        assertEquals(0, SpaceSettings.parsePercent(-5))
+        assertEquals(100, SpaceSettings.parsePercent(250))
+        assertNull(SpaceSettings.parsePercent("50"))
+        assertEquals(0.5f, SpaceSettings.parseOpacity(50)!!, 0.001f)
+        assertEquals(0.5f, SpaceSettings.parseOpacity(0.5)!!, 0.001f)
+        assertEquals(700, SpaceSettings.parseWeight("bold"))
+        assertEquals(300, SpaceSettings.parseWeight("light"))
+        assertEquals(600, SpaceSettings.parseWeight(600))
+    }
+}

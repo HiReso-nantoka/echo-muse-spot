@@ -211,4 +211,26 @@
     <string name="weather_ssids_hint">Home Wi-Fi SSIDs, comma-separated (optional)</string>
     <string name="weather_settings_note">Stored only on this device. With home SSIDs set, weather shows only while connected to one of them.</string>
     <string name="weather_range">High %1$d° / Low %2$d°</string>
+    <string name="settings_row_space">Space settings</string>
+    <string name="settings_space_none">Not synced</string>
+    <string name="settings_space_status">rev %1$d · %2$s</string>
+    <string name="settings_action_import">Import</string>
+    <string name="dialog_space_import_title">Import Space settings JSON</string>
+    <string name="dialog_space_import_hint">{\"revision\": …, \"settings\": {…}}</string>
+    <string name="dialog_space_import_note">Paste the settings Space getsettings result, or a settings object. Importing on this device applies it even if the revision is not newer.</string>
+    <string name="space_import_done">Space settings applied (rev %1$d)</string>
+    <string name="space_import_failed">Could not import: %1$s</string>
+    <string name="page_schedule">Schedule</string>
+    <string name="page_alarm">Alarm</string>
+    <string name="page_radio">Radio</string>
+    <string name="page_memo">Memo</string>
+    <string name="page_delivery">Delivery</string>
+    <string name="page_battery">Battery</string>
+    <string name="page_now_playing">Now playing</string>
+    <string name="page_rain_radar">Rain radar</string>
+    <string name="page_placeholder">Enabled in Space settings.\nData integration is not implemented yet.</string>
+    <string name="page_alarm_body">%1$s</string>
+    <string name="page_alarm_none">No alarm time is set.</string>
+    <string name="page_battery_body">%1$d%% remaining</string>
+    <string name="page_hint">Swipe to change page</string>
 </resources>

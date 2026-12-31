@@ -32,6 +32,7 @@ import android.media.AudioManager
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
+import android.os.BatteryManager
 import android.os.Bundle
 import android.os.SystemClock
 import android.provider.Settings
@@ -83,6 +84,10 @@ import jp.nuits.echomuse.service.EchoMuseUiState
 import jp.nuits.echomuse.service.ErrorSeverity
 import jp.nuits.echomuse.service.MediaAccessService
 import jp.nuits.echomuse.service.ScreenStage
+import jp.nuits.echomuse.service.SpaceElement
+import jp.nuits.echomuse.service.SpaceSettings
+import jp.nuits.echomuse.service.SpaceSettingsData
+import org.json.JSONObject
 import jp.nuits.muse.protocol.AvatarAssets
 import jp.nuits.muse.protocol.GadgetStateStore
 import jp.nuits.muse.wakeword.WakeSensitivity
@@ -337,6 +342,26 @@ class MainActivity : Activity() {
     private lateinit var setupContainer: FrameLayout
     private lateinit var settingsOverlay: FrameLayout
     private lateinit var weatherPanel: FrameLayout
+    private lateinit var pagePanel: FrameLayout
+    private var pageTitleView: TextView? = null
+    private var pageBodyView: TextView? = null
+    private var pageIndicatorView: TextView? = null
+    // Space settings (docs/space-settings-sync.md): standby element views by
+    // Space element id, their captured default geometry, and swipe state.
+    private val spaceElementViews = mutableMapOf<String, View>()
+    private val spaceElementTextViews = mutableMapOf<String, TextView>()
+    private data class ElementDefault(
+        val parentOffsetX: Int, val parentOffsetY: Int,
+        val x: Int, val y: Int, val w: Int, val h: Int,
+        val textSizePx: Float, val alpha: Float, val typeface: Typeface?,
+    )
+    private val spaceElementDefaults = mutableMapOf<String, ElementDefault>()
+    private var alarmBadgeView: TextView? = null
+    private var spaceStatusLabel: TextView? = null
+    private var currentSpace: SpaceSettingsData? = null
+    private var lastAppliedSpaceRevision = Long.MIN_VALUE
+    /** -1 = clock page; otherwise index into the enabled swipe pages. */
+    private var currentPageIndex = -1
     private var swipeDownX = 0f
     private var swipeDownY = 0f
     private var swipeTracking = false
@@ -478,6 +503,16 @@ class MainActivity : Activity() {
                 renderState(st)
             }
         }
+        // Space settings pushed by the paired Muse re-render in place,
+        // without an activity restart.
+        uiScope.launch {
+            SpaceSettings.changes.collect {
+                if (::rootFrame.isInitialized) {
+                    applySpaceSettings()
+                    renderState(EchoMuseRuntime.state.value)
+                }
+            }
+        }
         // Quiet update check shortly after launch; failures are silent and
         // never block normal operation. Installing stays a manual action.
         uiScope.launch {
@@ -584,6 +619,10 @@ class MainActivity : Activity() {
     override fun onBackPressed() {
         if (::settingsOverlay.isInitialized && settingsOverlay.visibility == View.VISIBLE) {
             settingsOverlay.visibility = View.GONE
+            return
+        }
+        if (currentPageIndex >= 0) {
+            showPage(-1)
             return
         }
         val st = EchoMuseRuntime.state.value
@@ -705,6 +744,7 @@ class MainActivity : Activity() {
 
         standbyContainer = buildStandbyLayout()
         weatherPanel = buildWeatherLayout()
+        pagePanel = buildPageLayout()
         callContainer = buildCallLayout()
         setupContainer = buildSetupLayout()
         suspendedPanel = buildSuspendedLayout()
@@ -719,6 +759,15 @@ class MainActivity : Activity() {
 
         rootFrame.addView(standbyContainer, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         rootFrame.addView(weatherPanel, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        rootFrame.addView(pagePanel, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        pageIndicatorView = label("", r(16, 14)).apply {
+            setTextColor(0xFFB4C1DF.toInt())
+            visibility = View.GONE
+            isClickable = false
+        }
+        rootFrame.addView(pageIndicatorView, FrameLayout.LayoutParams(
+            r(300, 220), r(28, 22), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
+        ).apply { bottomMargin = r(8, 18) })
         rootFrame.addView(callContainer, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         rootFrame.addView(setupContainer, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         rootFrame.addView(suspendedPanel, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
@@ -727,6 +776,7 @@ class MainActivity : Activity() {
         rootFrame.addView(dimScrimView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
 
         setContentView(rootFrame)
+        applySpaceSettings()
         updateClockText()
     }
 
@@ -772,12 +822,15 @@ class MainActivity : Activity() {
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
         if (event.actionMasked == MotionEvent.ACTION_DOWN) walk.touch(true)
-        // Standby pages: a horizontal swipe toggles the weather page.
-        // Once movement is clearly horizontal we consume the gesture so
-        // the tap-to-talk click underneath never fires; a plain tap
-        // (below the threshold) passes through untouched.
+        // Standby pages: horizontal swipes walk the Space-enabled page
+        // order (clock first, then pages[] in authored order; weather only
+        // by default). Once movement is clearly horizontal we consume the
+        // gesture so the tap-to-talk click underneath never fires; a plain
+        // tap (below the threshold) passes through untouched.
         val swipeable = ::standbyContainer.isInitialized && standbyContainer.isShown &&
-            settingsOverlay.visibility != View.VISIBLE
+            settingsOverlay.visibility != View.VISIBLE &&
+            currentSpace?.weatherSwipeEnabled != false &&
+            swipePageIds().isNotEmpty()
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 swipeTracking = swipeable
@@ -800,8 +853,9 @@ class MainActivity : Activity() {
                     swipeTracking = false
                     swipeConsumed = false
                     walk.touch(false)
-                    weatherPanel.visibility =
-                        if (weatherPanel.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+                    // Swipe left = next page, swipe right = previous page.
+                    val direction = if (event.x < swipeDownX) 1 else -1
+                    showPage(currentPageIndex + direction)
                     return true
                 }
                 swipeTracking = false
@@ -832,6 +886,24 @@ class MainActivity : Activity() {
         }
         place(weatherDetailView!!, r(80, 70), r(170, 170), r(800, 340), r(120, 110))
         place(label(getString(R.string.weather_hint), r(20, 16)).apply {
+            setTextColor(0xFFB4C1DF.toInt())
+        }, r(80, 110), r(400, 392), r(800, 260), r(40, 32))
+    }
+
+    // Generic standby page for Space-enabled pages without a data source
+    // yet (schedule/radio/memo/...). Alarm and battery show real values
+    // from the settings / device; the rest are honest placeholders.
+    private fun buildPageLayout() = FrameLayout(this).apply {
+        visibility = View.GONE
+        setBackgroundColor(0xFF11172E.toInt())
+        isClickable = true
+        pageTitleView = label("", r(40, 32), true)
+        place(pageTitleView!!, r(80, 90), r(60, 70), r(800, 300), r(60, 48))
+        pageBodyView = label("", r(26, 20)).apply {
+            setTextColor(0xFFB4C1DF.toInt())
+        }
+        place(pageBodyView!!, r(80, 70), r(170, 170), r(800, 340), r(120, 110))
+        place(label(getString(R.string.page_hint), r(20, 16)).apply {
             setTextColor(0xFFB4C1DF.toInt())
         }, r(80, 110), r(400, 392), r(800, 260), r(40, 32))
     }
@@ -886,14 +958,17 @@ class MainActivity : Activity() {
             addView(micState)
         }
         panel.place(brand, r(40, 165), r(28, 12), r(310, 150), r(54, 24))
+        registerSpaceElement("brand", brand, chatLabel)
         standbyNightBtn = roundButton(R.drawable.ic_moon, getString(R.string.cd_night_mode)) { EchoMuseRuntime.toggleNightDim() }
         panel.place(standbyNightBtn, r(356, 40), r(28, 290), r(54, 48), r(54, 48))
+        registerSpaceElement("moon", standbyNightBtn, standbyNightBtn)
         val gear = roundButton(R.drawable.ic_gear, getString(R.string.cd_settings)) {
             walk.stop()
             renderSettings(EchoMuseRuntime.state.value)
             settingsOverlay.visibility = View.VISIBLE
         }
         panel.place(gear, r(424, 378), r(28, 216), r(54, 48), r(54, 48))
+        registerSpaceElement("gear", gear, gear)
         // Account slot pill under the gear: shows the active slot (A/B).
         // Long-press switches accounts (tap only hints), so a stray touch on
         // the standby screen never drops the current link.
@@ -912,6 +987,7 @@ class MainActivity : Activity() {
             }
         }
         panel.place(standbyProfileBtn, r(412, 380), r(90, 276), r(66, 64), r(48, 44))
+        registerSpaceElement("account", standbyProfileBtn, standbyProfileBtn)
         val clock = FrameLayout(context).apply {
             clockTextView = label("", r(144, 68)).apply {
                 typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
@@ -930,6 +1006,8 @@ class MainActivity : Activity() {
             place(dateTextView, r(9, 354), r(157, 114), r(410, 112), r(42, 30))
             pinnedNoticeView = label("", r(17, 16)).apply { gravity = if (isRound) Gravity.CENTER else Gravity.START or Gravity.CENTER_VERTICAL; if (isRound) { maxLines = 1; ellipsize = TextUtils.TruncateAt.END } }
             place(pinnedNoticeView, r(9, 90), r(200, 366), r(426, 300), r(56, 20))
+            registerSpaceElement("clock", clockTextView, clockTextView, r(35, 0), r(105, 0))
+            registerSpaceElement("date", dateTextView, dateTextView, r(35, 0), r(105, 0))
         }
         panel.place(clock, r(35, 0), r(105, 0), r(440, 480), r(256, 480))
         clock.pivotY = 105f
@@ -938,6 +1016,7 @@ class MainActivity : Activity() {
             background = roundedBg(0x17FFFFFF, 224f)
         }
         panel.place(portrait, r(496, 114), r(16, 118), r(448, 252), r(448, 252))
+        registerSpaceElement("avatar", portrait, null)
         val rim = View(context).apply { background = roundedBg(0x75FFFFFF, 214f) }
         portrait.place(rim, r(10, 2), r(10, 2), r(428, 248), r(428, 248))
         standbyPrimaryCard = object : FrameLayout(context) {
@@ -971,6 +1050,7 @@ class MainActivity : Activity() {
             }
             // Weekday mirrors the date at the clock's lower-left.
             panel.place(weekdayTextView!!, 14, 114, 112, 30)
+            registerSpaceElement("weekday", weekdayTextView!!, weekdayTextView!!)
             // Weather placeholder below the weekday until a location
             // source is chosen (docs/weather-page.md); swipe page has the
             // full placeholder. No location is hardcoded, and the icon is
@@ -980,6 +1060,7 @@ class MainActivity : Activity() {
                 alpha = 0.85f
             }
             panel.place(weatherIconView!!, 34, 150, 72, 60)
+            registerSpaceElement("weatherIcon", weatherIconView!!, weatherIconView!!)
         }
         talk = label("", r(25, 22), true).apply {
             setTextColor(ink)
@@ -990,6 +1071,18 @@ class MainActivity : Activity() {
         // label, so narrow the button (still centered, same height).
         val talkWidth = if (isRound && Locale.getDefault().language != "ja") 190 else r(438, 250)
         panel.place(talk, r(40, (480 - talkWidth) / 2), r(372, 390), talkWidth, r(74, 44))
+        registerSpaceElement("talk", talk, talk)
+        // Alarm badge: Space alarm time under the clock, shown only when
+        // the Space settings ask for it (alarm.showOnClock).
+        alarmBadgeView = label("", r(20, 18), true).apply {
+            setTextColor(mint)
+            background = roundedBg(0x660A1536, 20f, 0x66FFFFFF, 1)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            visibility = View.GONE
+        }
+        panel.place(alarmBadgeView!!, r(40, 165), r(332, 112), r(220, 150), r(36, 28))
+        registerSpaceElement("alarmBadge", alarmBadgeView!!, alarmBadgeView!!)
         walk = StandbyMotion(panel, lake, shade, portrait, clock, talk, listOf(gear, standbyNightBtn, standbyProfileBtn, brand))
     }
 
@@ -1515,6 +1608,15 @@ class MainActivity : Activity() {
             row(getString(R.string.settings_row_weather), 694)
                 .option(getString(R.string.settings_action_change)) { showWeatherSettingsDialog() }
         }
+        // Space settings sync status + manual JSON import fallback.
+        val space = row(getString(R.string.settings_row_space), 806, stacked = true)
+        spaceStatusLabel = label("", r(17, 16)).apply {
+            setTextColor(0xFFB4C1DF.toInt())
+            if (isRound) { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
+        }
+        space.addView(spaceStatusLabel, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
+        space.option(getString(R.string.settings_action_import)) { showSpaceImportDialog() }
+        spaceStatusLabel?.let { updateSpaceStatusLabel(it) }
         // Boot-to-standby setup: tappable status line (round: last scroll
         // row; wide: under the fixed rows).
         bootButton = label("", r(16, 16), true).apply {
@@ -1668,7 +1770,11 @@ class MainActivity : Activity() {
         // standby clock show UTC (e.g. 15:34 at 00:34 JST). Pin the clock
         // to Asia/Tokyo so it is correct regardless of the device setting.
         val now = LocalDateTime.now(ZoneId.of("Asia/Tokyo"))
-        val timeText = TIME_FMT.format(now)
+        val timeText = if (currentSpace?.showSeconds == true) {
+            DateTimeFormatter.ofPattern("HH:mm:ss").format(now)
+        } else {
+            TIME_FMT.format(now)
+        }
         val dateText = DateTimeFormatter.ofPattern(getString(if (isRound) R.string.standby_date_pattern else R.string.standby_date_pattern_wide), Locale.getDefault()).format(now)
         if (clockTextView.text.toString() != timeText) {
             clockTextView.text = timeText
@@ -1744,6 +1850,313 @@ class MainActivity : Activity() {
             .show().fitRoundWindow()
     }
 
+    // --- Space settings application (docs/space-settings-sync.md) ---
+
+    private fun registerSpaceElement(
+        id: String,
+        view: View,
+        textView: TextView?,
+        parentOffsetX: Int = 0,
+        parentOffsetY: Int = 0,
+    ) {
+        spaceElementViews[id] = view
+        if (textView != null) spaceElementTextViews[id] = textView
+        val lp = view.layoutParams as? FrameLayout.LayoutParams ?: return
+        spaceElementDefaults[id] = ElementDefault(
+            parentOffsetX = parentOffsetX,
+            parentOffsetY = parentOffsetY,
+            x = lp.leftMargin, y = lp.topMargin,
+            w = lp.width, h = lp.height,
+            textSizePx = textView?.textSize ?: 0f,
+            alpha = view.alpha,
+            typeface = textView?.typeface,
+        )
+    }
+
+    private fun swipePageIds(): List<String> =
+        currentSpace?.swipePages ?: listOf("weather")
+
+    /**
+     * Re-read the stored Space settings and apply them to the standby
+     * layout. With no settings stored, every element returns to its
+     * captured default, so the pre-sync appearance is unchanged.
+     * Element position/size are applied on the round panel only (the Space
+     * design canvas is the 480x480 round standby); visibility, opacity,
+     * font, pages, alarm badge, seconds and indicator apply on both.
+     */
+    private fun applySpaceSettings() {
+        val data = SpaceSettings.current(this)
+        currentSpace = data
+        val revision = data?.revision ?: -1L
+        val revisionChanged = revision != lastAppliedSpaceRevision
+        lastAppliedSpaceRevision = revision
+        for ((id, view) in spaceElementViews) {
+            restoreSpaceElement(id, view)
+            val element = data?.elements?.get(id)
+            if (element != null && data != null) applySpaceElement(id, view, element, data)
+        }
+        // Keep the current page if it still exists, else back to the clock.
+        val pages = swipePageIds()
+        if (currentPageIndex >= pages.size) currentPageIndex = -1
+        showPage(currentPageIndex)
+        updateSpaceVisibility(EchoMuseRuntime.state.value)
+        updateClockText()
+        if (revisionChanged) {
+            // A new weather place may have arrived with the settings.
+            lastWeatherMinute = -1
+            refreshWeather()
+        }
+        spaceStatusLabel?.let { updateSpaceStatusLabel(it) }
+    }
+
+    private fun restoreSpaceElement(id: String, view: View) {
+        val def = spaceElementDefaults[id] ?: return
+        (view.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+            lp.leftMargin = def.x; lp.topMargin = def.y
+            lp.width = def.w; lp.height = def.h
+            view.layoutParams = lp
+        }
+        view.alpha = def.alpha
+        view.visibility = if (id == "alarmBadge") View.GONE else View.VISIBLE
+        spaceElementTextViews[id]?.let { text ->
+            if (def.textSizePx > 0f) {
+                text.setTextSize(TypedValue.COMPLEX_UNIT_PX, def.textSizePx)
+            }
+            text.typeface = def.typeface
+        }
+    }
+
+    private fun applySpaceElement(
+        id: String,
+        view: View,
+        element: SpaceElement,
+        data: SpaceSettingsData,
+    ) {
+        val def = spaceElementDefaults[id] ?: return
+        if (isRound) {
+            // Canvas coordinates: pixels on 480x480, or percents of it.
+            val canvas = resources.displayMetrics.widthPixels.toFloat()
+            fun coord(value: Double?): Int? = value?.let {
+                val px = if (data.elementsArePercent) it / 100.0 * canvas
+                else it / 480.0 * canvas
+                px.toInt()
+            }
+            (view.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+                coord(element.x)?.let { lp.leftMargin = it - def.parentOffsetX }
+                coord(element.y)?.let { lp.topMargin = it - def.parentOffsetY }
+                coord(element.w)?.let { lp.width = it.coerceIn(8, 540) }
+                coord(element.h)?.let { lp.height = it.coerceIn(8, 540) }
+                if (element.w == null && element.h == null && element.size != null &&
+                    spaceElementTextViews[id] == null
+                ) {
+                    val side = (coord(element.size) ?: lp.width).coerceIn(8, 540)
+                    lp.width = side; lp.height = side
+                }
+                lp.leftMargin = lp.leftMargin.coerceIn(-160, 520)
+                lp.topMargin = lp.topMargin.coerceIn(-160, 520)
+                view.layoutParams = lp
+            }
+        }
+        element.opacity?.let { opacity ->
+            // Keep the settings gear findable even at opacity 0.
+            view.alpha = if (id == "gear") opacity.coerceAtLeast(0.15f) else opacity
+        }
+        spaceElementTextViews[id]?.let { text ->
+            element.size?.let { size ->
+                text.setTextSize(
+                    TypedValue.COMPLEX_UNIT_PX,
+                    size.toFloat().coerceIn(8f, 180f),
+                )
+            }
+            val family = when (element.font?.lowercase()) {
+                null, "", "sans", "sans-serif", "default" -> null
+                "serif" -> "serif"
+                "mono", "monospace" -> "monospace"
+                "light" -> "sans-serif-light"
+                "condensed" -> "sans-serif-condensed"
+                "cursive" -> "cursive"
+                else -> element.font
+            }
+            val base = family?.let { Typeface.create(it, Typeface.NORMAL) }
+                ?: def.typeface ?: Typeface.DEFAULT
+            text.typeface = element.weight?.let { weight ->
+                try {
+                    Typeface.create(base, weight, false)
+                } catch (_: Exception) {
+                    if (weight >= 600) Typeface.create(base, Typeface.BOLD) else base
+                }
+            } ?: base
+        }
+    }
+
+    private fun spaceShowWhenMatches(showWhen: String?, st: EchoMuseUiState): Boolean =
+        when (showWhen?.trim()?.lowercase()) {
+            null, "", "always", "standby" -> true
+            "never", "hidden", "off" -> false
+            "night", "nightdim", "dim" -> st.nightDimEnabled
+            "day", "daytime" -> !st.nightDimEnabled
+            "alarm" -> currentSpace?.alarmEnabled == true &&
+                currentSpace?.alarmTime != null
+            // Unknown conditions never hide an element unexpectedly.
+            else -> true
+        }
+
+    /** Visibility from element.visible / showWhen, plus the alarm badge. */
+    private fun updateSpaceVisibility(st: EchoMuseUiState) {
+        val data = currentSpace
+        for ((id, view) in spaceElementViews) {
+            if (id == "alarmBadge") continue
+            val element = data?.elements?.get(id)
+            // The gear is the only way into Settings; never hide it fully.
+            val visible = id == "gear" || element == null ||
+                (element.visible && spaceShowWhenMatches(element.showWhen, st))
+            val target = if (visible) View.VISIBLE else View.GONE
+            if (view.visibility != target) view.visibility = target
+        }
+        val badge = alarmBadgeView ?: return
+        val element = data?.elements?.get("alarmBadge")
+        val show = data?.alarmShowOnClock == true &&
+            data.alarmTime != null &&
+            data.alarmEnabled != false &&
+            (element == null ||
+                (element.visible && spaceShowWhenMatches(element.showWhen, st)))
+        if (show) {
+            val text = "⏰ " + data!!.alarmTime +
+                (data.alarmLabel?.let { " $it" } ?: "")
+            if (badge.text.toString() != text) badge.text = text
+        }
+        val target = if (show) View.VISIBLE else View.GONE
+        if (badge.visibility != target) badge.visibility = target
+    }
+
+    private fun showPage(index: Int) {
+        val pages = swipePageIds()
+        currentPageIndex = index.coerceIn(-1, pages.size - 1)
+        val pageId = pages.getOrNull(currentPageIndex)
+        if (!::weatherPanel.isInitialized) return
+        weatherPanel.visibility =
+            if (pageId == "weather") View.VISIBLE else View.GONE
+        pagePanel.visibility =
+            if (pageId != null && pageId != "weather") View.VISIBLE else View.GONE
+        if (pageId == "weather") {
+            lastWeatherMinute = -1
+            refreshWeather()
+        } else if (pageId != null) {
+            pageTitleView?.text = pageTitle(pageId)
+            pageBodyView?.text = pageBody(pageId)
+        }
+        updatePageIndicator()
+    }
+
+    private fun pageTitle(pageId: String): String {
+        val resId = when (pageId) {
+            "schedule" -> R.string.page_schedule
+            "alarm" -> R.string.page_alarm
+            "radio" -> R.string.page_radio
+            "memo" -> R.string.page_memo
+            "delivery" -> R.string.page_delivery
+            "battery" -> R.string.page_battery
+            "nowPlaying" -> R.string.page_now_playing
+            "rainRadar" -> R.string.page_rain_radar
+            "weather" -> R.string.weather_title
+            else -> return pageId
+        }
+        return getString(resId)
+    }
+
+    private fun pageBody(pageId: String): String = when (pageId) {
+        "alarm" -> currentSpace?.alarmTime?.let { time ->
+            getString(
+                R.string.page_alarm_body,
+                "⏰ " + time + (currentSpace?.alarmLabel?.let { " $it" } ?: ""),
+            )
+        } ?: getString(R.string.page_alarm_none)
+        "battery" -> {
+            val manager = getSystemService(BatteryManager::class.java)
+            val percent = manager?.getIntProperty(
+                BatteryManager.BATTERY_PROPERTY_CAPACITY,
+            ) ?: -1
+            if (percent in 0..100) getString(R.string.page_battery_body, percent)
+            else getString(R.string.page_placeholder)
+        }
+        else -> getString(R.string.page_placeholder)
+    }
+
+    private fun updatePageIndicator() {
+        val indicator = pageIndicatorView ?: return
+        val total = swipePageIds().size + 1
+        val show = currentSpace?.pageIndicator == true && total > 1 &&
+            ::standbyContainer.isInitialized && standbyContainer.isShown &&
+            (!::settingsOverlay.isInitialized ||
+                settingsOverlay.visibility != View.VISIBLE)
+        indicator.visibility = if (show) View.VISIBLE else View.GONE
+        if (show) {
+            indicator.text = (0 until total).joinToString(" ") {
+                if (it == currentPageIndex + 1) "●" else "○"
+            }
+        }
+    }
+
+    private fun updateSpaceStatusLabel(label: TextView) {
+        val data = currentSpace
+        label.text = if (data == null) {
+            getString(R.string.settings_space_none)
+        } else {
+            getString(
+                R.string.settings_space_status,
+                data.revision,
+                data.updatedAt.ifBlank { "-" },
+            )
+        }
+    }
+
+    /** Manual fallback: paste a getsettings result on the device itself. */
+    private fun showSpaceImportDialog() {
+        val input = EditText(this).apply {
+            hint = getString(R.string.dialog_space_import_hint)
+            minLines = 4
+            maxLines = 8
+            typeface = Typeface.MONOSPACE
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            inputType = InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        }
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(getString(R.string.dialog_space_import_title))
+            .setMessage(getString(R.string.dialog_space_import_note))
+            .setView(FrameLayout(this).apply {
+                setPadding(24, 8, 24, 0)
+                addView(input, MATCH_PARENT, WRAP_CONTENT)
+            })
+            .setPositiveButton(getString(R.string.settings_action_import)) { _, _ ->
+                try {
+                    val payload = JSONObject(input.text.toString().trim())
+                    // Physical presence on the device is the authorization,
+                    // so a pasted import applies even if not newer. The
+                    // next newer Space revision syncs over it as usual.
+                    val result = SpaceSettings.apply(this, payload, force = true)
+                    applySpaceSettings()
+                    Toast.makeText(
+                        this,
+                        getString(
+                            R.string.space_import_done,
+                            result.optLong("revision", -1L),
+                        ),
+                        Toast.LENGTH_LONG,
+                    ).show()
+                } catch (e: Exception) {
+                    Toast.makeText(
+                        this,
+                        getString(R.string.space_import_failed, e.message ?: ""),
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+            }
+            .setNegativeButton(getString(R.string.dialog_cancel), null)
+            .show().fitRoundWindow()
+    }
+
     private fun scheduleAutoScrollResume() {
         lastAutoScrollResetJob?.cancel()
         lastAutoScrollResetJob = uiScope.launch {
@@ -1809,7 +2222,12 @@ class MainActivity : Activity() {
         val showSuspended = stage == ScreenStage.STANDBY && st.suspendedVmId != null
         suspendedPanel.visibility = if (showSuspended) View.VISIBLE else View.GONE
         standbyContainer.visibility = if (stage == ScreenStage.STANDBY && !showSuspended) View.VISIBLE else View.GONE
-        if (stage != ScreenStage.STANDBY || showSuspended) weatherPanel.visibility = View.GONE
+        if (stage != ScreenStage.STANDBY || showSuspended) {
+            weatherPanel.visibility = View.GONE
+            pagePanel.visibility = View.GONE
+            currentPageIndex = -1
+        }
+        updatePageIndicator()
         callContainer.visibility = if (stage == ScreenStage.CALL) View.VISIBLE else View.GONE
         setupContainer.visibility = if (stage == ScreenStage.SETUP) View.VISIBLE else View.GONE
 
@@ -1827,6 +2245,7 @@ class MainActivity : Activity() {
     }
 
     private fun renderStandby(st: EchoMuseUiState) {
+        updateSpaceVisibility(st)
         val label = when (val selected = st.chats?.selected) {
             ChatTargets.MAIN -> getString(R.string.app_name)
             null -> getString(R.string.standby_chat_load_error)
@@ -2111,6 +2530,7 @@ class MainActivity : Activity() {
         profileSwitchButton.text = getString(R.string.settings_action_switch_profile, otherSlot)
         updateLuxLabel()
         updateBootButton()
+        spaceStatusLabel?.let { updateSpaceStatusLabel(it) }
         tokenStatus.text = if (st.hasSdkToken) getString(R.string.settings_token_registered) else getString(R.string.settings_token_unregistered)
         pairStatus.text = st.bleName + " • " + if (st.isPaired) st.linkStatusText else getString(R.string.settings_pair_disconnected)
     }

@@ -106,6 +106,37 @@ internal class DeviceCommandHandler(
                     JSONObject().put("pinned", text)
                 }
             }
+            "settings.apply_space", "settings.get_space_state" -> {
+                // Space settings are authored by the paired Muse's user;
+                // only the paired owner may push or inspect them.
+                if (ownerKey == null || store()?.matchesPairing(ownerKey) != true) {
+                    throw CommandFailure("unpaired", "unpaired")
+                }
+                val ctx = appContext() ?: throw CommandFailure("unavailable", "device unavailable")
+                if (name == "settings.get_space_state") {
+                    val result = SpaceSettings.stateJson(ctx)
+                    _state.update {
+                        it.copy(
+                            spaceSettingsRevision = result.optLong("revision", -1L),
+                            spaceSettingsUpdatedAt = result.optString("updated_at", ""),
+                        )
+                    }
+                    result
+                } else {
+                    val result = try {
+                        SpaceSettings.apply(ctx, params)
+                    } catch (e: IllegalArgumentException) {
+                        throw CommandFailure("invalid_params", e.message ?: "invalid settings")
+                    }
+                    _state.update {
+                        it.copy(
+                            spaceSettingsRevision = result.optLong("revision", -1L),
+                            spaceSettingsUpdatedAt = result.optString("updated_at", ""),
+                        )
+                    }
+                    result
+                }
+            }
             else -> throw CommandFailure("unsupported", "unknown command: $name")
         }
     }

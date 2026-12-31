@@ -24,6 +24,9 @@
 > - In-app update check against this repository's GitHub Releases
 >   (SHA-256 and signing-certificate verification before install),
 >   with a stable / prerelease channel setting
+> - Space settings sync: standby layout/pages/alarm badge authored in the
+>   Echo Muse設定 Space are pushed by the paired Muse and applied in place
+>   (see [docs/space-settings-sync.md](docs/space-settings-sync.md))
 >
 > Current fork release: 0.2.3 (based on upstream 0.1.0).
 >

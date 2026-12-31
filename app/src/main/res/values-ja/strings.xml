@@ -210,4 +210,26 @@
     <string name="weather_ssids_hint">自宅Wi-FiのSSID、カンマ区切り（任意）</string>
     <string name="weather_settings_note">この端末の中だけに保存されます。自宅SSIDを設定すると、そのWi-Fiにつながっている間だけ天気が表示されます。</string>
     <string name="weather_range">最高 %1$d° / 最低 %2$d°</string>
+    <string name="settings_row_space">Space設定</string>
+    <string name="settings_space_none">未同期</string>
+    <string name="settings_space_status">rev %1$d・%2$s</string>
+    <string name="settings_action_import">取込</string>
+    <string name="dialog_space_import_title">Space設定JSONを取り込む</string>
+    <string name="dialog_space_import_hint">{\"revision\": …, \"settings\": {…}}</string>
+    <string name="dialog_space_import_note">設定Spaceの getsettings 結果、または settings オブジェクトを貼り付けてください。この端末で直接取り込むため、revision が新しくなくても適用されます。</string>
+    <string name="space_import_done">Space設定を適用しました（rev %1$d）</string>
+    <string name="space_import_failed">取り込めませんでした: %1$s</string>
+    <string name="page_schedule">予定</string>
+    <string name="page_alarm">アラーム</string>
+    <string name="page_radio">ラジオ</string>
+    <string name="page_memo">メモ</string>
+    <string name="page_delivery">配送</string>
+    <string name="page_battery">バッテリー</string>
+    <string name="page_now_playing">再生中</string>
+    <string name="page_rain_radar">雨雲レーダー</string>
+    <string name="page_placeholder">Space設定で有効になっています。\nデータ連携はまだ未実装です。</string>
+    <string name="page_alarm_body">%1$s</string>
+    <string name="page_alarm_none">アラーム時刻は未設定です。</string>
+    <string name="page_battery_body">残量 %1$d%%</string>
+    <string name="page_hint">スワイプでページ切替</string>
 </resources>
