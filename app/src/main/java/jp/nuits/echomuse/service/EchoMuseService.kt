@@ -617,6 +617,7 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
                 },
                 pinnedNotice = if (sameOwner) prev.pinnedNotice else "",
                 transcriptText = if (sameOwner) prev.transcriptText else "",
+                transcriptUserParts = if (sameOwner) prev.transcriptUserParts else emptyList(),
                 linkStatusText = if (pairing == null) {
                     s(R.string.status_unpaired, "Unpaired")
                 } else if (effectiveConnected) {
@@ -1190,12 +1191,14 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
                 it.copy(
                     callPhase = CallPhase.SPEAKING,
                     transcriptText = s(R.string.preview_transcript, "Good morning. It's sunny today with a high of 14°C. You have a design review scheduled at 10:00 AM. Are there any notes or items you'd like to prepare?"),
+                    transcriptUserParts = emptyList(),
                 )
             }
             "listening" -> _state.update {
                 it.copy(
                     callPhase = CallPhase.LISTENING,
                     transcriptText = "",
+                    transcriptUserParts = emptyList(),
                     micRms = 1100,
                 )
             }
@@ -1206,6 +1209,7 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
                         callPhase = CallPhase.IDLE,
                         hangupSeconds = 0,
                         transcriptText = "",
+                        transcriptUserParts = emptyList(),
                         setupOverrideStep = null,
                         errorSeverity = ErrorSeverity.NONE,
                         errorMessage = "",
@@ -1293,6 +1297,7 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
                     pendingWakeEnrollment = null,
                     hangupSeconds = 0,
                     transcriptText = "",
+                    transcriptUserParts = emptyList(),
                     liveVideoActive = false,
                     videoTransport = "",
                     errorSeverity = ErrorSeverity.NONE,
@@ -1530,9 +1535,11 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
                         if (!isCallGenActive(callGen)) return
                         currentCall = call
                     }
+                    val chat = if (useVideoCall) launch { callChat(ownerKey, session.vmId, destination, events).run() } else null
                     val reason = try {
                         call.run(pcmSource, createdTrack)
                     } finally {
+                        chat?.cancel()
                         admissionSent = call.admissionSent
                     }
                     CallDiagnostics.record("call", reason)
@@ -1631,6 +1638,17 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
         }
         return true
     }
+
+    /** Uses the control connection, which stays open next to the call. */
+    private fun callChat(ownerKey: String, vmId: String, threadId: String?, events: CallCoordinator) = CallChat(
+        threadId = threadId,
+        session = {
+            activeControlLink.get()
+                ?.takeIf { it.ownerKey == ownerKey && it.session.vmId == vmId && it.session.isReadyAndOpen }?.session
+        },
+        onUserLine = events::onVideoUserLine,
+        onReplyLine = events::onVideoReplyLine,
+    )
 
     private fun wakeDisplayAndBringToFront() {
         val ctx = appContext ?: return
@@ -1940,6 +1958,7 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
                     },
                     pinnedNotice = if (sameOwner) prev.pinnedNotice else "",
                     transcriptText = if (sameOwner) prev.transcriptText else "",
+                    transcriptUserParts = if (sameOwner) prev.transcriptUserParts else emptyList(),
                     errorSeverity = ErrorSeverity.NONE,
                     errorMessage = "",
                 )
@@ -2204,6 +2223,7 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
                 museName = "Muse",
                 pinnedNotice = "",
                 transcriptText = "",
+                transcriptUserParts = emptyList(),
                 setupOverrideStep = if (s.hasSdkToken) 2 else 1,
                 errorSeverity = ErrorSeverity.AUTH_REQUIRED,
                 pairingStatusText = message,

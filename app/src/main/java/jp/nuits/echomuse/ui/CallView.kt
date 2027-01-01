@@ -44,6 +44,8 @@ internal class CallView(context: Context) : FrameLayout(context) {
     private val silence = SilenceClock()
     private val followLater = Runnable { follow() }
     private var scrolledBack = false
+    private var lastCaption = ""
+    private var lastUserParts = emptyList<IntRange>()
 
     init {
         addView(orb, LayoutParams(TurnOrb.WIDTH, TurnOrb.HEIGHT))
@@ -139,10 +141,12 @@ internal class CallView(context: Context) : FrameLayout(context) {
         }
         if (hint.text.toString() != line) hint.text = context.withMic(line)
 
-        // Only voice calls deliver the words of Muse.
         val words = if (waiting || muted) "" else st.transcriptText
-        if (caption.text.toString() != words) {
-            caption.text = words
+        val userParts = if (waiting || muted) emptyList() else st.transcriptUserParts
+        if (words != lastCaption || userParts != lastUserParts) {
+            lastCaption = words
+            lastUserParts = userParts
+            caption.text = captionText(words, userParts)
             if (!scrolledBack) follow()
         }
         caption.setTextColor(if (st.callPhase == CallPhase.SPEAKING) Color.WHITE else Tone.text3)
