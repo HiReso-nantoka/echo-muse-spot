@@ -31,10 +31,59 @@ class CallCoordinatorTest {
         assertEquals(CallPhase.THINKING, state.value.callPhase)
         events.onVoice(VoiceCallEvent.AudioLevel(0, true))
         assertEquals(CallPhase.SPEAKING, state.value.callPhase)
+        events.onVoice(VoiceCallEvent.WorkingChanged(false))
         quiet(CallCoordinator.VOICE_SETTLE_MS - 1)
         assertEquals(CallPhase.SPEAKING, state.value.callPhase)
         quiet(1)
         assertEquals(CallPhase.LISTENING, state.value.callPhase)
+    }
+
+    @Test fun workingStateArrivingWhileSpeakingSwitchesToThinkingAfterSpeech() {
+        events.onVoice(VoiceCallEvent.Ready)
+        assertEquals(1, chimes)
+        events.onVoice(VoiceCallEvent.AudioLevel(0, true))
+        events.onVoice(VoiceCallEvent.WorkingChanged(true))
+        assertEquals(CallPhase.SPEAKING, state.value.callPhase)
+        quiet(CallCoordinator.VOICE_SETTLE_MS - 1)
+        assertEquals(CallPhase.SPEAKING, state.value.callPhase)
+        quiet(1)
+        assertEquals(CallPhase.THINKING, state.value.callPhase)
+        assertEquals(1, chimes)
+        events.onVoice(VoiceCallEvent.WorkingChanged(false))
+        quiet(CallCoordinator.VOICE_SETTLE_MS)
+        assertEquals(CallPhase.LISTENING, state.value.callPhase)
+        assertEquals(2, chimes)
+    }
+
+    @Test fun workThatOutlastsAReplyReturnsToThinkingWithoutPlayingTurnChime() {
+        events.onVoice(VoiceCallEvent.Ready)
+        assertEquals(1, chimes)
+        events.onVoice(VoiceCallEvent.WorkingChanged(true))
+        assertEquals(CallPhase.THINKING, state.value.callPhase)
+        events.onVoice(VoiceCallEvent.AudioLevel(0, true))
+        assertEquals(CallPhase.SPEAKING, state.value.callPhase)
+        quiet(CallCoordinator.VOICE_SETTLE_MS)
+        assertEquals(CallPhase.THINKING, state.value.callPhase)
+        assertEquals(1, chimes)
+        events.onVoice(VoiceCallEvent.AudioLevel(0, true))
+        assertEquals(CallPhase.SPEAKING, state.value.callPhase)
+        events.onVoice(VoiceCallEvent.WorkingChanged(false))
+        quiet(CallCoordinator.VOICE_SETTLE_MS)
+        assertEquals(CallPhase.LISTENING, state.value.callPhase)
+        assertEquals(2, chimes)
+    }
+
+    @Test fun interruptedReplyKeepsListeningEvenWhileWorkFlagIsSet() {
+        events.onVoice(VoiceCallEvent.Ready)
+        events.onVoice(VoiceCallEvent.WorkingChanged(true))
+        events.onVoice(VoiceCallEvent.AudioLevel(0, true))
+        events.onVoice(VoiceCallEvent.PlaybackFlushed(listOf("r")))
+        assertEquals(CallPhase.LISTENING, state.value.callPhase)
+        quiet(1_000)
+        assertEquals(CallPhase.LISTENING, state.value.callPhase)
+        events.onVoice(VoiceCallEvent.AudioLevel(0, true))
+        quiet(CallCoordinator.VOICE_SETTLE_MS)
+        assertEquals(CallPhase.THINKING, state.value.callPhase)
     }
 
     @Test fun videoCallsShowTheCaptionsOfTheChat() {
