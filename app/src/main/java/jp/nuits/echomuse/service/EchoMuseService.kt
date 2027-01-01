@@ -551,7 +551,13 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 if (!st.isPaired) continue
                 val now = SystemClock.elapsedRealtime()
                 val disconnectedMs = now - lastConnectedElapsedMs
-                if (disconnectedMs > 5 * 60_000L && now - lastWatchdogRestartMs > 5 * 60_000L &&
+                // Offline grace 90s: brief Wi-Fi/AP hiccups are not treated as
+                // a stuck link. Stage 1 log at 90s, stage 2 restart at 5min,
+                // then throttle restarts to 10min so backoff can work.
+                if (disconnectedMs > 90_000L && disconnectedMs <= 120_000L) {
+                    DiagLog.log("watchdog: disconnected ${disconnectedMs / 1000}s (grace elapsed, waiting)")
+                }
+                if (disconnectedMs > 5 * 60_000L && now - lastWatchdogRestartMs > 10 * 60_000L &&
                     isNetworkOnline()
                 ) {
                     lastWatchdogRestartMs = now
@@ -1261,7 +1267,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                     }
 
                     val dummyDesc = buildDeviceDescription(pairing.nodeId)
-                    for (attempt in 1..2) {
+                    for (attempt in 1..3) {
                         if (!isCallGenActive(callGen)) return null
                         val stopDef = CompletableDeferred<Unit>()
                         val candidate = LinkSession(
@@ -1275,7 +1281,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                         )
                         val sessJob = launch {
                             val outcome = candidate.run(stopDef)
-                            if (outcome == LinkOutcome.UNREACHABLE && attempt == 1 && isCallGenActive(callGen)) {
+                            if (outcome == LinkOutcome.UNREACHABLE && attempt < 3 && isCallGenActive(callGen)) {
                                 _state.update { s ->
                                     if (isCallGenActive(callGen) && s.callPhase != CallPhase.IDLE) {
                                         s.copy(callPhase = CallPhase.WAKING_VM)
@@ -1285,7 +1291,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                             }
                         }
                         try {
-                            candidate.waitTransportReady(20_000L)
+                            candidate.waitTransportReady(45_000L)
                             if (!isCallGenActive(callGen)) {
                                 stopDef.complete(Unit)
                                 sessJob.cancel()
@@ -1300,7 +1306,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                             stopDef.complete(Unit)
                             sessJob.join()
                             if (!isCallGenActive(callGen)) return null
-                            if (attempt == 1) {
+                            if (attempt < 3) {
                                 _state.update { s ->
                                     if (isCallGenActive(callGen) && s.callPhase != CallPhase.IDLE) {
                                         s.copy(callPhase = CallPhase.WAKING_VM)
@@ -1345,7 +1351,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                         Log.i(TAG, "Silence countdown: $seconds")
                     }
                 }
-                // Double the SDK silence timeout (7/15/30s -> 14/30/60s); see SilenceTimeoutExtender.
+                // Longer silence timeout (7/15/30s -> 20/45/90s); see SilenceTimeoutExtender.
                 val silenceExtender = SilenceTimeoutExtender(silenceTimer)
                 silenceExtender.adjust()
                 silenceExtenderJob = launch { silenceExtender.run { isCallGenActive(callGen) } }
@@ -1367,7 +1373,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                         halfDuplex = true,
                         silenceTimer = silenceTimer,
                         idleTimeoutSec = SilenceTimeoutExtender.IDLE_TIMEOUT_SEC,
-                        overallTimeoutSec = 300.0,
+                        overallTimeoutSec = SilenceTimeoutExtender.OVERALL_TIMEOUT_SEC,
                         onRemoteCleanupFailed = cleanupFailure(session),
                         onEvent = events::onVoice,
                     )
@@ -1393,7 +1399,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                             halfDuplex = true,
                             silenceTimer = silenceTimer,
                             idleTimeoutSec = SilenceTimeoutExtender.IDLE_TIMEOUT_SEC,
-                            overallTimeoutSec = 300.0,
+                            overallTimeoutSec = SilenceTimeoutExtender.OVERALL_TIMEOUT_SEC,
                             onRemoteCleanupFailed = cleanupFailure(session),
                             onEvent = events::onVideo,
                         )

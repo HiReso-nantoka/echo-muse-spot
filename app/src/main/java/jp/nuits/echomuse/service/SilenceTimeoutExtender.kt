@@ -4,7 +4,7 @@ import jp.nuits.muse.protocol.CallSilenceTimer
 import kotlinx.coroutines.delay
 
 /**
- * Extends the SDK silence timeout by [FACTOR].
+ * Maps SDK silence timeouts to longer Spot-friendly values.
  *
  * The SDK (media-rtc v0.2.0) exposes no configuration for CallSilenceTimer:
  * its private timeoutMs is 7s initially, 15s after speech or a normal reply,
@@ -45,7 +45,7 @@ internal class SilenceTimeoutExtender(private val timer: CallSilenceTimer) {
                 lastWrittenMs = current
                 return
             }
-            val extended = current * FACTOR
+            val extended = EXTENDED_TIMEOUTS_MS[current] ?: return
             field.setLong(timer, extended)
             lastWrittenMs = extended
         }
@@ -63,12 +63,11 @@ internal class SilenceTimeoutExtender(private val timer: CallSilenceTimer) {
         timeoutField?.let { field -> runCatching { synchronized(timer) { field.getLong(timer) } }.getOrNull() }
 
     companion object {
-        const val FACTOR = 2L
-
-        // Fallback idle timeout passed to the SDK call constructors. The current
-        // SDK only uses it when no silence timer is supplied; 90s is twice its
-        // 45s default and stays above the scaled 60s question-reply timeout.
-        const val IDLE_TIMEOUT_SEC = 90.0
+        // 7s initial -> 20s, 15s speech/reply -> 45s, 30s question -> 90s.
+        // Slow device/network and thinking time should not end the call.
+        private val EXTENDED_TIMEOUTS_MS = mapOf(7_000L to 20_000L, 15_000L to 45_000L, 30_000L to 90_000L)
+        const val IDLE_TIMEOUT_SEC = 120.0
+        const val OVERALL_TIMEOUT_SEC = 600.0
 
         private const val POLL_INTERVAL_MS = 100L
         private val SDK_DEFAULT_TIMEOUTS_MS = setOf(7_000L, 15_000L, 30_000L)
