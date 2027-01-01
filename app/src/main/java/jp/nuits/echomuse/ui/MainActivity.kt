@@ -114,6 +114,10 @@ class PerimeterFrameView(context: android.content.Context) : View(context) {
         NOTIFY_CARD,
         NOTIFY_IMPORTANT,
         NOTIFY_INFO,
+        // Dim static badge after the blink window (docs/led-notification.md).
+        NOTIFY_CARD_DIM,
+        NOTIFY_IMPORTANT_DIM,
+        NOTIFY_INFO_DIM,
     }
 
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -170,6 +174,9 @@ class PerimeterFrameView(context: android.content.Context) : View(context) {
             SignalMode.NOTIFY_CARD -> 0xFFF59E0B.toInt()
             SignalMode.NOTIFY_IMPORTANT -> 0xFFEF4444.toInt()
             SignalMode.NOTIFY_INFO -> 0xFF38BDF8.toInt()
+            SignalMode.NOTIFY_CARD_DIM -> 0xFFF59E0B.toInt()
+            SignalMode.NOTIFY_IMPORTANT_DIM -> 0xFFEF4444.toInt()
+            SignalMode.NOTIFY_INFO_DIM -> 0xFF38BDF8.toInt()
         }
 
         val pulse = when (mode) {
@@ -180,16 +187,35 @@ class PerimeterFrameView(context: android.content.Context) : View(context) {
             SignalMode.MUTED -> 0.55f
             // Approval card: double-blink every 2 s (on-off-on, then pause).
             SignalMode.NOTIFY_CARD -> {
+                // Double-blink with soft edges (screen ring can fade;
+                // the physical GPIO LED is binary, docs/led-notification.md).
                 val c = t % 2.0
-                if (c < 0.22 || (c in 0.44..0.66)) 1f else 0.08f
+                fun bump(center: Double): Float {
+                    val d = kotlin.math.abs(c - center)
+                    return when {
+                        d < 0.11 -> 1f
+                        d < 0.24 -> (1.0 - (d - 0.11) / 0.13 * 0.92).toFloat()
+                        else -> 0.08f
+                    }
+                }
+                maxOf(bump(0.11), bump(0.55))
             }
-            // Important: slow 1.6 s blink.
-            SignalMode.NOTIFY_IMPORTANT -> if ((t % 1.6) < 0.8) 1f else 0.08f
+            // Important: slow 1.6 s blink, sine-faded.
+            SignalMode.NOTIFY_IMPORTANT ->
+                (0.08 + 0.92 * (0.5 + 0.5 * sin(t * 2 * PI / 1.6 - PI / 2))).toFloat()
             SignalMode.NOTIFY_INFO ->
                 (0.35 + 0.65 * (0.5 + 0.5 * sin(t * 2 * PI / 2.4))).toFloat()
+            // Dim static badge: steady, faint, no animation loop.
+            SignalMode.NOTIFY_CARD_DIM,
+            SignalMode.NOTIFY_IMPORTANT_DIM,
+            SignalMode.NOTIFY_INFO_DIM -> 0.18f
             else -> 0.95f
         }
-        val alpha = (255 * pulse * dimFactor).toInt().coerceIn(40, 255)
+        val nightScale = if (dimFactor < 1f &&
+            (mode == SignalMode.NOTIFY_CARD_DIM || mode == SignalMode.NOTIFY_IMPORTANT_DIM ||
+                mode == SignalMode.NOTIFY_INFO_DIM)
+        ) 0.6f else 1f
+        val alpha = (255 * pulse * dimFactor * nightScale).toInt().coerceIn(8, 255)
         strokePaint.strokeWidth = strokeWidthPx
         strokePaint.color = (baseColor and 0x00FFFFFF) or (alpha shl 24)
         if (countdownEnd != 0L && mode == SignalMode.LISTENING) {
@@ -2612,6 +2638,12 @@ class MainActivity : Activity() {
                     PerimeterFrameView.SignalMode.NOTIFY_IMPORTANT
                 jp.nuits.echomuse.service.LedPattern.INFO_PULSE ->
                     PerimeterFrameView.SignalMode.NOTIFY_INFO
+                jp.nuits.echomuse.service.LedPattern.CARD_DIM_STATIC ->
+                    PerimeterFrameView.SignalMode.NOTIFY_CARD_DIM
+                jp.nuits.echomuse.service.LedPattern.IMPORTANT_DIM_STATIC ->
+                    PerimeterFrameView.SignalMode.NOTIFY_IMPORTANT_DIM
+                jp.nuits.echomuse.service.LedPattern.INFO_DIM_STATIC ->
+                    PerimeterFrameView.SignalMode.NOTIFY_INFO_DIM
                 jp.nuits.echomuse.service.LedPattern.OFF ->
                     PerimeterFrameView.SignalMode.OFF
             }

@@ -61,11 +61,13 @@ class DeviceControlsTest {
         assertEquals(
             setOf(
                 "chat.create", "chat.list", "chat.switch", "chat.current",
+                "chat.register_existing",
                 "sound.play",
                 "echomuse.health",
                 "display.card",
                 "status.set_work",
                 "status.set_notify",
+                "status.get_notify",
                 "audio.set_volume",
                 "audio.set_alarm_volume",
                 "display.set_brightness",

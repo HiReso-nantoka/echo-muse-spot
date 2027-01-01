@@ -38,6 +38,8 @@ data class NotifyStatus(
      * usable; the notification reappears afterwards if its TTL remains.
      */
     val snoozedUntilWallMs: Long = 0L,
+    /** Push time; drives the short blink window (see [LedPatternPolicy]). */
+    val startedAtWallMs: Long = 0L,
 ) {
     fun isActive(nowWallMs: Long): Boolean = expiresAtWallMs > nowWallMs
     fun isPhysicalLedWindowOpen(nowWallMs: Long): Boolean =
@@ -153,6 +155,7 @@ internal object NotifyStatusPolicy {
             // The physical window never outlives the notification itself.
             physicalLedExpiresAtWallMs = if (physicalSeconds == 0) 0L else
                 nowWallMs + minOf(physicalSeconds, ttl) * 1000L,
+            startedAtWallMs = nowWallMs,
         )
     }
     /**
@@ -202,6 +205,10 @@ enum class LedPattern {
     IMPORTANT_SLOW_BLINK,
     /** Plain notice: gentle cyan pulse. */
     INFO_PULSE,
+    /** After the blink window: dim steady badge ring (card/important/info). */
+    CARD_DIM_STATIC,
+    IMPORTANT_DIM_STATIC,
+    INFO_DIM_STATIC,
 }
 
 /**
@@ -221,13 +228,37 @@ internal object LedPatternPolicy {
      * Among standby attention states, mute keeps its stock meaning and
      * wins over notifications; then card > important > info.
      */
+    /**
+     * Blink only briefly so a 30-minute approval-card TTL does not keep
+     * the device lit for 30 minutes (user direction 2027-01-01):
+     * full blink for the first [BLINK_WINDOW_MS], then a dim static
+     * badge ring, with a short [REBLINK_MS] blink every
+     * [REBLINK_PERIOD_MS] as a reminder. Tap-to-snooze (10 min) and
+     * clear/TTL expiry work as before. Legacy statuses without a start
+     * time keep blinking (no age known).
+     */
+    const val BLINK_WINDOW_MS = 120_000L
+    const val REBLINK_PERIOD_MS = 300_000L
+    const val REBLINK_MS = 10_000L
+
+    fun isBlinkPhase(notify: NotifyStatus, nowWallMs: Long): Boolean {
+        if (notify.startedAtWallMs <= 0L) return true
+        val age = nowWallMs - notify.startedAtWallMs
+        if (age < BLINK_WINDOW_MS) return true
+        return age % REBLINK_PERIOD_MS < REBLINK_MS
+    }
+
     fun patternFor(micMuted: Boolean, notify: NotifyStatus?, nowWallMs: Long): LedPattern {
         if (micMuted) return LedPattern.MUTE_STEADY
         val active = notify?.takeIf { it.isShowing(nowWallMs) } ?: return LedPattern.OFF
+        val blink = isBlinkPhase(active, nowWallMs)
         return when (active.level) {
-            NotifyLevel.CARD -> LedPattern.CARD_DOUBLE_BLINK
-            NotifyLevel.IMPORTANT -> LedPattern.IMPORTANT_SLOW_BLINK
-            NotifyLevel.INFO -> LedPattern.INFO_PULSE
+            NotifyLevel.CARD ->
+                if (blink) LedPattern.CARD_DOUBLE_BLINK else LedPattern.CARD_DIM_STATIC
+            NotifyLevel.IMPORTANT ->
+                if (blink) LedPattern.IMPORTANT_SLOW_BLINK else LedPattern.IMPORTANT_DIM_STATIC
+            NotifyLevel.INFO ->
+                if (blink) LedPattern.INFO_PULSE else LedPattern.INFO_DIM_STATIC
         }
     }
 }
@@ -251,8 +282,9 @@ enum class PhysicalLedPause {
 }
 
 /**
- * One rendering decision for both backends. [screenPattern] keeps
- * blinking for the whole notification TTL even when the physical LED
+ * One rendering decision for both backends. [screenPattern] blinks
+ * only in the short blink/reblink windows, then sits as a dim static
+ * badge for the rest of the TTL, even when the physical LED
  * is paused; [physicalPattern] is what a hardware backend may drive.
  * [micMayBeGated] is true only while the physical LED is actually
  * blinking, i.e. the only interval in which the mute line may cut
@@ -274,7 +306,7 @@ data class LedRenderDecision(
  * - Physical window: default [DEFAULT_PHYSICAL_LED_SECONDS], hard cap
  *   [MAX_PHYSICAL_LED_SECONDS], also bounded by the notification TTL.
  *   When it closes, the mic/LED auto-restore and only the screen
- *   ring continues.
+ *   ring continues (dim static after its blink window).
  * - Suppressed (physical only) during a voice call and while the
  *   wake-word detector is actively listening; the screen ring and
  *   card keep showing, and blinking does not resume after the call

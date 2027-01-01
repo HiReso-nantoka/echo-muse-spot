@@ -173,6 +173,10 @@ internal class DeviceCommandHandler(
                     .put("physical_led_active", decision.micMayBeGated)
                     .put("physical_led_pause", decision.physicalPause.name.lowercase())
                     .put("snoozed_until_wall_ms", active?.snoozedUntilWallMs ?: 0L)
+                    // Unresolved card: blink phase first 2 min, then dim
+                    // badge + brief reblink; resolved = clear = off at once.
+                    .put("blink_phase", active != null &&
+                        jp.nuits.echomuse.service.LedPatternPolicy.isBlinkPhase(active, now))
                     .put("last_result", if (result == null) JSONObject.NULL else JSONObject()
                         .put("card_id", result.cardId)
                         .put("action_id", result.actionId)

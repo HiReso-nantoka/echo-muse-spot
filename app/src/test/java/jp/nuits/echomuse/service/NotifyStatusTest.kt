@@ -162,4 +162,31 @@ class NotifyStatusTest {
         assertEquals(PhysicalLedPause.WINDOW_CLOSED, after.physicalPause)
         assertEquals(true, snoozed.isShowing(600_000L))
     }
+
+    @Test
+    fun blinkWindowThenDimStaticWithBriefReblink() {
+        // 30-min card TTL must not blink for 30 minutes.
+        val card = NotifyStatusPolicy.fromParams(
+            JSONObject().put("level", "card").put("ttl_seconds", 1800), 1_000_000L)!!
+        assertEquals(1_000_000L, card.startedAtWallMs)
+        fun at(ageMs: Long) = LedPatternPolicy.patternFor(false, card, 1_000_000L + ageMs)
+        assertEquals(LedPattern.CARD_DOUBLE_BLINK, at(0L))
+        assertEquals(LedPattern.CARD_DOUBLE_BLINK, at(119_000L))
+        // After 2 min: dim static badge, except 10 s reblink each 5 min.
+        assertEquals(LedPattern.CARD_DIM_STATIC, at(125_000L))
+        assertEquals(LedPattern.CARD_DIM_STATIC, at(180_000L))
+        // 10:00 exactly is a reblink start; 30 s later it is dim again.
+        assertEquals(LedPattern.CARD_DOUBLE_BLINK, at(10 * 60_000L + 5_000L))
+        assertEquals(LedPattern.CARD_DIM_STATIC, at(10 * 60_000L + 30_000L))
+        assertEquals(LedPattern.CARD_DOUBLE_BLINK, at(300_000L + 5_000L))
+        assertEquals(LedPattern.CARD_DIM_STATIC, at(29 * 60_000L))
+        // Snooze still hides everything; after snooze it returns dim, not blinking.
+        val snoozed = card.snoozed(1_000_000L + 180_000L)
+        assertEquals(
+            LedPattern.OFF,
+            LedPatternPolicy.patternFor(false, snoozed, 1_000_000L + 240_000L))
+        assertEquals(
+            LedPattern.CARD_DIM_STATIC,
+            LedPatternPolicy.patternFor(false, snoozed, 1_000_000L + 180_000L + 600_000L))
+    }
 }
