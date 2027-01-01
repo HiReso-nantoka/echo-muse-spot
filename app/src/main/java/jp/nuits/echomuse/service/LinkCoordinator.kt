@@ -54,6 +54,8 @@ internal class LinkCoordinator(
     private val isCallActive: () -> Boolean,
     private val isNetworkOnline: () -> Boolean,
     private val buildDeviceDescription: (String) -> DeviceDescription,
+    private val storeForOwner: (String) -> GadgetStateStore? = { store() },
+    private val connectedOwners: () -> Set<String> = { emptySet() },
 ) {
     class CachedVmTarget(
         val ownerKey: String,
@@ -75,15 +77,27 @@ internal class LinkCoordinator(
         val createdAtElapsedMs: Long,
     )
 
-    val owner get() = synchronized(prewarmLock) { prewarmedVoiceLink?.target?.ownerKey }
+    val owner get() = synchronized(prewarmLock) { prewarmedVoiceLinks.keys.firstOrNull() }
     private val prewarmLock = Any()
-    @Volatile
-    var cachedVmTarget: CachedVmTarget? = null
-    private var prewarmedVoiceLink: PrewarmedVoiceLink? = null
-    private var prewarmLauncherJob: Job? = null
+    // Spot fork: both account profiles stay connected. VM targets and
+    // prewarmed voice transports are therefore keyed by pairing owner;
+    // switching profiles must not evict the other Muse's warm link.
+    private val cachedVmTargets = mutableMapOf<String, CachedVmTarget>()
+    private val prewarmedVoiceLinks = mutableMapOf<String, PrewarmedVoiceLink>()
+    private val prewarmLauncherJobs = mutableMapOf<String, Job>()
+
+    /** Compatibility view used by older call sites/tests. */
+    var cachedVmTarget: CachedVmTarget?
+        get() = synchronized(prewarmLock) { cachedVmTargets.values.maxByOrNull { it.cachedAtElapsedMs } }
+        set(value) {
+            synchronized(prewarmLock) {
+                if (value == null) cachedVmTargets.clear() else cachedVmTargets[value.ownerKey] = value
+            }
+        }
 
     fun cachedTarget(owner: String, connectedVm: String? = null): CachedVmTarget? =
-        cachedVmTarget?.takeIf { it.usableBy(owner, connectedVm, SystemClock.elapsedRealtime()) }
+        synchronized(prewarmLock) { cachedVmTargets[owner] }
+            ?.takeIf { it.usableBy(owner, connectedVm, SystemClock.elapsedRealtime()) }
 
     fun cacheVmTarget(
         ownerKey: String,
@@ -92,7 +106,11 @@ internal class LinkCoordinator(
         noiseHost: String,
     ): CachedVmTarget = CachedVmTarget(
         ownerKey, vmId, vmAuthToken, noiseHost, SystemClock.elapsedRealtime(),
-    ).also { cachedVmTarget = it }
+    ).also { synchronized(prewarmLock) { cachedVmTargets[ownerKey] = it } }
+
+    fun clearCachedTarget(ownerKey: String) {
+        synchronized(prewarmLock) { cachedVmTargets.remove(ownerKey) }
+    }
 
     fun callSession(target: CachedVmTarget, nodeId: String, st: GadgetStateStore) = LinkSession(
         noiseHost = target.noiseHost,
@@ -104,27 +122,26 @@ internal class LinkCoordinator(
         ownerGuard = { st.loadPairing()?.pairingId == target.ownerKey },
     )
 
-    fun clearPrewarmedVoiceLink(clearVmCache: Boolean) {
+    fun clearPrewarmedVoiceLink(clearVmCache: Boolean, ownerKey: String? = null) {
         synchronized(prewarmLock) {
-            prewarmLauncherJob?.cancel()
-            prewarmLauncherJob = null
-            prewarmedVoiceLink?.let { link ->
-                link.stopSignal.complete(Unit)
-                link.job.cancel()
-            }
-            prewarmedVoiceLink = null
-            if (clearVmCache) {
-                cachedVmTarget = null
+            val owners = if (ownerKey == null) {
+                (prewarmLauncherJobs.keys + prewarmedVoiceLinks.keys + cachedVmTargets.keys).toSet()
+            } else setOf(ownerKey)
+            for (owner in owners) {
+                prewarmLauncherJobs.remove(owner)?.cancel()
+                prewarmedVoiceLinks.remove(owner)?.let { link ->
+                    link.stopSignal.complete(Unit)
+                    link.job.cancel()
+                }
+                if (clearVmCache) cachedVmTargets.remove(owner)
             }
         }
     }
 
     fun takePrewarmedVoiceLink(ownerKey: String, connectedVm: String?): PrewarmedVoiceLink? {
         synchronized(prewarmLock) {
-            prewarmLauncherJob?.cancel()
-            prewarmLauncherJob = null
-            val existing = prewarmedVoiceLink ?: return null
-            prewarmedVoiceLink = null
+            prewarmLauncherJobs.remove(ownerKey)?.cancel()
+            val existing = prewarmedVoiceLinks.remove(ownerKey) ?: return null
             val now = SystemClock.elapsedRealtime()
             if (existing.target.usableBy(ownerKey, connectedVm, now) &&
                 now - existing.createdAtElapsedMs < TARGET_MAX_AGE_MS &&
@@ -138,14 +155,22 @@ internal class LinkCoordinator(
         }
     }
 
-    fun ensurePrewarmedVoiceLink(delayMs: Long = 0L) {
-        val st = store() ?: return
-        val pairing = st.loadPairing() ?: return
-        val target = cachedTarget(pairing.pairingId) ?: return
+    fun ensurePrewarmedVoiceLink(delayMs: Long = 0L, ownerKey: String? = null) {
+        val owners = if (ownerKey != null) listOf(ownerKey) else {
+            val activeOwner = store()?.loadPairing()?.pairingId
+            (connectedOwners() + listOfNotNull(activeOwner)).distinct()
+        }
+        for (owner in owners) ensurePrewarmedVoiceLinkFor(owner, delayMs)
+    }
+
+    private fun ensurePrewarmedVoiceLinkFor(ownerKey: String, delayMs: Long) {
+        val st = storeForOwner(ownerKey) ?: return
+        val pairing = st.loadPairing()?.takeIf { it.pairingId == ownerKey } ?: return
+        val target = cachedTarget(ownerKey) ?: return
         if (isCallActive() || !isNetworkOnline()) return
 
         synchronized(prewarmLock) {
-            val existing = prewarmedVoiceLink
+            val existing = prewarmedVoiceLinks[ownerKey]
             if (existing != null &&
                 existing.target.usableBy(target.ownerKey, target.vmId, SystemClock.elapsedRealtime()) &&
                 existing.job.isActive &&
@@ -153,12 +178,11 @@ internal class LinkCoordinator(
             ) {
                 return
             }
-            prewarmLauncherJob?.cancel()
-            prewarmLauncherJob = scope.launch {
+            prewarmLauncherJobs.remove(ownerKey)?.cancel()
+            prewarmLauncherJobs[ownerKey] = scope.launch {
                 if (delayMs > 0L) delay(delayMs)
                 if (isCallActive() || !isNetworkOnline()) return@launch
-                val curPairing = st.loadPairing() ?: return@launch
-                val ownerKey = curPairing.pairingId
+                val curPairing = st.loadPairing()?.takeIf { it.pairingId == ownerKey } ?: return@launch
                 val curTarget = cachedTarget(ownerKey) ?: return@launch
 
                 val stopDef = CompletableDeferred<Unit>()
@@ -169,16 +193,16 @@ internal class LinkCoordinator(
                     val outcome = candidate.run(stopDef)
                     var shouldRewarm = false
                     synchronized(prewarmLock) {
-                        if (prewarmedVoiceLink === holder) {
-                            prewarmedVoiceLink = null
+                        if (prewarmedVoiceLinks[ownerKey] === holder) {
+                            prewarmedVoiceLinks.remove(ownerKey)
                             shouldRewarm = outcome == LinkOutcome.CLOSED &&
-                                connected() &&
+                                (connected() || ownerKey in connectedOwners()) &&
                                 !isCallActive() &&
                                 (SystemClock.elapsedRealtime() - startedAt) >= 15_000L
                         }
                     }
                     if (shouldRewarm) {
-                        ensurePrewarmedVoiceLink(delayMs = 5_000L)
+                        ensurePrewarmedVoiceLink(delayMs = 5_000L, ownerKey = ownerKey)
                     }
                 }
                 holder = PrewarmedVoiceLink(
@@ -189,11 +213,11 @@ internal class LinkCoordinator(
                     createdAtElapsedMs = startedAt,
                 )
                 synchronized(prewarmLock) {
-                    prewarmedVoiceLink?.let { prev ->
+                    prewarmedVoiceLinks.remove(ownerKey)?.let { prev ->
                         prev.stopSignal.complete(Unit)
                         prev.job.cancel()
                     }
-                    prewarmedVoiceLink = holder
+                    prewarmedVoiceLinks[ownerKey] = holder
                 }
                 runJob.start()
                 try {
@@ -201,9 +225,8 @@ internal class LinkCoordinator(
                     Log.i("EchoMuse", "Voice Noise session prewarmed in ${SystemClock.elapsedRealtime() - startedAt}ms (vm=${curTarget.vmId})")
                 } catch (e: Exception) {
                     synchronized(prewarmLock) {
-                        // A call may have taken ownership while this launcher was being cancelled.
-                        if (prewarmedVoiceLink === holder) {
-                            prewarmedVoiceLink = null
+                        if (prewarmedVoiceLinks[ownerKey] === holder) {
+                            prewarmedVoiceLinks.remove(ownerKey)
                             stopDef.complete(Unit)
                             runJob.cancel()
                         }

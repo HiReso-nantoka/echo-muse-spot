@@ -19,7 +19,15 @@ internal class DeviceCommandHandler(
     private val closeSoundPlayer: () -> Unit,
     private val wakeCommands: WakeCommandController,
     private val activeProfile: () -> String = { "A" },
+    private val storeForOwner: (String) -> GadgetStateStore? = { store() },
+    private val slotForOwner: (String) -> String? = { null },
+    private val snapshotForOwner: (String) -> ProfileDisplaySnapshot? = { null },
+    private val updateSnapshot: (String, (ProfileDisplaySnapshot) -> ProfileDisplaySnapshot) -> Unit = { _, _ -> },
 ) {
+    private fun isActiveOwner(owner: String?): Boolean =
+        owner != null && store()?.matchesPairing(owner) == true
+    private fun ownerStore(owner: String?): GadgetStateStore? =
+        owner?.let(storeForOwner) ?: store()
     private fun GadgetStateStore.matchesPairing(owner: String) = loadPairing()?.pairingId == owner
 
     internal fun executeDeviceCommand(
@@ -90,25 +98,31 @@ internal class DeviceCommandHandler(
                     .put("wake_word_enabled", s.wakeWordEnabled)
                     .put("wake_listening_active", s.wakeListeningActive)
                     .put("hardware_mic_muted", s.hardwareMicMuted)
+                    .put("active_profile", activeProfile())
+                    .put("caller_profile", ownerKey?.let(slotForOwner) ?: JSONObject.NULL)
+                    .put("caller_is_active_profile", isActiveOwner(ownerKey))
             }
             name == "display.card" -> {
-                val st = store()
+                val st = ownerStore(ownerKey)
                 if (ownerKey != null && st != null && !st.matchesPairing(ownerKey)) {
                     throw CommandFailure("unpaired", "unpaired")
                 }
                 val text = sanitizeDisplayText(params.optString("text", "")).trim().take(200)
                 onBeforeStateUpdateForTest?.invoke()
                 var accepted = true
+                if (ownerKey != null) {
+                    updateSnapshot(ownerKey) { it.copy(ownerKey = ownerKey, pinnedNotice = text) }
+                }
                 _state.update { prev ->
                     val ownerValid = ownerKey == null ||
                         ((st == null || st.matchesPairing(ownerKey)) &&
                             (prev.pairedOwnerKey == ownerKey || (st == null && prev.pairedOwnerKey.isEmpty())))
-                    if (!ownerValid) {
+                    if (!ownerValid && isActiveOwner(ownerKey)) {
                         accepted = false
                         prev
-                    } else {
+                    } else if (prev.pairedOwnerKey == ownerKey || ownerKey == null) {
                         prev.copy(pinnedNotice = text)
-                    }
+                    } else prev
                 }
                 if (!accepted) {
                     throw CommandFailure("unpaired", "unpaired")
@@ -117,7 +131,7 @@ internal class DeviceCommandHandler(
                 }
             }
             name == "status.set_work" -> {
-                if (ownerKey == null || store()?.matchesPairing(ownerKey) != true) {
+                if (ownerKey == null || ownerStore(ownerKey)?.matchesPairing(ownerKey) != true) {
                     throw CommandFailure("unpaired", "unpaired")
                 }
                 val status = try {
@@ -125,15 +139,18 @@ internal class DeviceCommandHandler(
                 } catch (e: IllegalArgumentException) {
                     throw CommandFailure("invalid_params", e.message ?: "invalid work status")
                 }
-                _state.update { it.copy(workStatus = status) }
-                appContext()?.let { WorkStatusStore.save(it, activeProfile(), ownerKey, status) }
+                updateSnapshot(ownerKey) { it.copy(ownerKey = ownerKey, workStatus = status) }
+                if (isActiveOwner(ownerKey)) _state.update { it.copy(workStatus = status) }
+                appContext()?.let {
+                    WorkStatusStore.save(it, slotForOwner(ownerKey) ?: activeProfile(), ownerKey, status)
+                }
                 JSONObject()
                     .put("working", status != null)
                     .put("text", status?.text ?: "")
                     .put("expires_at_wall_ms", status?.expiresAtWallMs ?: 0L)
             }
             name == "status.set_notify" -> {
-                if (ownerKey == null || store()?.matchesPairing(ownerKey) != true) {
+                if (ownerKey == null || ownerStore(ownerKey)?.matchesPairing(ownerKey) != true) {
                     throw CommandFailure("unpaired", "unpaired")
                 }
                 val status = try {
@@ -141,7 +158,8 @@ internal class DeviceCommandHandler(
                 } catch (e: IllegalArgumentException) {
                     throw CommandFailure("invalid_params", e.message ?: "invalid notify status")
                 }
-                _state.update { it.copy(notifyStatus = status) }
+                updateSnapshot(ownerKey) { it.copy(ownerKey = ownerKey, notifyStatus = status) }
+                if (isActiveOwner(ownerKey)) _state.update { it.copy(notifyStatus = status) }
                 val decision = PhysicalLedPolicy.decide(
                     micMuted = _state.value.softwareMicMuted || _state.value.hardwareMicMuted,
                     notify = status,
@@ -159,12 +177,14 @@ internal class DeviceCommandHandler(
                     .put("physical_led_pause", decision.physicalPause.name.lowercase())
             }
             name == "status.get_notify" -> {
-                if (ownerKey == null || store()?.matchesPairing(ownerKey) != true) {
+                if (ownerKey == null || ownerStore(ownerKey)?.matchesPairing(ownerKey) != true) {
                     throw CommandFailure("unpaired", "unpaired")
                 }
                 val now = System.currentTimeMillis()
-                val active = _state.value.notifyStatus?.takeIf { it.isActive(now) }
-                val result = _state.value.notifyResult
+                val snap = snapshotForOwner(ownerKey)
+                val active = (if (isActiveOwner(ownerKey)) _state.value.notifyStatus else snap?.notifyStatus)
+                    ?.takeIf { it.isActive(now) }
+                val result = if (isActiveOwner(ownerKey)) _state.value.notifyResult else snap?.notifyResult
                 val decision = PhysicalLedPolicy.decide(
                     micMuted = _state.value.softwareMicMuted || _state.value.hardwareMicMuted,
                     notify = active,
@@ -195,7 +215,7 @@ internal class DeviceCommandHandler(
                 // Metadata only. Opening the camera requires an explicit
                 // on-device Settings tap (docs/camera-check.md); a remote
                 // caller can never start capture.
-                if (ownerKey == null || store()?.matchesPairing(ownerKey) != true) {
+                if (ownerKey == null || ownerStore(ownerKey)?.matchesPairing(ownerKey) != true) {
                     throw CommandFailure("unpaired", "unpaired")
                 }
                 val ctx = appContext() ?: throw CommandFailure("unavailable", "device unavailable")
@@ -210,7 +230,7 @@ internal class DeviceCommandHandler(
             name == "settings.apply_space" || name == "settings.get_space_state" -> {
                 // Space settings are authored by the paired Muse's user;
                 // only the paired owner may push or inspect them.
-                if (ownerKey == null || store()?.matchesPairing(ownerKey) != true) {
+                if (ownerKey == null || ownerStore(ownerKey)?.matchesPairing(ownerKey) != true) {
                     throw CommandFailure("unpaired", "unpaired")
                 }
                 val ctx = appContext() ?: throw CommandFailure("unavailable", "device unavailable")

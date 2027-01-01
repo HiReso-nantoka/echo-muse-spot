@@ -18,22 +18,25 @@ import java.io.File
 internal class ChatController(
     private val _state: MutableStateFlow<EchoMuseUiState>,
     private val matchesOwner: (String) -> Boolean,
-    private val activeSession: () -> LinkSession?,
-    private val storeDir: () -> File?,
+    private val activeSession: (String) -> LinkSession?,
+    private val storeDir: (String) -> File?,
     private val mainChatNames: () -> Set<String>,
     private val s: (Int, String) -> String,
+    private val chatsForOwner: (String) -> ChatTargets? = { null },
+    private val onChatsChanged: (String, ChatTargets) -> Unit = { _, _ -> },
 ) {
     private val chatEdit = Mutex()
 
     fun chatsFor(owner: String, session: LinkSession?): ChatTargets {
         val state = _state.value
-        if (owner.isEmpty() || state.pairedOwnerKey != owner || !matchesOwner(owner)) {
+        if (owner.isEmpty() || !matchesOwner(owner)) {
             throw CommandFailure("unpaired", s(R.string.chat_error_unpaired, "Pairing has changed."))
         }
-        if (session != null && (activeSession() !== session || !session.isReadyAndOpen)) {
+        if (session != null && (activeSession(owner) !== session || !session.isReadyAndOpen)) {
             throw CommandFailure("disconnected", s(R.string.chat_error_disconnected, "Connect to Muse and try again."))
         }
-        return state.chats ?: throw CommandFailure("invalid_chats", s(R.string.chat_error_invalid_chats, "Could not load chat destination settings."))
+        val chats = if (state.pairedOwnerKey == owner) state.chats else chatsForOwner(owner)
+        return chats ?: throw CommandFailure("invalid_chats", s(R.string.chat_error_invalid_chats, "Could not load chat destination settings."))
     }
 
     private inline fun localizedChatErrors(block: () -> ChatTargets): ChatTargets = try {
@@ -59,7 +62,7 @@ internal class ChatController(
         if (!chatEdit.tryLock()) throw CommandFailure("busy", s(R.string.chat_error_busy, "A chat destination change is already in progress."))
         try {
             val current = chatsFor(owner, session)
-            val dir = storeDir() ?: throw CommandFailure("unpaired", s(R.string.chat_error_unpaired, "Pairing has changed."))
+            val dir = storeDir(owner) ?: throw CommandFailure("unpaired", s(R.string.chat_error_unpaired, "Pairing has changed."))
             val next = if (action == ChatAction.SELECT) {
                 localizedChatErrors { current.select(name, mainChatNames()) }
             } else if (action == ChatAction.REGISTER || action == ChatAction.REGISTER_AND_SELECT) {
@@ -100,6 +103,7 @@ internal class ChatController(
                 } catch (_: IOException) {
                     throw CommandFailure("storage_error", s(R.string.chat_error_storage, "Could not save the chat destination on this device."))
                 }
+                onChatsChanged(owner, next)
                 _state.update { if (it.pairedOwnerKey == owner) it.copy(chats = next) else it }
             }
             next

@@ -173,6 +173,70 @@ object EchoMuseRuntime {
         val seq: Long,
     )
 
+    /**
+     * One account profile's always-on control link. Both A and B run a
+     * link loop; [activeProfileSlot] only selects whose snapshot is shown
+     * and whose commands may drive the display/speaker. Switching is a
+     * display swap, not a disconnect/reconnect.
+     */
+    private class ProfileRuntime(val slot: String, val dir: File, val store: GadgetStateStore) {
+        @Volatile var linkJob: Job? = null
+        @Volatile var stopDeferred: CompletableDeferred<Unit>? = null
+        val controlLink = AtomicReference<OwnedControlSession?>(null)
+        @Volatile var ownerKey: String = ""
+        @Volatile var avatarSyncJob: Job? = null
+        @Volatile var snapshot: ProfileDisplaySnapshot = ProfileDisplaySnapshot()
+        val commandSlots = CommandSlots()
+    }
+
+    private val profileRuntimes = mutableMapOf<String, ProfileRuntime>()
+
+    @Synchronized
+    private fun profileRuntime(ctx: Context, slot: String): ProfileRuntime =
+        profileRuntimes.getOrPut(slot) {
+            val dir = profileDir(ctx, slot)
+            ProfileRuntime(slot, dir, GadgetStateStore(dir))
+        }
+
+    private fun profileRuntimeOrNull(slot: String): ProfileRuntime? =
+        synchronized(this) { profileRuntimes[slot] }
+
+    private fun runtimeForOwner(ownerKey: String): ProfileRuntime? {
+        val ctx = appContext ?: return null
+        return listOf("A", "B").map { profileRuntime(ctx, it) }
+            .firstOrNull { it.store.loadPairing()?.pairingId == ownerKey }
+    }
+
+    private fun slotForOwner(ownerKey: String): String? = runtimeForOwner(ownerKey)?.slot
+
+    private fun isActiveOwner(ownerKey: String): Boolean =
+        store?.matchesPairing(ownerKey) == true
+
+    private fun connectedOwnerKeys(): Set<String> =
+        synchronized(this) { profileRuntimes.values.toList() }
+            .mapNotNull { rt ->
+                rt.controlLink.get()?.takeIf { it.session.isReadyAndOpen }?.ownerKey
+            }.toSet()
+
+    private fun captureDisplaySnapshot(slot: String) {
+        val rt = profileRuntimeOrNull(slot) ?: return
+        val st = _state.value
+        if (st.activeProfile != slot) return
+        rt.snapshot = ProfileDisplaySnapshot(
+            ownerKey = st.pairedOwnerKey,
+            museName = st.museName,
+            pairedUsername = st.pairedUsername,
+            chats = st.chats,
+            avatarAssets = st.avatarAssets,
+            pinnedNotice = st.pinnedNotice,
+            workStatus = st.workStatus,
+            notifyStatus = st.notifyStatus,
+            notifyResult = st.notifyResult,
+            suspendedVmId = st.suspendedVmId,
+        )
+        rt.ownerKey = st.pairedOwnerKey
+    }
+
     private fun GadgetStateStore.matchesPairing(pairingId: String): Boolean =
         loadPairing()?.pairingId == pairingId
 
@@ -209,6 +273,24 @@ object EchoMuseRuntime {
                     _state.update { if (isCallActive && !it.soundEffectActive) it.copy(soundEffectActive = true) else it }
                 }
             }
+    }
+
+    /** Speaker belongs to the shown profile; hidden profile sound.play is refused. */
+    private fun soundPlayerFor(ownerKey: String): SoundPlayer = object : SoundPlayer {
+        override val interruptions get() = runtimeSoundPlayer.interruptions
+        override val state: SoundPlayer.State
+            get() = if (isActiveOwner(ownerKey)) runtimeSoundPlayer.state else SoundPlayer.State.MUTED
+        override fun isPlayingOrInEchoTail(nowElapsedMs: Long): Boolean =
+            runtimeSoundPlayer.isPlayingOrInEchoTail(nowElapsedMs)
+        override suspend fun play(mp3: ByteArray, limitMs: Int, beforeStart: () -> Unit): Int {
+            if (!isActiveOwner(ownerKey)) {
+                throw CommandFailure(
+                    "inactive_profile",
+                    "This Muse profile is connected but not shown on the device; sound.play runs only for the shown profile.",
+                )
+            }
+            return runtimeSoundPlayer.play(mp3, limitMs, beforeStart)
+        }
     }
 
     internal fun shouldMuteCallMicForSound(): Boolean =
@@ -279,9 +361,9 @@ object EchoMuseRuntime {
     @Volatile
     private var closingCallJob: Job? = null
 
-    private val pendingEndCalls = PendingEndCalls(
-        currentOwner = { store?.let { it.loadPairing()?.pairingId.orEmpty() } },
-    )
+    // Both profiles stay paired/connected, so an end-call retry for the
+    // hidden profile remains valid after a display switch.
+    private val pendingEndCalls = PendingEndCalls(currentOwner = { null })
     // Text as shown, so the warning is still recognized after a device locale change.
     @Volatile
     private var endWarningText: String = ""
@@ -290,6 +372,8 @@ object EchoMuseRuntime {
     private val links = LinkCoordinator(
         scope, { store }, { _state.value.linkConnected }, { isCallActive },
         ::isNetworkOnline, ::buildDeviceDescription,
+        storeForOwner = { owner -> runtimeForOwner(owner)?.store },
+        connectedOwners = ::connectedOwnerKeys,
     )
     private const val POST_HANGUP_GUARD_MS = 1_000L
     private const val WAKE_CHIME_MUTE_MS = 190L
@@ -536,6 +620,7 @@ Echo Muse on LineageOS 18.1 (Echo Show 5 960x480 / Echo Spot round 480), local w
 - Push `status.set_work` {working:true, text:"<summary>"} for long background work; update on phase changes, {working:false} when done (TTL 15 min).
 - Push `status.set_notify` {level:"card"|"important"|"info"|"clear"}: ring blinks 2 min, then dim badge + reblink; tap snoozes 10 min. Physical LED time-boxed (physical_led_seconds, default 120), suppressed in calls/listening. Optional card_id/title/body/actions (max 3 {id,label}); read tap via `status.get_notify`. A tap cannot press a platform approval card.
 - Space settings: compare revision via `settings.get_space_state`; only when newer push `settings.apply_space` {revision, updatedAt, settings}.
+- Two Muse profiles stay connected; only one is shown. Profile-scoped commands (chat.*, status.*, display.card, settings.*) work for either and appear when that profile is shown. Speaker/display/media/wake commands from the hidden profile return inactive_profile.
 - Supports `sound.play` to play an MP3 file stored on this VM (up to 512 KiB and 30 seconds).
 - `audio.set_volume` (media), `audio.set_alarm_volume` (alarm/sound.play), `display.set_brightness`: integer percent 0-100.
 - Use `media.play`, `media.pause`, `media.next`, `media.previous`, and `media.now_playing` for the active Android media player. Use pause for stop requests. These commands cannot launch a player.
@@ -579,9 +664,13 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
                     _state.update { it.copy(wakeWordEnabled = wakeEnabled, callLimitMinutes = minutes) }
                     refreshFamilySettings()
                 }
-                val dir = profileDir(ctx, activeProfileSlot)
-                storeDir = dir
-                store = GadgetStateStore(dir)
+                // Both profiles get a runtime/link loop from boot; the
+                // active one is only the display selection.
+                profileRuntime(ctx, "A")
+                profileRuntime(ctx, "B")
+                val active = profileRuntime(ctx, activeProfileSlot)
+                storeDir = active.dir
+                store = active.store
             }
         }
         refreshStateFromDisk()
@@ -631,9 +720,16 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 DiagLog.log("network available")
-                if (!_state.value.linkConnected && _state.value.isPaired) {
-                    DiagLog.log("network back while disconnected; restarting link loop")
-                    restartLinkLoop()
+                val ctx2 = appContext
+                if (ctx2 != null) {
+                    for (slot in listOf("A", "B")) {
+                        val rt = profileRuntime(ctx2, slot)
+                        val owner = rt.store.loadPairing()?.pairingId
+                        if (owner != null && !hasLiveControlSession(owner)) {
+                            DiagLog.log("network back while profile $slot disconnected; restarting its link loop")
+                            restartLinkLoop(slot = slot)
+                        }
+                    }
                 }
             }
             override fun onLost(network: Network) {
@@ -703,8 +799,9 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
                     isNetworkOnline()
                 ) {
                     lastWatchdogRestartMs = now
-                    DiagLog.log("watchdog: disconnected ${disconnectedMs / 1000}s while online; restarting link loop")
-                    restartLinkLoop()
+                    DiagLog.log("watchdog: disconnected ${disconnectedMs / 1000}s while online; restarting link loops")
+                    restartLinkLoop(slot = "A")
+                    restartLinkLoop(slot = "B")
                 }
             }
         }
@@ -746,6 +843,13 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
         testWakeEngine: WakeEngine? = wakeEngine,
     ) {
         closeSoundPlayer(clearEchoTail = true, nowElapsedMs = 0L)
+        synchronized(this) {
+            profileRuntimes.values.forEach { rt ->
+                rt.stopDeferred?.complete(Unit); rt.linkJob?.cancel(); rt.avatarSyncJob?.cancel()
+                rt.controlLink.set(null)
+            }
+            profileRuntimes.clear()
+        }
         linkStopDeferred?.complete(Unit)
         linkLoopJob?.cancel()
         linkLoopJob = null
@@ -807,9 +911,17 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
                 return@update prev
             }
             val sameOwner = ownerKey.isNotEmpty() && prev.pairedOwnerKey == ownerKey
+            val snapshot = profileRuntimeOrNull(activeProfileSlot)?.snapshot
+                ?.takeIf { it.ownerKey == ownerKey }
             val hasLiveSession = ownerKey.isNotEmpty() && hasLiveControlSession(ownerKey)
-            val effectiveConnected = sameOwner && hasLiveSession && prev.linkConnected
-            val effectiveName = if (sameOwner) prev.museName else "Muse"
+            // A warm hidden profile is already connected: showing it must
+            // not flash waiting/reconnecting merely because prev was other.
+            val effectiveConnected = hasLiveSession && (sameOwner && prev.linkConnected || snapshot != null || !sameOwner)
+            val effectiveName = when {
+                sameOwner -> prev.museName
+                snapshot != null -> snapshot.museName
+                else -> "Muse"
+            }
             prev.copy(
                 initialized = true,
                 activeProfile = activeProfileSlot,
@@ -826,13 +938,14 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
                 isPaired = pairing != null,
                 needsPairingRepair = pairing == null && st.hasUnreadablePairing(),
                 pairedOwnerKey = ownerKey,
-                chats = if (sameOwner) prev.chats else ChatTargets.load(baseDir, ownerKey, mainChatNames()),
+                chats = if (sameOwner) prev.chats else snapshot?.chats ?: ChatTargets.load(baseDir, ownerKey, mainChatNames()),
                 pairedUsername = pairing?.username ?: "",
                 museName = effectiveName,
                 linkConnected = effectiveConnected,
-                suspendedVmId = if (sameOwner) prev.suspendedVmId else null,
+                suspendedVmId = if (sameOwner) prev.suspendedVmId else snapshot?.suspendedVmId,
                 avatarAssets = if (!sameOwner) {
-                    effectiveCachedAvatar
+                    snapshot?.avatarAssets?.takeIf { it.ownerKey == ownerKey && it.hasAnyMedia }
+                        ?: effectiveCachedAvatar
                 } else if (prev.avatarAssets.ownerKey == ownerKey && prev.avatarAssets.hasAnyMedia) {
                     prev.avatarAssets
                 } else if (effectiveCachedAvatar.hasAnyMedia) {
@@ -840,7 +953,10 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
                 } else {
                     prev.avatarAssets
                 },
-                pinnedNotice = if (sameOwner) prev.pinnedNotice else "",
+                pinnedNotice = if (sameOwner) prev.pinnedNotice else snapshot?.pinnedNotice ?: "",
+                workStatus = if (sameOwner) prev.workStatus else snapshot?.workStatus,
+                notifyStatus = if (sameOwner) prev.notifyStatus else snapshot?.notifyStatus,
+                notifyResult = if (sameOwner) prev.notifyResult else snapshot?.notifyResult,
                 transcriptText = if (sameOwner) prev.transcriptText else "",
                 transcriptUserParts = if (sameOwner) prev.transcriptUserParts else emptyList(),
                 linkStatusText = if (pairing == null) {
@@ -930,6 +1046,9 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
             ?.putString("action_id", result.actionId)
             ?.putLong("at_wall_ms", result.atWallMs)?.apply()
         _state.update { it.copy(notifyStatus = null, notifyResult = result) }
+        profileRuntimeOrNull(activeProfileSlot)?.let { rt ->
+            rt.snapshot = rt.snapshot.copy(notifyStatus = null, notifyResult = result)
+        }
         DiagLog.log("notify card answered card=${result.cardId} action=$actionId")
         return true
     }
@@ -945,6 +1064,9 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
         val active = _state.value.notifyStatus?.takeIf { it.isShowing(now) } ?: return false
         val snoozed = active.snoozed(now, minutes)
         _state.update { if (it.notifyStatus == active) it.copy(notifyStatus = snoozed) else it }
+        profileRuntimeOrNull(activeProfileSlot)?.let { rt ->
+            rt.snapshot = rt.snapshot.copy(notifyStatus = snoozed)
+        }
         DiagLog.log("notify snoozed until=${snoozed.snoozedUntilWallMs}")
         return true
     }
@@ -1369,36 +1491,50 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
     internal fun pendingEndCallsFor(ownerKey: String, vmId: String) = pendingEndCalls.snapshot(ownerKey, vmId)
 
     private fun evictStaleOwnerResources(newOwnerKey: String) {
-        pendingEndCalls.retainOwner(newOwnerKey)
-        if (newOwnerKey.isEmpty() || (activeLinkOwnerKey.isNotEmpty() && activeLinkOwnerKey != newOwnerKey)) {
-            closeSoundPlayer()
+        // Pairing changed inside the shown profile. The hidden profile's
+        // link, VM cache and prewarmed voice session are untouched.
+        val rt = profileRuntimeOrNull(activeProfileSlot)
+        val oldOwner = rt?.ownerKey.orEmpty()
+        if (oldOwner.isNotEmpty() && oldOwner != newOwnerKey) {
+            links.clearPrewarmedVoiceLink(clearVmCache = true, ownerKey = oldOwner)
+            rt?.snapshot = ProfileDisplaySnapshot()
         }
-        if (newOwnerKey.isEmpty() || (avatarSyncOwnerKey.isNotEmpty() && avatarSyncOwnerKey != newOwnerKey)) {
-            avatarSyncJob?.cancel()
-            avatarSyncJob = null
-            avatarSyncOwnerKey = ""
+        if (newOwnerKey.isEmpty()) {
+            closeSoundPlayer()
+            rt?.avatarSyncJob?.cancel(); rt?.avatarSyncJob = null
         }
         if (isCallActive && activeCallOwnerKey != newOwnerKey) {
             hangupCall("owner_switched")
         }
-        val liveOwner = store?.loadPairing()?.pairingId ?: newOwnerKey
-        val cachedOwner = links.cachedVmTarget?.ownerKey
-        val prewarmOwner = links.owner
-        if (liveOwner.isEmpty() ||
-            (cachedOwner != null && cachedOwner != liveOwner) ||
-            (prewarmOwner != null && prewarmOwner != liveOwner)
-        ) {
-            links.clearPrewarmedVoiceLink(clearVmCache = true)
-        }
+        rt?.ownerKey = newOwnerKey
     }
 
     private fun hasLiveControlSession(ownerKey: String? = null): Boolean {
+        val runtimes = synchronized(this) { profileRuntimes.values.toList() }
+        for (rt in runtimes) {
+            val cur = rt.controlLink.get() ?: continue
+            if (!cur.session.isReadyAndOpen) {
+                rt.controlLink.compareAndSet(cur, null)
+                if (activeControlLink.get() === cur) activeControlLink.compareAndSet(cur, null)
+                continue
+            }
+            if (ownerKey == null || cur.ownerKey == ownerKey) return true
+        }
         val cur = activeControlLink.get() ?: return false
         if (!cur.session.isReadyAndOpen) {
             activeControlLink.compareAndSet(cur, null)
             return false
         }
         return ownerKey == null || cur.ownerKey == ownerKey
+    }
+
+    private fun controlSessionFor(ownerKey: String): LinkSession? {
+        val rt = runtimeForOwner(ownerKey)
+        val cur = rt?.controlLink?.get()
+        if (cur != null && cur.ownerKey == ownerKey && cur.session.isReadyAndOpen) return cur.session
+        return activeControlLink.get()?.takeIf {
+            it.ownerKey == ownerKey && it.session.isReadyAndOpen
+        }?.session
     }
 
     internal fun handleProvisionCommitted() {
@@ -1411,8 +1547,8 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
         refreshStateFromDisk()
         if (store?.matchesPairing(ownerKey) != true) return
         val alreadyConnected = hasLiveControlSession(ownerKey)
-        if (!alreadyConnected && (activeLinkOwnerKey != ownerKey || linkLoopJob?.isActive != true)) {
-            restartLinkLoop(forOwnerKey = ownerKey, clearVmCache = links.cachedVmTarget?.ownerKey != ownerKey)
+        if (!alreadyConnected) {
+            restartLinkLoop(slot = activeProfileSlot, clearVmCache = links.cachedTarget(ownerKey) == null)
         }
     }
 
@@ -1446,8 +1582,8 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
         }
         if (!st.matchesPairing(ownerKey)) return
         val alreadyConnected = hasLiveControlSession(ownerKey)
-        if (!alreadyConnected && (activeLinkOwnerKey != ownerKey || linkLoopJob?.isActive != true)) {
-            restartLinkLoop(forOwnerKey = ownerKey, clearVmCache = links.cachedVmTarget?.ownerKey != ownerKey)
+        if (!alreadyConnected) {
+            restartLinkLoop(slot = activeProfileSlot, clearVmCache = links.cachedTarget(ownerKey) == null)
         }
     }
 
@@ -1457,9 +1593,9 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
     }
 
     /**
-     * Switch between the two account profiles (A/B). Each profile is a separate
-     * GadgetStateStore directory, so both pairings stay saved ("logged in") and
-     * switching only swaps which store is active, then reconnects.
+     * Switch between the two account profiles (A/B). Both profiles keep
+     * their control (and prewarmed voice) sessions connected; this only
+     * swaps which profile's snapshot/language/avatar/chat is displayed.
      */
     fun switchProfile() {
         switchProfileTo(if (activeProfileSlot == "B") "A" else "B")
@@ -1472,44 +1608,58 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
         if (slot == activeProfileSlot) return true
         if (isCallActive) hangupCall("profile_switched")
         stopBlePairing()
-        val nextSlot: String
+        captureDisplaySnapshot(activeProfileSlot)
+        val target = profileRuntime(ctx, slot)
         synchronized(this) {
-            nextSlot = slot
             try {
-                File(ctx.filesDir, "active-profile.txt").writeText(nextSlot)
+                File(ctx.filesDir, "active-profile.txt").writeText(slot)
             } catch (_: Exception) {
             }
-            activeProfileSlot = nextSlot
-            val dir = profileDir(ctx, nextSlot)
-            storeDir = dir
-            store = GadgetStateStore(dir)
+            activeProfileSlot = slot
+            storeDir = target.dir
+            store = target.store
         }
-        val newOwnerKey = store?.loadPairing()?.pairingId ?: ""
-        evictStaleOwnerResources(newOwnerKey)
-        activeControlLink.set(null)
+        val newOwnerKey = target.store.loadPairing()?.pairingId ?: ""
+        target.ownerKey = newOwnerKey
+        // Mirror the already-warm session for existing call/UI code.
+        activeControlLink.set(
+            target.controlLink.get()?.takeIf {
+                it.ownerKey == newOwnerKey && it.session.isReadyAndOpen
+            },
+        )
+        activeLinkOwnerKey = newOwnerKey
+        val snapshot = target.snapshot.takeIf { it.ownerKey == newOwnerKey }
         _state.update {
             it.copy(
-                activeProfile = nextSlot,
-                otherProfileUsername = otherProfileUsername(ctx, nextSlot),
+                activeProfile = slot,
+                otherProfileUsername = otherProfileUsername(ctx, slot),
                 setupOverrideStep = null,
-                workStatus = null,
-                notifyStatus = null,
-                pinnedNotice = "",
-                linkConnected = false,
+                workStatus = snapshot?.workStatus,
+                notifyStatus = snapshot?.notifyStatus,
+                notifyResult = snapshot?.notifyResult,
+                pinnedNotice = snapshot?.pinnedNotice ?: "",
+                museName = snapshot?.museName ?: "Muse",
+                avatarAssets = snapshot?.avatarAssets ?: AvatarAssets(),
+                chats = snapshot?.chats,
+                suspendedVmId = snapshot?.suspendedVmId,
+                linkConnected = activeControlLink.get() != null,
                 errorSeverity = ErrorSeverity.NONE,
                 errorMessage = "",
             )
         }
         refreshStateFromDisk()
-        restoreWorkStatus(ctx)
+        if (snapshot?.workStatus == null) restoreWorkStatus(ctx)
         val micMuted = ctx.getSharedPreferences("mic_mute", Context.MODE_PRIVATE)
             .getBoolean("software_mic_muted", false)
         _state.update { it.copy(softwareMicMuted = micMuted) }
         applySystemMicMute(micMuted)
-        // Cancels the old link loop/session (its ownerGuard captured the old store)
-        // and starts a fresh loop against the newly active profile.
-        restartLinkLoop(forOwnerKey = newOwnerKey, clearVmCache = true)
-        triggerAvatarSync()
+        // Normally already running for both slots; this only starts a
+        // loop that has not run yet (e.g. newly paired profile).
+        ensureLinkLoop(slot)
+        ensureLinkLoop(if (slot == "A") "B" else "A")
+        if (!isCallActive) links.ensurePrewarmedVoiceLink()
+        triggerAvatarSync(slot)
+        DiagLog.log("profile display switched to $slot connected=${activeControlLink.get() != null}")
         return true
     }
 
@@ -1529,13 +1679,14 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
             if (!_state.value.isPaired) return null
             return listOf(ChatTargets.MAIN) + chats.threads.keys
         }
-        val dir = profileDir(ctx, slot)
+        val rt = profileRuntime(ctx, slot)
         val owner = try {
-            GadgetStateStore(dir).loadPairing()?.pairingId
+            rt.store.loadPairing()?.pairingId
         } catch (_: Exception) {
             null
         } ?: return null
-        val chats = ChatTargets.load(dir, owner, mainChatNames()) ?: return null
+        val chats = rt.snapshot.takeIf { it.ownerKey == owner }?.chats
+            ?: ChatTargets.load(rt.dir, owner, mainChatNames()) ?: return null
         return listOf(ChatTargets.MAIN) + chats.threads.keys
     }
 
@@ -1809,7 +1960,7 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
                 val apiRoot = ServerHosts.apiRoot(pairing.apiUrlV2)
                 flushPendingEndCalls(ownerKey)
 
-                fun connectedVmId() = activeControlLink.get()?.takeIf { it.ownerKey == ownerKey }?.session?.vmId
+                fun connectedVmId() = controlSessionFor(ownerKey)?.vmId
 
                 suspend fun openFreshVoiceSession(allowCache: Boolean): Pair<LinkSession, CompletableDeferred<Unit>>? {
                     if (!isCallGenActive(callGen)) return null
@@ -1975,8 +2126,8 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
 
                 suspend fun runOnSession(session: LinkSession) {
                     if (!isCallGenActive(callGen)) return
-                    val control = activeControlLink.get()
-                    check(control == null || control.ownerKey == ownerKey && control.session.vmId == session.vmId) {
+                    val control = controlSessionFor(ownerKey)
+                    check(control == null || control.vmId == session.vmId) {
                         "Call aborted because connection target changed"
                     }
                     if (threadId == null && destination != null) {
@@ -2042,7 +2193,7 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
                         }
                         voiceLinkStop?.complete(Unit)
                         voiceLinkStop = null
-                        links.cachedVmTarget = null
+                        links.clearCachedTarget(ownerKey)
                         val fresh = openFreshVoiceSession(allowCache = false) ?: return@launch
                         voiceLinkStop = fresh.second
                         runOnSession(fresh.first)
@@ -2122,8 +2273,7 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
     private fun callChat(ownerKey: String, vmId: String, threadId: String?, events: CallCoordinator) = CallChat(
         threadId = threadId,
         session = {
-            activeControlLink.get()
-                ?.takeIf { it.ownerKey == ownerKey && it.session.vmId == vmId && it.session.isReadyAndOpen }?.session
+            controlSessionFor(ownerKey)?.takeIf { it.vmId == vmId }
         },
         onUserLine = events::onVideoUserLine,
         onReplyLine = events::onVideoReplyLine,
@@ -2233,7 +2383,7 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
     private fun resumeAfterCall(delayMs: Long) {
         if (_state.value.isPaired && _state.value.linkConnected) {
             links.ensurePrewarmedVoiceLink(delayMs = delayMs)
-            triggerAvatarSync(delayMs = 1_500L)
+            triggerAvatarSync(activeProfileSlot, delayMs = 1_500L)
         }
     }
 
@@ -2269,12 +2419,10 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
 
     private suspend fun flushPendingEndCalls(ownerKey: String) = endCallFlushMutex.withLock {
         if (ownerKey.isEmpty()) return@withLock
-        val link = activeControlLink.get() ?: return@withLock
-        if (link.ownerKey != ownerKey) return@withLock
-        val session = link.session
+        val session = controlSessionFor(ownerKey) ?: return@withLock
         for (item in pendingEndCalls.snapshot(ownerKey, session.vmId)) {
-            if (store?.matchesPairing(ownerKey) == false) break
-            if (activeControlLink.get() !== link || !session.isReadyAndOpen) break
+            if (runtimeForOwner(ownerKey) == null) break
+            if (controlSessionFor(ownerKey) !== session || !session.isReadyAndOpen) break
             val result = try {
                 session.sendEndCall(item.bodyBytes, timeoutMs = 5_000L)
             } catch (_: TimeoutCancellationException) {
@@ -2297,7 +2445,8 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
     }
 
     private fun ensureBackgroundLoops() {
-        ensureLinkLoop()
+        ensureLinkLoop("A")
+        ensureLinkLoop("B")
         ensureTokenRotationLoop()
         ensureAvatarSyncLoop()
         if (_state.value.hasMicPermission) {
@@ -2313,63 +2462,67 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
                 val interval = if (inCall) CALL_AVATAR_SYNC_INTERVAL_MS else AVATAR_SYNC_INTERVAL_MS
                 while (isActive) {
                     delay(interval)
-                    val current = state.value
-                    if (current.isPaired && current.linkConnected) triggerAvatarSync()
+                    for (slot in listOf("A", "B")) {
+                        val rt = profileRuntimeOrNull(slot) ?: continue
+                        val owner = rt.store.loadPairing()?.pairingId ?: continue
+                        if (hasLiveControlSession(owner)) triggerAvatarSync(slot)
+                    }
                 }
             }
         }
     }
 
     @Synchronized
-    private fun triggerAvatarSync(delayMs: Long = 0L) {
-        val st = store ?: return
-        val baseDir = storeDir ?: return
-        if (appContext == null) return
-        if (avatarSyncJob?.isActive == true) return
-        avatarSyncJob = scope.launch {
+    private fun triggerAvatarSync(slot: String = activeProfileSlot, delayMs: Long = 0L) {
+        val ctx = appContext ?: return
+        val rt = profileRuntime(ctx, slot)
+        if (rt.avatarSyncJob?.isActive == true) return
+        rt.avatarSyncJob = scope.launch {
             if (delayMs > 0L) delay(delayMs)
-            val pairing = st.loadPairing() ?: return@launch
-            val link = activeControlLink.get() ?: return@launch
+            val pairing = rt.store.loadPairing() ?: return@launch
             val ownerKey = pairing.pairingId
-            val session = link.session
-            if (link.ownerKey != ownerKey || !session.isReadyAndOpen) return@launch
-            avatarSyncOwnerKey = ownerKey
-            // The standby portrait and the call avatar both use a white background.
-            val synced = AvatarSync.sync(session, baseDir, ownerKey, preferLight = true) { updated ->
-                if (st.matchesPairing(ownerKey)) {
+            val session = controlSessionFor(ownerKey) ?: return@launch
+            fun publish(updated: AvatarAssets) {
+                if (!rt.store.matchesPairing(ownerKey)) return
+                rt.snapshot = rt.snapshot.copy(ownerKey = ownerKey, avatarAssets = updated)
+                if (slot == activeProfileSlot) {
                     _state.update { s ->
-                        if (s.pairedOwnerKey == ownerKey || s.pairedOwnerKey.isEmpty()) s.copy(avatarAssets = updated) else s
+                        if (s.pairedOwnerKey == ownerKey || s.pairedOwnerKey.isEmpty()) {
+                            s.copy(avatarAssets = updated)
+                        } else s
                     }
                 }
             }
-            if (st.matchesPairing(ownerKey) && _state.value.avatarAssets != synced) {
-                _state.update { s ->
-                    if (s.pairedOwnerKey == ownerKey || s.pairedOwnerKey.isEmpty()) s.copy(avatarAssets = synced) else s
-                }
-            }
+            val synced = AvatarSync.sync(session, rt.dir, ownerKey, preferLight = true, onUpdate = ::publish)
+            publish(synced)
         }
     }
 
-    private fun restartLinkLoop(forOwnerKey: String = store?.loadPairing()?.pairingId ?: "", clearVmCache: Boolean = false) {
-        links.clearPrewarmedVoiceLink(clearVmCache = clearVmCache)
-        val oldStop = linkStopDeferred
-        linkStopDeferred = null
-        oldStop?.complete(Unit)
-        linkLoopJob?.cancel()
-        linkLoopJob = null
-        activeControlLink.set(null)
-        _state.update { s ->
-            if (s.isPaired && s.linkConnected) {
-                s.copy(
-                    linkConnected = false,
-                    linkStatusText = sf(R.string.status_reconnecting, "%1\$s reconnecting…", s.museName),
-                )
-            } else {
-                s
-            }
+    private fun restartLinkLoop(slot: String = activeProfileSlot, clearVmCache: Boolean = false) {
+        val ctx = appContext ?: return
+        val rt = profileRuntime(ctx, slot)
+        val owner = rt.store.loadPairing()?.pairingId ?: ""
+        if (clearVmCache && owner.isNotEmpty()) {
+            links.clearPrewarmedVoiceLink(clearVmCache = true, ownerKey = owner)
         }
-        activeLinkOwnerKey = forOwnerKey
-        ensureLinkLoop()
+        rt.stopDeferred?.complete(Unit)
+        rt.stopDeferred = null
+        rt.linkJob?.cancel()
+        rt.linkJob = null
+        val old = rt.controlLink.getAndSet(null)
+        if (old != null && activeControlLink.get() === old) activeControlLink.set(null)
+        if (slot == activeProfileSlot) {
+            _state.update { s ->
+                if (s.isPaired && s.linkConnected) {
+                    s.copy(
+                        linkConnected = false,
+                        linkStatusText = sf(R.string.status_reconnecting, "%1\$s reconnecting…", s.museName),
+                    )
+                } else s
+            }
+            activeLinkOwnerKey = owner
+        }
+        ensureLinkLoop(slot)
     }
 
     internal fun handleControlRegistered(
@@ -2381,81 +2534,111 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
         session: LinkSession,
         resolvedMuseName: String?,
         sessionSeq: Long = nextControlSessionSeq.incrementAndGet(),
+        slot: String = slotForOwner(ownerKey) ?: activeProfileSlot,
     ) {
-        val st = store
+        val ctx = appContext
+        val rt = if (ctx != null) profileRuntime(ctx, slot) else profileRuntimeOrNull(slot)
+        val st = rt?.store ?: store
         if (ownerKey.isEmpty() || !session.isReadyAndOpen) return
         if (st != null && !st.matchesPairing(ownerKey)) return
-        val link = activeControlLink.updateAndGet { cur ->
-            when {
-                cur == null -> OwnedControlSession(ownerKey, session, sessionSeq)
-                cur.ownerKey == ownerKey && cur.session === session -> cur
-                cur.ownerKey == ownerKey && cur.session.isReadyAndOpen && cur.seq > sessionSeq -> cur
-                else -> OwnedControlSession(ownerKey, session, sessionSeq)
+        val owned = OwnedControlSession(ownerKey, session, sessionSeq)
+        val link = if (rt != null) {
+            rt.controlLink.updateAndGet { cur ->
+                when {
+                    cur == null -> owned
+                    cur.ownerKey == ownerKey && cur.session === session -> cur
+                    cur.ownerKey == ownerKey && cur.session.isReadyAndOpen && cur.seq > sessionSeq -> cur
+                    else -> owned
+                }
+            }
+        } else {
+            activeControlLink.updateAndGet { cur ->
+                when {
+                    cur == null -> owned
+                    cur.ownerKey == ownerKey && cur.session === session -> cur
+                    cur.ownerKey == ownerKey && cur.session.isReadyAndOpen && cur.seq > sessionSeq -> cur
+                    else -> owned
+                }
             }
         }
-        if (link == null || link.session !== session || !session.isReadyAndOpen) {
-            if (link?.session === session && !session.isReadyAndOpen) {
-                activeControlLink.compareAndSet(link, null)
-            }
-            return
-        }
+        if (link == null || link.session !== session || !session.isReadyAndOpen) return
         if (st != null && !st.matchesPairing(ownerKey)) {
-            activeControlLink.compareAndSet(link, null)
+            rt?.controlLink?.compareAndSet(link, null)
             return
+        }
+        if (slot == activeProfileSlot) {
+            activeControlLink.set(link)
+            activeLinkOwnerKey = ownerKey
         }
         links.cacheVmTarget(ownerKey, vmId, vmAuthToken, noiseHost)
-        val baseDir = storeDir
+        val baseDir = rt?.dir ?: storeDir
         val diskAvatar = if (st != null && baseDir != null) {
             val (liveOwner, loaded) = AvatarSync.reconcileAndLoadCache(baseDir) {
                 st.loadPairing()?.pairingId ?: ""
             }
             if (liveOwner == ownerKey) loaded else return
-        } else {
-            AvatarAssets()
-        }
+        } else AvatarAssets()
         val name = resolvedMuseName?.takeIf { it.isNotBlank() } ?: "Muse"
-        _state.update { prev ->
-            if (activeControlLink.get() !== link || !session.isReadyAndOpen || (st != null && !st.matchesPairing(ownerKey))) {
-                prev
-            } else {
-                val sameOwner = prev.pairedOwnerKey == ownerKey
-                prev.copy(
-                    isPaired = true,
-                    pairedOwnerKey = ownerKey,
-                    chats = if (sameOwner) prev.chats else ChatTargets.load(baseDir, ownerKey, mainChatNames()),
-                    pairedUsername = pairingUsername,
-                    museName = name,
-                    linkConnected = true,
-                    linkStatusText = sf(R.string.status_connected, "%1\$s connected", name),
-                    suspendedVmId = null,
-                    avatarAssets = if (!sameOwner) {
-                        diskAvatar
-                    } else if (prev.avatarAssets.ownerKey == ownerKey && prev.avatarAssets.hasAnyMedia) {
-                        prev.avatarAssets
-                    } else {
-                        diskAvatar
-                    },
-                    pinnedNotice = if (sameOwner) prev.pinnedNotice else "",
-                    transcriptText = if (sameOwner) prev.transcriptText else "",
-                    transcriptUserParts = if (sameOwner) prev.transcriptUserParts else emptyList(),
-                    errorSeverity = ErrorSeverity.NONE,
-                    errorMessage = "",
-                )
+        val chats = ChatTargets.load(baseDir, ownerKey, mainChatNames())
+        if (rt != null) {
+            val prevSnap = rt.snapshot.takeIf { it.ownerKey == ownerKey }
+            rt.ownerKey = ownerKey
+            rt.snapshot = ProfileDisplaySnapshot(
+                ownerKey = ownerKey,
+                museName = name,
+                pairedUsername = pairingUsername,
+                chats = prevSnap?.chats ?: chats,
+                avatarAssets = prevSnap?.avatarAssets?.takeIf { it.hasAnyMedia } ?: diskAvatar,
+                pinnedNotice = prevSnap?.pinnedNotice ?: "",
+                workStatus = prevSnap?.workStatus,
+                notifyStatus = prevSnap?.notifyStatus,
+                notifyResult = prevSnap?.notifyResult,
+                suspendedVmId = null,
+            )
+        }
+        if (slot == activeProfileSlot) {
+            _state.update { prev ->
+                if (activeControlLink.get() !== link || !session.isReadyAndOpen ||
+                    (st != null && !st.matchesPairing(ownerKey))
+                ) prev else {
+                    val sameOwner = prev.pairedOwnerKey == ownerKey
+                    prev.copy(
+                        isPaired = true,
+                        pairedOwnerKey = ownerKey,
+                        chats = if (sameOwner && prev.chats != null) prev.chats else chats,
+                        pairedUsername = pairingUsername,
+                        museName = name,
+                        linkConnected = true,
+                        linkStatusText = sf(R.string.status_connected, "%1\$s connected", name),
+                        suspendedVmId = null,
+                        avatarAssets = if (prev.avatarAssets.ownerKey == ownerKey && prev.avatarAssets.hasAnyMedia) {
+                            prev.avatarAssets
+                        } else diskAvatar,
+                        pinnedNotice = if (sameOwner) prev.pinnedNotice else rt?.snapshot?.pinnedNotice ?: "",
+                        workStatus = if (sameOwner) prev.workStatus else rt?.snapshot?.workStatus,
+                        notifyStatus = if (sameOwner) prev.notifyStatus else rt?.snapshot?.notifyStatus,
+                        notifyResult = if (sameOwner) prev.notifyResult else rt?.snapshot?.notifyResult,
+                        transcriptText = if (sameOwner) prev.transcriptText else "",
+                        transcriptUserParts = if (sameOwner) prev.transcriptUserParts else emptyList(),
+                        errorSeverity = ErrorSeverity.NONE,
+                        errorMessage = "",
+                    )
+                }
             }
+            lastConnectedElapsedMs = SystemClock.elapsedRealtime()
         }
         if (pendingEndCalls.hasPending(ownerKey)) {
-            scope.launch {
-                flushPendingEndCalls(ownerKey)
-            }
+            scope.launch { flushPendingEndCalls(ownerKey) }
         }
-        lastConnectedElapsedMs = SystemClock.elapsedRealtime()
-        DiagLog.log("control link registered")
-        if (!isCallActive) links.ensurePrewarmedVoiceLink()
-        triggerAvatarSync()
+        DiagLog.log("control link registered profile=$slot")
+        if (!isCallActive) links.ensurePrewarmedVoiceLink(ownerKey = ownerKey)
+        triggerAvatarSync(slot)
     }
 
-    internal fun handleRemoteUnpair(ownerKey: String): Boolean {
-        val st = store ?: return false
+    internal fun handleRemoteUnpair(ownerKey: String, slot: String = slotForOwner(ownerKey) ?: activeProfileSlot): Boolean {
+        val ctx = appContext
+        val rt = if (ctx != null) profileRuntime(ctx, slot) else profileRuntimeOrNull(slot)
+        val st = rt?.store ?: store ?: return false
         val before = st.pairingState()
         val matchesOwner = before.pairing?.pairingId == ownerKey &&
             (before.state == SavedPairingState.VALID || before.state == SavedPairingState.REJECTED)
@@ -2466,35 +2649,46 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
             before.pairing?.let { runCatching { st.reject(it, hold = false) } }
         }
         if (st.loadPairing() != null) return false
-        handleAuthUnpaired("remote_unpair", s(R.string.error_remote_unpaired, "Unpaired from Muse"))
+        links.clearPrewarmedVoiceLink(clearVmCache = true, ownerKey = ownerKey)
+        rt?.snapshot = ProfileDisplaySnapshot()
+        rt?.ownerKey = ""
+        val old = rt?.controlLink?.getAndSet(null)
+        if (old != null && activeControlLink.get() === old) activeControlLink.set(null)
+        if (slot == activeProfileSlot) {
+            handleAuthUnpaired("remote_unpair", s(R.string.error_remote_unpaired, "Unpaired from Muse"))
+        }
         return true
     }
 
-    private fun ensureLinkLoop() {
-        if (appContext == null) return
-        if (linkLoopJob?.isActive == true) return
-        linkLoopJob = scope.launch {
+    private fun ensureLinkLoop(slot: String = activeProfileSlot) {
+        val ctx = appContext ?: return
+        val rt = profileRuntime(ctx, slot)
+        if (rt.linkJob?.isActive == true) return
+        rt.linkJob = scope.launch {
             val backoff = ControlReconnectBackoff()
             val authGate = AuthRejectionGate()
             var loopOwnerKey = ""
             var wakeJob: Job? = null
             try {
                 while (isActive) {
-                    val st = store
-                    if (st != null) {
+                    val st = rt.store
+                    run {
                         val ps = st.pairingState()
                         if (ps.state == SavedPairingState.REJECTED && ps.pairing != null) {
                             runCatching { st.reject(ps.pairing!!, hold = false) }
                         }
                     }
-                    val pairing = st?.loadPairing()
-                    if (st == null || pairing == null) {
-                        activeLinkOwnerKey = ""
+                    val pairing = st.loadPairing()
+                    if (pairing == null) {
+                        if (slot == activeProfileSlot) activeLinkOwnerKey = ""
+                        rt.ownerKey = ""
                         loopOwnerKey = ""
                         wakeJob?.cancel()
                         wakeJob = null
                         backoff.reset()
-                        _state.update { it.copy(linkConnected = false, linkStatusText = s(R.string.status_unpaired, "Unpaired")) }
+                        if (slot == activeProfileSlot) {
+                            _state.update { it.copy(linkConnected = false, linkStatusText = s(R.string.status_unpaired, "Unpaired")) }
+                        }
                         delay(3000L)
                         continue
                     }
@@ -2505,9 +2699,10 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
                         wakeJob = null
                         backoff.reset()
                     }
-                    activeLinkOwnerKey = ownerKey
+                    rt.ownerKey = ownerKey
+                    if (slot == activeProfileSlot) activeLinkOwnerKey = ownerKey
                     if (!isNetworkOnline()) {
-                        if (st.matchesPairing(ownerKey)) {
+                        if (slot == activeProfileSlot && st.matchesPairing(ownerKey)) {
                             _state.update {
                                 it.copy(
                                     linkConnected = false,
@@ -2525,9 +2720,9 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
                     val (vms, status) = MuseApi.fetchVmsWithStatus(pairing.accessToken, apiRoot)
                     if (!isActive || !st.matchesPairing(ownerKey)) continue
                     if (authGate.onFetchStatus(ownerKey, status)) {
-                        val rotResult = rotateDeviceTokenWithStatus(pairing)
+                        val rotResult = rotateDeviceTokenWithStatus(pairing, slot)
                         val waitMs = authGate.delayAfterRefreshMs(ownerKey, rotResult.first, rotResult.second)
-                        if (isActive && waitMs > 0L && st.matchesPairing(ownerKey)) {
+                        if (slot == activeProfileSlot && isActive && waitMs > 0L && st.matchesPairing(ownerKey)) {
                             _state.update {
                                 it.copy(
                                     linkConnected = false,
@@ -2547,16 +2742,21 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
                     val chosen = MuseApi.selectVm(vms, pairing.preferredVmId)
                     val vmId = chosen?.let { MuseApi.vmSessionId(it) } ?: ""
                     if (chosen == null || vmId.isEmpty()) {
-                        if (st.matchesPairing(ownerKey)) {
+                        if (slot == activeProfileSlot && st.matchesPairing(ownerKey)) {
                             _state.update { it.copy(linkConnected = false, linkStatusText = s(R.string.status_waiting_vm, "Waiting for VM")) }
                         }
                         delay(backoff.take())
                         continue
                     }
 
-                    _state.update { it.observeVm(ownerKey, vmId, chosen.suspended) }
+                    if (slot == activeProfileSlot) {
+                        _state.update { it.observeVm(ownerKey, vmId, chosen.suspended) }
+                    } else if (chosen.suspended) {
+                        rt.snapshot = rt.snapshot.copy(ownerKey = ownerKey, suspendedVmId = vmId)
+                    }
                     val stopDef = CompletableDeferred<Unit>()
-                    linkStopDeferred = stopDef
+                    rt.stopDeferred = stopDef
+                    if (slot == activeProfileSlot) linkStopDeferred = stopDef
                     val noiseHost = ServerHosts.noiseHost(pairing.noiseHost)
                     val registeredAtMs = AtomicLong(0L)
                     val sessionSeq = nextControlSessionSeq.incrementAndGet()
@@ -2567,7 +2767,7 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
                         vmAuthToken = chosen.vmAuthToken,
                         device = buildDeviceDescription(pairing.nodeId),
                         registerDevice = true,
-                        commandSlots = commandSlots,
+                        commandSlots = rt.commandSlots,
                         onCommandEvent = CallDiagnostics::record,
                         ownerGuard = { st.matchesPairing(ownerKey) },
                         onRegistered = { resolvedMuseName ->
@@ -2582,16 +2782,17 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
                                 session = session,
                                 resolvedMuseName = resolvedMuseName,
                                 sessionSeq = sessionSeq,
+                                slot = slot,
                             )
                         },
                         onUnpaired = {
-                            handleRemoteUnpair(ownerKey)
+                            handleRemoteUnpair(ownerKey, slot)
                         },
-                        commands = { buildDeviceCommands(this, ownerKey, runtimeSoundPlayer) },
+                        commands = { buildDeviceCommands(this, ownerKey, soundPlayerFor(ownerKey)) },
                         crashReports = st.crashReports,
                     )
 
-                    val outcome = runControlSession(ownerKey, session, stopDef)
+                    val outcome = runControlSession(ownerKey, session, stopDef, slot)
                     if (!isActive) break
                     if (!st.matchesPairing(ownerKey)) continue
 
@@ -2599,10 +2800,10 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
                     val registeredLivedMs = if (regAt > 0L) (SystemClock.elapsedRealtime() - regAt).coerceAtLeast(0L) else 0L
                     when (outcome) {
                         LinkOutcome.UNPAIRED -> {
-                            handleRemoteUnpair(ownerKey)
+                            handleRemoteUnpair(ownerKey, slot)
                         }
                         LinkOutcome.AUTH_REJECTED, LinkOutcome.FORBIDDEN -> {
-                            links.clearPrewarmedVoiceLink(clearVmCache = true)
+                            links.clearPrewarmedVoiceLink(clearVmCache = true, ownerKey = ownerKey)
                             delay(backoff.onSessionEnded(outcome, registeredLivedMs))
                         }
                         LinkOutcome.UNREACHABLE -> {
@@ -2627,10 +2828,13 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
         tokenRotateJob = scope.launch {
             while (isActive) {
                 delay(60_000L)
-                val pairing = store?.loadPairing() ?: continue
-                val ageSec = (System.currentTimeMillis() / 1000L) - pairing.accessTokenSavedAt
-                if (ageSec >= 3 * 3600L && isNetworkOnline()) {
-                    rotateDeviceTokenWithStatus(pairing)
+                val ctx = appContext ?: continue
+                for (slot in listOf("A", "B")) {
+                    val pairing = profileRuntime(ctx, slot).store.loadPairing() ?: continue
+                    val ageSec = (System.currentTimeMillis() / 1000L) - pairing.accessTokenSavedAt
+                    if (ageSec >= 3 * 3600L && isNetworkOnline()) {
+                        rotateDeviceTokenWithStatus(pairing, slot)
+                    }
                 }
             }
         }
@@ -2640,51 +2844,64 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
         ownerKey: String,
         session: LinkSession,
         stopDef: CompletableDeferred<Unit>,
+        slot: String = slotForOwner(ownerKey) ?: activeProfileSlot,
     ): LinkOutcome {
-        val st = store
+        val ctx = appContext
+        val rt = if (ctx != null) profileRuntime(ctx, slot) else profileRuntimeOrNull(slot)
+        val st = rt?.store ?: store
         val outcome = try {
             session.run(stopDef)
         } finally {
-            closeSoundPlayer()
-            activeControlLink.updateAndGet { cur ->
+            if (slot == activeProfileSlot) closeSoundPlayer()
+            rt?.controlLink?.updateAndGet { cur ->
                 if (cur != null && (cur.session === session || !cur.session.isReadyAndOpen)) null else cur
+            }
+            activeControlLink.updateAndGet { cur ->
+                if (cur != null && cur.session === session) null else cur
             }
         }
         if (!currentCoroutineContext().isActive) return outcome
         if (st != null && !st.matchesPairing(ownerKey)) return outcome
-        _state.update { s ->
-            if (hasLiveControlSession(ownerKey)) s
-            else s.copy(
-                linkConnected = false,
-                linkStatusText = if (s.isPaired) {
-                    sf(R.string.status_reconnecting, "%1\$s reconnecting…", s.museName)
-                } else {
-                    s(R.string.status_unpaired, "Unpaired")
-                },
-            )
+        if (slot == activeProfileSlot) {
+            _state.update { s ->
+                if (hasLiveControlSession(ownerKey)) s
+                else s.copy(
+                    linkConnected = false,
+                    linkStatusText = if (s.isPaired) {
+                        sf(R.string.status_reconnecting, "%1\$s reconnecting…", s.museName)
+                    } else {
+                        s(R.string.status_unpaired, "Unpaired")
+                    },
+                )
+            }
         }
         return outcome
     }
 
     internal fun handleAuthUnpaired(hangupReason: String, message: String) {
-        val st = store
+        // Active profile only; hidden-profile unpair is handled in
+        // handleRemoteUnpair without touching the shown display.
+        val rt = profileRuntimeOrNull(activeProfileSlot)
+        val st = rt?.store ?: store
         val stillPaired = st?.loadPairing() != null
         if (!stillPaired) {
             stopBlePairing()
             closeSoundPlayer()
+            rt?.stopDeferred?.complete(Unit)
             linkStopDeferred?.complete(Unit)
+            rt?.controlLink?.set(null)
             activeControlLink.set(null)
-            val baseDir = storeDir ?: appContext?.let { profileDir(it, activeProfileSlot) }
+            val baseDir = rt?.dir ?: storeDir ?: appContext?.let { profileDir(it, activeProfileSlot) }
             if (st != null) {
-                pendingEndCalls.retainOwner("")
                 if (baseDir != null) {
                     AvatarSync.reconcileAndLoadCache(baseDir) { st.loadPairing()?.pairingId ?: "" }
                 }
-            } else {
-                pendingEndCalls.clear()
-                if (baseDir != null) AvatarSync.clearCache(baseDir)
+            } else if (baseDir != null) {
+                AvatarSync.clearCache(baseDir)
             }
-            links.clearPrewarmedVoiceLink(clearVmCache = true)
+            rt?.snapshot = ProfileDisplaySnapshot()
+            rt?.avatarSyncJob?.cancel()
+            rt?.avatarSyncJob = null
             avatarSyncJob?.cancel()
             avatarSyncJob = null
             avatarSyncOwnerKey = ""
@@ -2715,13 +2932,23 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
         }
     }
 
-    private suspend fun rotateDeviceTokenWithStatus(pairing: SavedPairing): Pair<Boolean, Int?> {
-        val st = store ?: return false to null
+    private suspend fun rotateDeviceTokenWithStatus(
+        pairing: SavedPairing,
+        slot: String = slotForOwner(pairing.pairingId) ?: activeProfileSlot,
+    ): Pair<Boolean, Int?> {
+        val ctx = appContext
+        val rt = if (ctx != null) profileRuntime(ctx, slot) else profileRuntimeOrNull(slot)
+        val st = rt?.store ?: store ?: return false to null
         if (st.loadPairing()?.pairingId != pairing.pairingId) return false to null
         val result = st.refresh(pairing)
-        if (result.first || result.second == 401) links.clearPrewarmedVoiceLink(clearVmCache = true)
+        if (result.first || result.second == 401) {
+            links.clearPrewarmedVoiceLink(clearVmCache = true, ownerKey = pairing.pairingId)
+        }
         if (result.second == 401 && st.loadPairing() == null) {
-            handleAuthUnpaired("refresh_rejected", s(R.string.error_device_token_rejected, "Device token rejected. Please pair again."))
+            rt?.snapshot = ProfileDisplaySnapshot()
+            if (slot == activeProfileSlot) {
+                handleAuthUnpaired("refresh_rejected", s(R.string.error_device_token_rejected, "Device token rejected. Please pair again."))
+            }
         }
         return result
     }
@@ -2739,15 +2966,29 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
         )
 
     private val chat = ChatController(
-        _state, { store?.matchesPairing(it) == true }, { activeControlLink.get()?.session },
-        { storeDir }, ::mainChatNames, ::s,
+        _state,
+        { owner -> runtimeForOwner(owner) != null || store?.matchesPairing(owner) == true },
+        { owner -> controlSessionFor(owner) },
+        { owner -> runtimeForOwner(owner)?.dir ?: storeDir },
+        ::mainChatNames, ::s,
+        chatsForOwner = { owner ->
+            runtimeForOwner(owner)?.let { rt ->
+                rt.snapshot.takeIf { it.ownerKey == owner }?.chats
+                    ?: ChatTargets.load(rt.dir, owner, mainChatNames())
+            }
+        },
+        onChatsChanged = { owner, chats ->
+            runtimeForOwner(owner)?.let { rt ->
+                rt.snapshot = rt.snapshot.copy(ownerKey = owner, chats = chats)
+            }
+        },
     )
 
     internal suspend fun changeChat(
         owner: String,
         name: String,
         action: ChatAction,
-        session: LinkSession? = activeControlLink.get()?.session,
+        session: LinkSession? = controlSessionFor(owner),
         threadId: String = "",
     ): ChatTargets = chat.changeChat(owner, name, action, session, threadId)
 
@@ -2818,8 +3059,15 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
         player: SoundPlayer,
     ): List<Command> {
         suspend fun invokeGuarded(cmdName: String, params: JSONObject): JSONObject {
-            if (store?.matchesPairing(ownerKey) != true) {
+            if (runtimeForOwner(ownerKey) == null && store?.matchesPairing(ownerKey) != true) {
                 throw CommandFailure("unpaired", "unpaired")
+            }
+            if (!ProfileCommandPolicy.mayRun(cmdName, isActiveOwner(ownerKey))) {
+                throw CommandFailure(
+                    "inactive_profile",
+                    "This Muse profile is connected but not shown on the device; " +
+                        "speaker/display/media/wake commands run only for the shown profile.",
+                )
             }
             return dispatchDeviceCommand(cmdName, params, ownerKey)
         }
@@ -2932,8 +3180,8 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
         } catch (e: CommandFailure) {
             if (e.code != CommandPermissions.REQUIRED) throw e
             val requested = withContext(Dispatchers.Main.immediate) {
-                if (store?.matchesPairing(ownerKey) != true) {
-                    CommandFailure("unpaired", "unpaired")
+                if (!isActiveOwner(ownerKey)) {
+                    CommandFailure("inactive_profile", "This Muse profile is connected but not shown on the device.")
                 } else {
                     commandPermissions.request(name, params, ownerKey, SystemClock.elapsedRealtime())
                 }
@@ -2942,15 +3190,33 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
         }
     }
 
-    private val deviceCommands = DeviceCommandHandler(_state, { store }, { appContext }, ::closeSoundPlayer, wakeCommandController) { activeProfileSlot }
+    private val deviceCommands = DeviceCommandHandler(
+        _state, { store }, { appContext }, ::closeSoundPlayer, wakeCommandController,
+        activeProfile = { activeProfileSlot },
+        storeForOwner = { owner -> runtimeForOwner(owner)?.store },
+        slotForOwner = { owner -> slotForOwner(owner) },
+        snapshotForOwner = { owner ->
+            runtimeForOwner(owner)?.snapshot?.takeIf { it.ownerKey == owner }
+        },
+        updateSnapshot = { owner, change ->
+            runtimeForOwner(owner)?.let { rt -> rt.snapshot = change(rt.snapshot) }
+        },
+    )
 
     internal fun executeDeviceCommand(
         name: String,
         params: JSONObject,
         ownerKey: String? = null,
         onBeforeStateUpdateForTest: (() -> Unit)? = null,
-    ): JSONObject = if (name == NAME_SET) setNameFromMuse(params, ownerKey)
-    else deviceCommands.executeDeviceCommand(name, params, ownerKey, onBeforeStateUpdateForTest)
+    ): JSONObject {
+        if (ownerKey != null && runtimeForOwner(ownerKey) != null &&
+            !ProfileCommandPolicy.mayRun(name, isActiveOwner(ownerKey))
+        ) {
+            throw CommandFailure("inactive_profile", "This Muse profile is connected but not shown on the device.")
+        }
+        return if (name == NAME_SET) setNameFromMuse(params, ownerKey)
+        else deviceCommands.executeDeviceCommand(name, params, ownerKey, onBeforeStateUpdateForTest)
+    }
 
     private fun isNetworkOnline(): Boolean {
         val ctx = appContext ?: return false
