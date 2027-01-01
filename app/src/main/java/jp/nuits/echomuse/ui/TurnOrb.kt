@@ -68,7 +68,7 @@ internal val Turn.textColor: Int
  * The big circle of every voice screen. Its ring and the mark at its bottom show whose turn it is.
  * Place it at (0, 0). The ring is centred on (240, 240) and the glow needs the room around it.
  */
-internal class TurnOrb(context: Context) : FrameLayout(context) {
+internal class TurnOrb(context: Context, private val showMark: Boolean = true) : FrameLayout(context) {
     /** The round area inside the ring, 420 wide. */
     val disc = FrameLayout(context).apply {
         outlineProvider = circleOutline
@@ -76,7 +76,7 @@ internal class TurnOrb(context: Context) : FrameLayout(context) {
     }
     private val glow = GlowView(context)
     private val content = DiscView(context)
-    private val ring = RingView(context)
+    private val ring = RingView(context, showMark)
 
     init {
         addView(glow, LayoutParams(WIDTH, HEIGHT))
@@ -89,7 +89,7 @@ internal class TurnOrb(context: Context) : FrameLayout(context) {
         glow.visibility = if (turn.speakNow) View.VISIBLE else View.GONE
         ring.show(turn, countdown, percent)
         content.visibility = if (shown == Disc.Own) View.GONE else View.VISIBLE
-        content.show(shown, raised = hasMark(turn))
+        content.show(shown, raised = showMark && hasMark(turn))
     }
 
     companion object {
@@ -120,8 +120,8 @@ private class GlowView(context: Context) : View(context) {
     override fun onDraw(canvas: Canvas) = canvas.drawCircle(240f, 240f, 260f, paint)
 }
 
-/** The double ring and the mark. */
-private class RingView(context: Context) : View(context) {
+/** The double ring and, on guided voice screens, the mark. */
+private class RingView(context: Context, private val showMark: Boolean) : View(context) {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val bounds = RectF()
     private val mark = MarkPainter(context)
@@ -174,13 +174,14 @@ private class RingView(context: Context) : View(context) {
             Turn.GO -> {
                 rim(canvas, color, 1f, 14f)
                 circle(canvas, color, .4f, 222f, 4f)
+                moving = showMark
             }
             else -> {
                 rings(canvas, color, 1f, .4f)
                 moving = false
             }
         }
-        if (hasMark(turn)) mark.draw(canvas, 240f, 371f, turn)
+        if (showMark && hasMark(turn)) mark.draw(canvas, 240f, 371f, turn)
         if (moving) postInvalidateDelayed(FRAME_MS)
     }
 

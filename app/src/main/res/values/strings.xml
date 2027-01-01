@@ -173,8 +173,8 @@
 
     <!-- The call -->
     <string name="call_waking_big">Waking up\nMuse</string>
-    <string name="call_waking_hint">Speak when [mic]appears in 5–15 seconds</string>
-    <string name="call_connecting_hint">Speak when [mic]appears</string>
+    <string name="call_waking_hint">Speak when the ring turns blue in 5–15 seconds</string>
+    <string name="call_connecting_hint">Speak when the ring turns blue</string>
     <string name="call_ends_in">Ending in %1$d seconds</string>
     <string name="call_goes_on">Speak to continue</string>
 
