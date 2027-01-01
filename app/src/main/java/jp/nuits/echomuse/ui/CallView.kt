@@ -21,9 +21,9 @@ import jp.nuits.echomuse.service.EchoMuseUiState
 import jp.nuits.echomuse.service.Turn
 import jp.nuits.echomuse.service.callTurn
 
-/** The ordinary call. Circle, mark and turn line are the same as on every other voice screen. */
+/** The ordinary call. The ring and turn line show whose turn it is without covering Muse inside the circle. */
 internal class CallView(context: Context) : FrameLayout(context) {
-    val orb = TurnOrb(context)
+    val orb = TurnOrb(context, showMark = false)
     private val name = context.text("", 24, Tone.text2, bold = true)
     private val mode = context.text("", 18, Tone.text3, gravity = Gravity.END or Gravity.CENTER_VERTICAL)
     private val say = context.text("", 24, bold = true).apply { accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE }
@@ -133,13 +133,12 @@ internal class CallView(context: Context) : FrameLayout(context) {
             waiting -> context.getString(R.string.stage_connect_big)
             else -> ""
         })
-        val line = when {
+        set(hint, when {
             muted -> context.getString(R.string.stage_muted_hint)
             waking -> context.getString(R.string.call_waking_hint)
             waiting -> context.getString(R.string.call_connecting_hint)
             else -> ""
-        }
-        if (hint.text.toString() != line) hint.text = context.withMic(line)
+        })
 
         val words = if (waiting || muted) "" else st.transcriptText
         val userParts = if (waiting || muted) emptyList() else st.transcriptUserParts

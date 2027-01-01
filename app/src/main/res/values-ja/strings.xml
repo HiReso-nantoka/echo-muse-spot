@@ -172,8 +172,8 @@
 
     <!-- The call -->
     <string name="call_waking_big">Museを\n起こしています</string>
-    <string name="call_waking_hint">5〜15秒後、[mic]が出たら話せます</string>
-    <string name="call_connecting_hint">[mic]が出たら話してください</string>
+    <string name="call_waking_hint">5〜15秒後、輪が水色になったら話せます</string>
+    <string name="call_connecting_hint">輪が水色になったら話してください</string>
     <string name="call_ends_in">あと%1$d秒で終わります</string>
     <string name="call_goes_on">話すと続きます</string>
 

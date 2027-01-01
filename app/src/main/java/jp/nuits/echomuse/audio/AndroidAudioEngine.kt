@@ -37,13 +37,13 @@ object EarconPlayer {
         )
     }
 
-    /** "Speak now". The same two rising tones start every recording in [WakeCuePlayer]. */
+    /** "Speak now", kept soft so repeated turn switches do not overpower Muse's voice. */
     private val turnChimePcm: ByteArray by lazy {
         synthesize(
             totalDurationMs = 190,
             tones = listOf(
-                ToneSpec(freqHz = 659.25, durationMs = 80, startOffsetMs = 0, amplitude = 0.40, decayRate = 11.0),
-                ToneSpec(freqHz = 880.00, durationMs = 110, startOffsetMs = 70, amplitude = 0.46, decayRate = 10.0),
+                ToneSpec(freqHz = 659.25, durationMs = 80, startOffsetMs = 0, amplitude = 0.13, decayRate = 11.0),
+                ToneSpec(freqHz = 880.00, durationMs = 110, startOffsetMs = 70, amplitude = 0.15, decayRate = 10.0),
             ),
         )
     }
