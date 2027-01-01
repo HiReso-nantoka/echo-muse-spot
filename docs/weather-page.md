@@ -45,3 +45,14 @@ strength is visible. Settings > 空の背景 toggles it (off restores the
 lake image). Animation is ~20 fps with ≤90 particles, slows under
 auto-dim, and stops (static frame) in manual night mode. Logic:
 `SkyPolicy` in `ui/SkyBackground.kt`, tested by `SkyPolicyTest`.
+
+## Weather detail page (beta.17)
+
+Left swipe from standby opens the weather page (right swipe returns);
+tapping the standby weather icon opens it too, even when Space swipe
+pages omit weather. The page shows the fixed home place (resolved
+privately by Muse at sync time; only home/other kind is stored),
+current temperature, feels-like, humidity, today high/low and rain
+probability, wind speed/direction, the next hours at 3-hour steps,
+tomorrow, and sunrise/sunset. Open-Meteo data is cached 30 minutes
+(`weather_cache2`).

@@ -43,7 +43,11 @@ internal data class SpaceLocation(
     val kind: String,
     val name: String,
     val note: String,
-    /** Concrete place query (city name) when name is generic like 現在地. */
+    /**
+     * Concrete place query. For kind=other this is the authored place; for
+     * kind=home it is only Muse's transient resolvedQuery injected into the
+     * sync payload, never an address stored in the Space/sample.
+     */
     val query: String = "",
     val lat: Double? = null,
     val lon: Double? = null,
@@ -89,10 +93,10 @@ internal data class SpaceSettingsData(
     fun weatherPlaceCandidate(): WeatherPlace? {
         val chosen = weatherLocations.firstOrNull { it.id == weatherActiveLocationId }
             ?: weatherLocations.firstOrNull { it.kind == "home" }
-            ?: weatherLocations.firstOrNull { it.kind == "current" }
+            ?: weatherLocations.firstOrNull { it.kind == "other" }
             ?: weatherLocations.firstOrNull()
             ?: return null
-        if (chosen.kind !in setOf("home", "custom", "current", "") &&
+        if (chosen.kind !in setOf("home", "other", "") &&
             chosen.id != weatherActiveLocationId
         ) return null
         val query = chosen.query.trim()
@@ -379,7 +383,7 @@ internal object SpaceSettings {
                 }
             }
             if (changed) {
-                edit.remove("weather_cache").remove("weather_cache_at").apply()
+                edit.remove("weather_cache").remove("weather_cache2").remove("weather_cache_at").apply()
             }
             appliedFields += "weather.city"
         }
@@ -561,17 +565,48 @@ internal object SpaceSettings {
                             else -> null
                         }
                     }
+                val rawKind = l.optString("kind", "").trim().lowercase().take(24)
+                val id = l.optString("id", "").trim().take(48)
+                val name = l.optString("name", "").trim().take(64)
+                // Address schema is a category only: home / other. Legacy
+                // custom/current entries are "other". A home entry stores no
+                // address in the Space; Muse resolves the actual place
+                // privately while syncing and injects resolvedQuery (and
+                // optionally resolvedLat/resolvedLon) into that payload only.
+                val kind = when (rawKind) {
+                    "home" -> "home"
+                    "other", "custom", "current" -> "other"
+                    "" -> if (id == "home" || name.lowercase() in setOf("自宅", "home")) {
+                        "home"
+                    } else {
+                        "other"
+                    }
+                    else -> rawKind
+                }
+                fun text(vararg keys: String): String =
+                    keys.firstNotNullOfOrNull { k ->
+                        l.optString(k, "").trim().ifBlank { null }
+                    }?.take(64) ?: ""
                 locations += SpaceLocation(
-                    id = l.optString("id", "").trim().take(48),
-                    kind = l.optString("kind", "").trim().lowercase().take(24),
-                    name = l.optString("name", "").trim().take(64),
+                    id = id,
+                    kind = kind,
+                    name = name,
                     note = l.optString("note", "").trim().take(128),
-                    query = listOf("query", "city", "place", "address")
-                        .firstNotNullOfOrNull { k ->
-                            l.optString(k, "").trim().ifBlank { null }
-                        }?.take(64) ?: "",
-                    lat = num("lat", "latitude"),
-                    lon = num("lon", "lng", "longitude"),
+                    query = if (kind == "home") {
+                        text("resolvedQuery", "resolved_query")
+                    } else {
+                        text("query", "city", "place", "address")
+                    },
+                    lat = if (kind == "home") {
+                        num("resolvedLat", "resolved_lat")
+                    } else {
+                        num("lat", "latitude")
+                    },
+                    lon = if (kind == "home") {
+                        num("resolvedLon", "resolved_lon")
+                    } else {
+                        num("lon", "lng", "longitude")
+                    },
                 )
             }
         }

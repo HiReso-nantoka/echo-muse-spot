@@ -440,6 +440,12 @@
     <string name="cd_sky_background">Animated sky background</string>
     <string name="weather_wind">Wind %1$d km/h</string>
     <string name="weather_range">High %1$d° / Low %2$d°</string>
+    <string name="weather_apparent">Feels %1$d°</string>
+    <string name="weather_humidity">Humidity %1$d%%</string>
+    <string name="weather_precip">Rain %1$d%%</string>
+    <string name="weather_hour">%1$d:00 %2$s %3$d°</string>
+    <string name="weather_tomorrow">Tomorrow %1$s %2$d°/%3$d°</string>
+    <string name="weather_wind_dirs">N,NE,E,SE,S,SW,W,NW</string>
     <string name="settings_row_camera">Camera check</string>
     <string name="settings_action_check">Check</string>
     <string name="camera_check_title">Camera operation check</string>

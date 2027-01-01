@@ -2,6 +2,7 @@ package jp.nuits.echomuse.ui
 
 import android.content.Context
 import android.net.wifi.WifiManager
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
@@ -32,7 +33,17 @@ internal object Weather {
         val windDirDeg: Double? = null,
         val sunriseMs: Long? = null,
         val sunsetMs: Long? = null,
+        val apparentC: Double? = null,
+        val humidityPercent: Int? = null,
+        val precipProbToday: Int? = null,
+        val tomorrowCode: Int? = null,
+        val tomorrowMaxC: Double? = null,
+        val tomorrowMinC: Double? = null,
+        val precipProbTomorrow: Int? = null,
+        val hourly: List<Hour> = emptyList(),
     )
+
+    data class Hour(val hour: Int, val tempC: Double, val code: Int, val precipProb: Int?)
 
     private const val CACHE_MS = 30 * 60 * 1000L
 
@@ -73,19 +84,20 @@ internal object Weather {
     fun fetch(context: Context, language: String): Now? {
         val p = prefs(context)
         val cachedAt = p.getLong("weather_cache_at", 0L)
-        val cached = p.getString("weather_cache", null)?.let { parse(it) }
+        val cached = p.getString("weather_cache2", null)?.let { parse(it) }
         if (cached != null && System.currentTimeMillis() - cachedAt < CACHE_MS) return cached
         return try {
             val latLon = resolvePlace(context, language) ?: return cached
             val url = "https://api.open-meteo.com/v1/forecast" +
                 "?latitude=${latLon.first}&longitude=${latLon.second}" +
-                "&current=temperature_2m,weather_code,is_day,wind_speed_10m,wind_direction_10m" +
-                "&daily=weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset" +
+                "&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,is_day,wind_speed_10m,wind_direction_10m" +
+                "&hourly=temperature_2m,weather_code,precipitation_probability" +
+                "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset" +
                 "&timezone=auto&forecast_days=2"
             val json = get(url)
             val now = parseForecast(json, latLon.third) ?: return cached
             p.edit()
-                .putString("weather_cache", serialize(now))
+                .putString("weather_cache2", serialize(now))
                 .putLong("weather_cache_at", System.currentTimeMillis())
                 .apply()
             now
@@ -137,7 +149,42 @@ internal object Weather {
                 root.optLong("utc_offset_seconds", 0L)),
             sunsetMs = sunTimeMs(daily?.optJSONArray("sunset")?.optString(0),
                 root.optLong("utc_offset_seconds", 0L)),
+            apparentC = current.optDouble("apparent_temperature", Double.NaN)
+                .takeIf { !it.isNaN() },
+            humidityPercent = current.optInt("relative_humidity_2m", -1)
+                .takeIf { it in 0..100 },
+            precipProbToday = daily?.optJSONArray("precipitation_probability_max")
+                ?.optInt(0, -1)?.takeIf { it in 0..100 },
+            tomorrowCode = daily?.optJSONArray("weather_code")
+                ?.optInt(1, -1)?.takeIf { it >= 0 },
+            tomorrowMaxC = daily?.optJSONArray("temperature_2m_max")?.optDouble(1)
+                ?.takeIf { !it.isNaN() },
+            tomorrowMinC = daily?.optJSONArray("temperature_2m_min")?.optDouble(1)
+                ?.takeIf { !it.isNaN() },
+            precipProbTomorrow = daily?.optJSONArray("precipitation_probability_max")
+                ?.optInt(1, -1)?.takeIf { it in 0..100 },
+            hourly = parseHourly(root, current.optString("time", "")),
         )
+    }
+
+    /** Next hours at 3-hour steps, starting after the current hour. */
+    private fun parseHourly(root: JSONObject, currentTime: String): List<Hour> {
+        val hourly = root.optJSONObject("hourly") ?: return emptyList()
+        val times = hourly.optJSONArray("time") ?: return emptyList()
+        val temps = hourly.optJSONArray("temperature_2m")
+        val codes = hourly.optJSONArray("weather_code")
+        val probs = hourly.optJSONArray("precipitation_probability")
+        var start = 0
+        while (start < times.length() && times.optString(start) <= currentTime) start++
+        return (0 until 4).mapNotNull { step ->
+            val i = start + step * 3
+            if (i >= times.length()) null else Hour(
+                hour = times.optString(i).substringAfter('T').take(2).toIntOrNull() ?: return@mapNotNull null,
+                tempC = temps?.optDouble(i, Double.NaN) ?: Double.NaN,
+                code = codes?.optInt(i, -1) ?: -1,
+                precipProb = probs?.optInt(i, -1)?.takeIf { it in 0..100 },
+            )
+        }.filter { !it.tempC.isNaN() }
     }
 
     /** Open-Meteo local ISO time ("2027-01-01T06:51") + UTC offset → epoch ms. */
@@ -156,6 +203,19 @@ internal object Weather {
         n.todayMaxC?.let { put("max", it) }; n.todayMinC?.let { put("min", it) }
         n.windKmh?.let { put("wind", it) }; n.windDirDeg?.let { put("windDir", it) }
         n.sunriseMs?.let { put("sunrise", it) }; n.sunsetMs?.let { put("sunset", it) }
+        n.apparentC?.let { put("apparent", it) }
+        n.humidityPercent?.let { put("humidity", it) }
+        n.precipProbToday?.let { put("precipToday", it) }
+        n.tomorrowCode?.let { put("tomorrowCode", it) }
+        n.tomorrowMaxC?.let { put("tomorrowMax", it) }
+        n.tomorrowMinC?.let { put("tomorrowMin", it) }
+        n.precipProbTomorrow?.let { put("precipTomorrow", it) }
+        put("hourly", JSONArray().apply {
+            n.hourly.forEach { h -> put(JSONObject().apply {
+                put("hour", h.hour); put("temp", h.tempC); put("code", h.code)
+                h.precipProb?.let { put("precip", it) }
+            }) }
+        })
     }.toString()
 
     private fun parse(s: String): Now? = try {
@@ -167,10 +227,26 @@ internal object Weather {
             if (o.has("wind")) o.getDouble("wind") else null,
             if (o.has("windDir")) o.getDouble("windDir") else null,
             if (o.has("sunrise")) o.getLong("sunrise") else null,
-            if (o.has("sunset")) o.getLong("sunset") else null)
+            if (o.has("sunset")) o.getLong("sunset") else null,
+            if (o.has("apparent")) o.getDouble("apparent") else null,
+            if (o.has("humidity")) o.getInt("humidity") else null,
+            if (o.has("precipToday")) o.getInt("precipToday") else null,
+            if (o.has("tomorrowCode")) o.getInt("tomorrowCode") else null,
+            if (o.has("tomorrowMax")) o.getDouble("tomorrowMax") else null,
+            if (o.has("tomorrowMin")) o.getDouble("tomorrowMin") else null,
+            if (o.has("precipTomorrow")) o.getInt("precipTomorrow") else null,
+            hourly = o.optJSONArray("hourly")?.let { arr ->
+                (0 until arr.length()).mapNotNull { i ->
+                    arr.optJSONObject(i)?.let { h -> Hour(
+                        h.getInt("hour"), h.getDouble("temp"), h.optInt("code", -1),
+                        if (h.has("precip")) h.getInt("precip") else null,
+                    ) }
+                }
+            } ?: emptyList())
     } catch (e: Exception) { null }
 
     fun clearCache(context: Context) {
-        prefs(context).edit().remove("weather_cache").remove("weather_cache_at").apply()
+        prefs(context).edit().remove("weather_cache").remove("weather_cache2")
+            .remove("weather_cache_at").apply()
     }
 }

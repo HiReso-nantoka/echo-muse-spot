@@ -1150,8 +1150,10 @@ class MainActivity : Activity() {
         // tap (below the threshold) passes through untouched.
         val swipeable = ::standbyContainer.isInitialized && standbyContainer.isShown &&
             settingsOverlay.visibility != View.VISIBLE &&
-            currentSpace?.weatherSwipeEnabled != false &&
-            swipePageIds().isNotEmpty()
+            (currentSpace?.weatherSwipeEnabled != false &&
+                swipePageIds().isNotEmpty() ||
+                (::weatherPanel.isInitialized &&
+                    weatherPanel.visibility == View.VISIBLE))
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 swipeTracking = swipeable
@@ -1201,11 +1203,12 @@ class MainActivity : Activity() {
         setBackgroundColor(0xFF11172E.toInt())
         isClickable = true
         place(label(getString(R.string.weather_title), r(40, 32), true),
-            r(80, 90), r(60, 70), r(800, 300), r(60, 48))
-        weatherDetailView = label(getString(R.string.weather_placeholder), r(26, 20)).apply {
+            r(80, 90), r(40, 48), r(800, 300), r(60, 44))
+        weatherDetailView = label(getString(R.string.weather_placeholder), r(26, 21)).apply {
             setTextColor(0xFFB4C1DF.toInt())
+            setLineSpacing(4f, 1.15f)
         }
-        place(weatherDetailView!!, r(80, 70), r(170, 170), r(800, 340), r(120, 110))
+        place(weatherDetailView!!, r(80, 55), r(120, 104), r(800, 370), r(270, 282))
         place(label(getString(R.string.weather_hint), r(20, 16)).apply {
             setTextColor(0xFFB4C1DF.toInt())
         }, r(80, 110), r(400, 392), r(800, 260), r(40, 32))
@@ -1410,8 +1413,11 @@ class MainActivity : Activity() {
             weatherIconView = label("☁\n--°", 20).apply {
                 setTextColor(0xFFB4C1DF.toInt())
                 alpha = 0.85f
+                isClickable = true
+                contentDescription = getString(R.string.weather_title)
+                setOnClickListener { showWeatherPage() }
             }
-            panel.place(weatherIconView!!, 34, 150, 72, 60)
+            panel.place(weatherIconView!!, 24, 144, 92, 72)
             registerSpaceElement("weatherIcon", weatherIconView!!, weatherIconView!!)
         }
         talk = label("", r(25, 22), true).apply {
@@ -2641,17 +2647,74 @@ class MainActivity : Activity() {
             skyBackgroundView?.setWeather(now)
             if (now != null && !now.tempC.isNaN()) {
                 weatherIconView?.text = "${now.icon}\n${now.tempC.toInt()}°"
-                val range = if (now.todayMaxC != null && now.todayMinC != null) {
-                    "\n" + getString(R.string.weather_range, now.todayMaxC.toInt(), now.todayMinC.toInt())
-                } else ""
-                val wind = now.windKmh?.let {
-                    "\n" + getString(R.string.weather_wind, it.toInt())
-                } ?: ""
-                weatherDetailView?.text =
-                    "${now.icon} ${now.tempC.toInt()}°C$range$wind" +
-                        if (now.place.isNotEmpty()) "\n${now.place}" else ""
+                weatherDetailView?.text = weatherDetailText(now)
             }
         }
+    }
+
+
+    private fun weatherDetailText(now: Weather.Now): String {
+        val lines = mutableListOf<String>()
+        lines += "${now.icon} ${now.tempC.toInt()}°C" +
+            if (now.place.isNotEmpty()) "  ${now.place}" else ""
+        val feels = now.apparentC?.let {
+            getString(R.string.weather_apparent, it.toInt())
+        }
+        val humidity = now.humidityPercent?.let {
+            getString(R.string.weather_humidity, it)
+        }
+        listOfNotNull(feels, humidity).takeIf { it.isNotEmpty() }
+            ?.let { lines += it.joinToString(" · ") }
+        if (now.todayMaxC != null && now.todayMinC != null) {
+            var line = getString(
+                R.string.weather_range, now.todayMaxC.toInt(), now.todayMinC.toInt(),
+            )
+            now.precipProbToday?.let {
+                line += " · " + getString(R.string.weather_precip, it)
+            }
+            lines += line
+        }
+        now.windKmh?.let { kmh ->
+            var line = getString(R.string.weather_wind, kmh.toInt())
+            now.windDirDeg?.let { deg ->
+                val dirs = getString(R.string.weather_wind_dirs).split(",")
+                if (dirs.size == 8) {
+                    line += " " + dirs[(((deg % 360) + 22.5) / 45).toInt() % 8]
+                }
+            }
+            lines += line
+        }
+        if (now.hourly.isNotEmpty()) {
+            lines += now.hourly.joinToString("  ") { h ->
+                val prob = h.precipProb?.let { " $it%" } ?: ""
+                getString(
+                    R.string.weather_hour, h.hour,
+                    Weather.iconFor(h.code, h.hour in 6..17), h.tempC.toInt(),
+                ) + prob
+            }
+        }
+        if (now.tomorrowMaxC != null && now.tomorrowMinC != null) {
+            var line = getString(
+                R.string.weather_tomorrow,
+                now.tomorrowCode?.let { Weather.iconFor(it, true) } ?: "",
+                now.tomorrowMaxC.toInt(), now.tomorrowMinC.toInt(),
+            )
+            now.precipProbTomorrow?.let {
+                line += " · " + getString(R.string.weather_precip, it)
+            }
+            lines += line
+        }
+        val sunFmt = DateTimeFormatter.ofPattern("HH:mm")
+        val zone = ZoneId.of("Asia/Tokyo")
+        val sunrise = now.sunriseMs?.let {
+            "☀ " + sunFmt.format(java.time.Instant.ofEpochMilli(it).atZone(zone))
+        }
+        val sunset = now.sunsetMs?.let {
+            "☾ " + sunFmt.format(java.time.Instant.ofEpochMilli(it).atZone(zone))
+        }
+        listOfNotNull(sunrise, sunset).takeIf { it.isNotEmpty() }
+            ?.let { lines += it.joinToString(" · ") }
+        return lines.joinToString("\n")
     }
 
     private fun showWeatherSettingsDialog() {
@@ -2968,6 +3031,22 @@ class MainActivity : Activity() {
         }
         val target = if (show) View.VISIBLE else View.GONE
         if (badge.visibility != target) badge.visibility = target
+    }
+
+    /** Weather icon tap: open the weather page even if swipe pages omit it. */
+    private fun showWeatherPage() {
+        val index = swipePageIds().indexOf("weather")
+        if (index >= 0) {
+            showPage(index)
+            return
+        }
+        currentPageIndex = -1
+        if (!::weatherPanel.isInitialized) return
+        weatherPanel.visibility = View.VISIBLE
+        pagePanel.visibility = View.GONE
+        lastWeatherMinute = -1
+        refreshWeather()
+        updatePageIndicator()
     }
 
     private fun showPage(index: Int) {

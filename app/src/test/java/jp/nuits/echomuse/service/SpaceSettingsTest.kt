@@ -128,6 +128,40 @@ class SpaceSettingsTest {
         assertEquals(140.0, place.lon!!, 0.001)
     }
 
+    @Test fun homeLocationIsCategoryOnlyUntilMuseResolvesIt() {
+        val settings = JSONObject(
+            """
+            {"weather":{"activeLocationId":"home","locations":[
+              {"id":"home","kind":"home","name":"自宅",
+               "query":"Stored Address Must Not Be Used","lat":1.0,"lon":2.0}
+            ]}}
+            """.trimIndent(),
+        )
+        var data = SpaceSettings.parse(settings, 4L, "")
+        assertEquals("home", data.weatherLocations.single().kind)
+        assertNull(data.weatherPlaceCandidate())
+
+        val home = settings.getJSONObject("weather")
+            .getJSONArray("locations").getJSONObject(0)
+        home.put("resolvedQuery", "Resolved City")
+        data = SpaceSettings.parse(settings, 5L, "")
+        assertEquals("Resolved City", data.weatherPlaceCandidate()?.city)
+        assertNull(data.weatherPlaceCandidate()?.lat)
+    }
+
+    @Test fun otherLocationUsesAuthoredPlaceAndLegacyKindsNormalize() {
+        val settings = JSONObject(
+            """
+            {"weather":{"activeLocationId":"office","locations":[
+              {"id":"office","kind":"custom","name":"職場","query":"Example Town"}
+            ]}}
+            """.trimIndent(),
+        )
+        val data = SpaceSettings.parse(settings, 6L, "")
+        assertEquals("other", data.weatherLocations.single().kind)
+        assertEquals("Example Town", data.weatherPlaceCandidate()?.city)
+    }
+
     @Test fun settingsOrderAndLanguage() {
         val settings = JSONObject(
             """
