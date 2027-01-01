@@ -5,8 +5,16 @@ plugins {
     id("com.android.application")
 }
 
+val appVersion = "0.2.0"
+val appVersionParts = Regex("""^(\d+)\.(\d+)\.(\d+)$""").matchEntire(appVersion)
+    ?.groupValues?.drop(1)?.map(String::toInt)
+    ?: error("appVersion must be X.Y.Z: $appVersion")
+check(appVersionParts.all { it in 0..99 }) { "Each appVersion segment must be 0..99: $appVersion" }
+val appVersionCode = appVersionParts[0] * 10_000 + appVersionParts[1] * 100 + appVersionParts[2]
+check(appVersionCode >= 1) { "appVersionCode must be >= 1: $appVersion" }
+
 val museGadgetSdkVersion = "v0.5.1"
-val customWakeVersion = "v0.2.3"
+val customWakeVersion = "v0.2.4"
 val ortVersion = "1.24.3"
 
 // Fetch immutable openWakeWord ONNX feature-extraction models & ONNX Runtime notices at build time
@@ -64,9 +72,11 @@ android {
         minSdk = 28
         targetSdk = 34
         ndk { abiFilters += listOf("armeabi-v7a", "arm64-v8a") }
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = appVersionCode
+        versionName = appVersion
+        buildConfigField("String", "APP_VERSION", "\"v$appVersion\"")
         buildConfigField("String", "MUSE_GADGET_SDK_VERSION", "\"$museGadgetSdkVersion\"")
+        buildConfigField("String", "CUSTOM_WAKE_VERSION", "\"$customWakeVersion\"")
     }
 
     buildFeatures {

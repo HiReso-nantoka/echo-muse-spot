@@ -43,6 +43,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import jp.nuits.echomuse.service.ChatTargets
 import java.io.File
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -68,7 +69,10 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 class MainActivity : Activity() {
-    private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val uiExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        Log.e("EchoMuse", "Unhandled UI coroutine exception", throwable)
+    }
+    private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + uiExceptionHandler)
     private var clockJob: Job? = null
 
     private lateinit var rootFrame: FrameLayout
@@ -275,10 +279,10 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        resumed = false
         voiceFlow.close()
         settings.pause()
         EchoMuseRuntime.commandPermissions.openSettings = null
-        resumed = false
         super.onPause()
         walk.stop()
         releaseClip()
@@ -364,9 +368,16 @@ class MainActivity : Activity() {
         setupContainer = buildSetupLayout()
         suspendedPanel = buildSuspendedLayout()
         val engine = EchoMuseRuntime.requireWakeEngine()
-        tokenEntry = TokenEntryView(this)
-        settings = SettingsView(this, uiScope, engine, flow = { voiceFlow }, enterToken = tokenEntry::open)
-        voiceFlow = VoiceFlow(this, uiScope, engine) { exit ->
+        val syncOverlay = {
+            if (!rendering) {
+                if (resumed) renderState(EchoMuseRuntime.state.value) else if (hasOpenOverlay()) releaseClip()
+            }
+        }
+        tokenEntry = TokenEntryView(this, onOpenChanged = syncOverlay)
+        settings = SettingsView(
+            this, uiScope, engine, flow = { voiceFlow }, enterToken = tokenEntry::open, onOpenChanged = syncOverlay,
+        )
+        voiceFlow = VoiceFlow(this, uiScope, engine, onOpenChanged = syncOverlay) { exit ->
             when (exit) {
                 VoiceFlow.Exit.BACK -> settings.render(EchoMuseRuntime.state.value)
                 VoiceFlow.Exit.VOICES -> settings.open(SettingsView.Page.VOICES)
@@ -637,8 +648,19 @@ class MainActivity : Activity() {
 
     private var lastAppliedDimBrightness: Boolean? = null
     private var lastRenderedStage: ScreenStage? = null
+    private var rendering = false
 
     private fun renderState(st: EchoMuseUiState) {
+        if (rendering) return
+        rendering = true
+        try {
+            renderStateLocked(st)
+        } finally {
+            rendering = false
+        }
+    }
+
+    private fun renderStateLocked(st: EchoMuseUiState) {
         val stage = st.effectiveStage
         if (st.setupOverrideStep == 3 && settings.isPairing) {
             // Pairing again from the settings ends where it started, not in the first-time setup.
@@ -676,29 +698,33 @@ class MainActivity : Activity() {
         callContainer.visibility = if (stage == ScreenStage.CALL) View.VISIBLE else View.GONE
         setupContainer.visibility = if (stage == ScreenStage.SETUP) View.VISIBLE else View.GONE
 
-        if (stage != ScreenStage.STANDBY || showSuspended) walk.stop()
+        if (stage == ScreenStage.STANDBY) {
+            val pending = st.pendingWakeEnrollment
+            if (resumed && pending != null && st.isPaired && !voiceFlow.isOpen) {
+                EchoMuseRuntime.consumePendingWakeEnrollment(pending.id)?.let { request ->
+                    settings.close()
+                    voiceFlow.continueFromCall(request)
+                }
+            }
+        }
+
+        val overlayOpen = hasOpenOverlay()
+        if (stage != ScreenStage.STANDBY || showSuspended || overlayOpen) walk.stop()
         // Live H.264 and avatar clips share the hardware decoder, so release the clip first.
-        if (stage == ScreenStage.SETUP || (stage == ScreenStage.CALL && st.videoCallEnabled)) releaseClip()
+        if (stage == ScreenStage.SETUP || (stage == ScreenStage.CALL && st.videoCallEnabled) || overlayOpen) releaseClip()
         ensureStillBitmapLoaded(st.avatarAssets)
 
         when (stage) {
-            ScreenStage.STANDBY -> {
-                if (!showSuspended) renderStandby(st) else releaseClip()
-                val pending = st.pendingWakeEnrollment
-                if (pending != null && st.isPaired && !voiceFlow.isOpen) {
-                    EchoMuseRuntime.consumePendingWakeEnrollment(pending.id)?.let { request ->
-                        settings.close()
-                        voiceFlow.continueFromCall(request)
-                    }
-                }
-            }
+            ScreenStage.STANDBY -> if (!showSuspended) renderStandby(st, overlayOpen) else releaseClip()
             ScreenStage.CALL -> renderCall(st)
             ScreenStage.SETUP -> renderSetup(st)
         }
         settings.render(st)
     }
 
-    private fun renderStandby(st: EchoMuseUiState) {
+    private fun hasOpenOverlay(): Boolean = settings.isOpen || voiceFlow.isOpen || tokenEntry.isOpen
+
+    private fun renderStandby(st: EchoMuseUiState, overlayOpen: Boolean) {
         val label = when (val selected = st.chats?.selected) {
             ChatTargets.MAIN -> getString(R.string.app_name)
             null -> getString(R.string.standby_chat_load_error)
@@ -747,7 +773,7 @@ class MainActivity : Activity() {
             } else {
                 standbyAvatarImage.visibility = View.GONE
             }
-            showClip(standbyAvatarVideo, st.avatarAssets.idleClip, st.avatarAssets)
+            if (overlayOpen) releaseClip() else showClip(standbyAvatarVideo, st.avatarAssets.idleClip, st.avatarAssets)
             standbyPrimaryCard.setOnClickListener {
                 EchoMuseRuntime.startVoiceCall()
             }

@@ -24,6 +24,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -313,76 +314,123 @@ object EchoMuseRuntime {
             cancelTraining()
             clearCustomTrainedSignature()
         },
+        onStandardSelected = { synchronized(trainingLock) { selectWhenTrained = false } },
     )
 
-    private var trainingJob: Job? = null
-    @Volatile
+    private val trainingLock = Any()
+    private var activeTrainingJob: Job? = null
+    private var runningTrainingJob: Job? = null
     private var selectWhenTrained = false
     private var trainingPaused = false
 
     /** Trains in the background and keeps going when the screen that started it is closed. */
     fun trainInBackground(modelNumber: Int, select: Boolean = false) {
         val engine = wakeEngine ?: return
-        val previous = trainingJob
-        previous?.cancel()
-        selectWhenTrained = selectWhenTrained || select
-        trainingPaused = false
-        _state.update { it.copy(trainingPercent = 0, trainingFailed = false) }
-        trainingJob = scope.launch {
-            previous?.join()
+        val oldActive: Job?
+        val previous: Job?
+        val job: Job
+        synchronized(trainingLock) {
+            oldActive = activeTrainingJob
+            previous = runningTrainingJob
+            selectWhenTrained = selectWhenTrained || select
+            trainingPaused = false
             _state.update { it.copy(trainingPercent = 0, trainingFailed = false) }
-            try {
-                val profile = engine.store.library.profileOrNull(modelNumber) ?: run {
-                    selectWhenTrained = false
-                    _state.update { it.copy(trainingPercent = null) }
-                    return@launch
+            job = scope.launch(start = CoroutineStart.LAZY) {
+                val self = coroutineContext[Job]
+                try {
+                    previous?.join()
+                    ensureActive()
+                    synchronized(trainingLock) {
+                        if (activeTrainingJob !== self) return@launch
+                        _state.update { it.copy(trainingPercent = 0, trainingFailed = false) }
+                    }
+                    val profile = engine.store.library.profileOrNull(modelNumber) ?: run {
+                        synchronized(trainingLock) { if (activeTrainingJob === self) selectWhenTrained = false }
+                        return@launch
+                    }
+                    val level = profile.sensitivityLevel
+                        .coerceIn(WakeSensitivity.MIN_LEVEL, WakeSensitivity.MAX_LEVEL)
+                    val candidate = engine.trainOnDevice(modelNumber = modelNumber) { percent ->
+                        if (isActive) {
+                            synchronized(trainingLock) {
+                                if (activeTrainingJob === self) {
+                                    _state.update { it.copy(trainingPercent = percent) }
+                                }
+                            }
+                        }
+                    }
+                    ensureActive()
+                    if (engine.store.library.profileOrNull(modelNumber) == null) {
+                        synchronized(trainingLock) { if (activeTrainingJob === self) selectWhenTrained = false }
+                        return@launch
+                    }
+                    val cutoff = WakeSensitivity.thresholdForLevel(candidate.evaluation.recommendedThreshold, level)
+                    val shouldSelect = synchronized(trainingLock) {
+                        if (activeTrainingJob !== self) return@launch
+                        selectWhenTrained.also { selectWhenTrained = false }
+                    }
+                    val updated = engine.applyTrainedCandidate(candidate, cutoff, level, select = shouldSelect)
+                    markCustomProfileTrained(updated.profile(modelNumber), updated.householdSounds.size)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Wake-word training failed: ${t.message}")
+                    synchronized(trainingLock) {
+                        if (activeTrainingJob === self) {
+                            selectWhenTrained = false
+                            _state.update { it.copy(trainingPercent = null, trainingFailed = true) }
+                        }
+                    }
+                } finally {
+                    synchronized(trainingLock) {
+                        if (runningTrainingJob === self) runningTrainingJob = null
+                        if (activeTrainingJob === self) {
+                            activeTrainingJob = null
+                            _state.update { it.copy(trainingPercent = null) }
+                        }
+                    }
                 }
-                val level = profile.sensitivityLevel
-                    .coerceIn(WakeSensitivity.MIN_LEVEL, WakeSensitivity.MAX_LEVEL)
-                val candidate = engine.trainOnDevice(modelNumber = modelNumber) { percent ->
-                    if (isActive) _state.update { it.copy(trainingPercent = percent) }
-                }
-                ensureActive()
-                if (engine.store.library.profileOrNull(modelNumber) == null) {
-                    selectWhenTrained = false
-                    _state.update { it.copy(trainingPercent = null) }
-                    return@launch
-                }
-                val cutoff = WakeSensitivity.thresholdForLevel(candidate.evaluation.recommendedThreshold, level)
-                val updated = engine.applyTrainedCandidate(candidate, cutoff, level)
-                markCustomProfileTrained(updated.profile(modelNumber), updated.householdSounds.size)
-                if (selectWhenTrained) engine.selectProfile(modelNumber)
-                selectWhenTrained = false
-                _state.update { it.copy(trainingPercent = null) }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.w(TAG, "Wake-word training failed: ${e.message}")
-                _state.update { it.copy(trainingPercent = null, trainingFailed = true) }
             }
+            activeTrainingJob = job
+            runningTrainingJob = job
         }
+        oldActive?.cancel()
+        previous?.cancel()
+        job.start()
     }
 
     /** Training competes with recording for the processor, so it stops first and [resumeTraining] starts it again. */
     fun pauseTraining() {
-        trainingPaused = trainingPaused || _state.value.trainingPercent != null
-        trainingJob?.cancel()
-        _state.update { it.copy(trainingPercent = null, trainingFailed = false) }
+        val toCancel = synchronized(trainingLock) {
+            trainingPaused = trainingPaused || activeTrainingJob != null || _state.value.trainingPercent != null
+            activeTrainingJob.also {
+                activeTrainingJob = null
+                _state.update { s -> s.copy(trainingPercent = null, trainingFailed = false) }
+            }
+        }
+        toCancel?.cancel()
     }
 
     fun resumeTraining() {
-        if (!trainingPaused) return
-        trainingPaused = false
+        val shouldResume = synchronized(trainingLock) {
+            trainingPaused.also { trainingPaused = false }
+        }
+        if (!shouldResume) return
         wakeEngine?.store?.library?.primaryCustomProfile()?.let { trainInBackground(it.number) }
     }
 
     /** Stops training permanently when all custom wake-word profiles are cleared or reset. */
     fun cancelTraining() {
-        selectWhenTrained = false
-        trainingPaused = false
-        trainingJob?.cancel()
-        trainingJob = null
-        _state.update { it.copy(trainingPercent = null, trainingFailed = false) }
+        val (active, running) = synchronized(trainingLock) {
+            selectWhenTrained = false
+            trainingPaused = false
+            val pair = activeTrainingJob to runningTrainingJob
+            activeTrainingJob = null
+            _state.update { it.copy(trainingPercent = null, trainingFailed = false) }
+            pair
+        }
+        active?.cancel()
+        running?.cancel()
     }
 
     internal suspend fun awaitCallClosed() {
@@ -395,7 +443,7 @@ object EchoMuseRuntime {
         val profile = engine.store.library.primaryCustomProfile()
         when {
             !custom || profile == null -> {
-                selectWhenTrained = false
+                synchronized(trainingLock) { selectWhenTrained = false }
                 engine.selectProfile(null)
             }
             profile.model != null -> engine.selectProfile(profile.number)
@@ -444,7 +492,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
 - For a new side chat, ask for any missing local name and whether to use it for future calls. Explain that creation sends "$firstMsg" to the new chat and ask permission. If declined, stop. Only after explicit consent call `chat.create` with confirmed=true and select=true for a requested switch (select=false for creation only).
 - Example request "Use a side chat called Living Room from next time" means select Living Room for future calls. If missing, follow the creation steps above. Report success only from the result. Never retry a failed creation automatically.
 - Changing the destination keeps the live call in its original chat. Tell the user to end the call and say their configured wake word or tap to start the next one. The selection persists. History is not copied.
-- Supports `echomuse.health` to inspect `sdk_version`, uptime, memory, and wake-word status.
+- Supports `echomuse.health` to inspect `app_version`, `sdk_version`, `custom_wake_version`, uptime, memory, and wake-word status.
 - Supports `display.card` to pin or clear a short reminder or status note on the ambient clock screen.
 - Supports `sound.play` to play an MP3 file stored on this VM (up to 512 KiB and 30 seconds).
 - Use `audio.set_volume` for media volume and `display.set_brightness` for system brightness. Both take an integer percent (0-100).

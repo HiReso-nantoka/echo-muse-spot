@@ -51,6 +51,7 @@ internal class WakeCommandController(
     private val onEnrollmentRequested: (WakeEnrollmentRequest) -> Unit,
     private val onMemberRemovedRetrain: (modelNumber: Int) -> Unit,
     private val onAllMembersRemoved: () -> Unit = {},
+    private val onStandardSelected: () -> Unit = {},
 ) {
     private val nextEnrollmentId = AtomicLong(0L)
 
@@ -174,7 +175,10 @@ internal class WakeCommandController(
         val mode = (params.opt("mode") as? String)?.trim()?.lowercase()
             ?: throw CommandFailure("invalid_params", "mode must be standard or custom")
         val updated = when (mode) {
-            "standard" -> engine.selectProfile(null)
+            "standard" -> {
+                onStandardSelected()
+                engine.selectProfile(null)
+            }
             "custom" -> {
                 val target = lib.primaryCustomProfile()
                     ?: throw CommandFailure("not_found", "no custom wake word is configured")

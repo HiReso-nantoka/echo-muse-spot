@@ -19,6 +19,7 @@ The Muse Gadget protocol (BLE Community Pairing v5, the `Noise_XX_25519_AESGCM_S
 | `app/src/main/java/jp/nuits/echomuse/ui/` | UI and navigation for the Echo Show 5's 960×480 landscape touchscreen (signal rings around Muse, a two-column layout, burn-in prevention motion, night dimming mode, `SettingsView` for the settings, `VoiceFlow` for naming and recording, `CallView`, `TurnOrb` for whose turn it is to speak, and `WakeScoreChartView`) |
 | `scripts/set-sdk-token.ps1` | Helper script that registers an SDK token (`mgst_...`) and opens BLE pairing from a PC over ADB |
 | `scripts/set-sdk-token.sh` | macOS version of the same helper; reads the token from the clipboard so it does not end up in the shell history |
+| `scripts/tag-version.ps1` | Maintainer script that verifies `appVersion` in `app/build.gradle.kts` on `main` and creates an annotated `vX.Y.Z` Git tag (with optional Dev Notes URLs) |
 | `scripts/gpio-privacy-button.kl` | Key layout definition (`/system/usr/keylayout/gpio-privacy-button.kl`) that maps the microphone mute button on top of the device (`gpio-privacy-button` / `key 116`) to `WAKEUP`, preventing `Generic.kl` from assigning it to `POWER` (screen off and lock) |
 
 The app UI follows the Android device language. English is the default, and Japanese is provided in `res/values-ja/strings.xml`. This document uses the English on-screen labels.

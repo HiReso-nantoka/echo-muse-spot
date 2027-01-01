@@ -33,6 +33,7 @@ import jp.nuits.echomuse.service.primaryCustomProfile
 import jp.nuits.muse.protocol.CommandFailure
 import java.io.IOException
 import java.util.Locale
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -46,6 +47,7 @@ internal class SettingsView(
     private val engine: WakeEngine,
     private val flow: () -> VoiceFlow,
     private val enterToken: () -> Unit,
+    private val onOpenChanged: () -> Unit = {},
 ) : FrameLayout(context) {
     enum class Page(val parent: Page? = null) {
         TALK, WAKE, LINK, TRY(WAKE), VOICES(WAKE), PAIR(LINK), TOKEN(LINK);
@@ -87,7 +89,9 @@ internal class SettingsView(
     // ---------------------------------------------------------------- opening and closing
 
     fun open(next: Page = Page.TALK) {
+        val wasOpen = isOpen
         visibility = View.VISIBLE
+        if (!wasOpen) onOpenChanged()
         go(next)
     }
 
@@ -96,6 +100,7 @@ internal class SettingsView(
         leave()
         dismissDialog()
         visibility = View.GONE
+        onOpenChanged()
     }
 
     fun back() {
@@ -150,7 +155,9 @@ internal class SettingsView(
         scope.launch {
             try {
                 withContext(writing) { write() }
-            } catch (e: IOException) {
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
                 Log.w("EchoMuse", "Wake-word data was not saved: ${e.message}")
                 toast(str(R.string.cw_save_failed))
             }
@@ -183,7 +190,10 @@ internal class SettingsView(
             menu.removeAllViews()
             buildMenu(st)
         }
-        val nextPage = if (page == Page.TRY) listOf(page) else common + listOf(
+        val activeProfile = active()
+        val nextPage = if (page == Page.TRY) {
+            listOf(page, activeProfile?.number, activeProfile?.model?.weightsIdentity, activeProfile?.recommendedThreshold)
+        } else common + listOf(
             page, chatPage, voicePage, selectedVoice, st.callLimitMinutes, st.trainingPercent != null, st.trainingFailed,
             st.hasSdkToken, st.bleName, MuseFace.bitmap, pairingStarted, paired,
             if (page == Page.PAIR) listOf(st.pairingWindowOpen, st.pairingRemainingSec, st.pairingStatusText) else null,
@@ -372,8 +382,12 @@ internal class SettingsView(
         scope.launch {
             try {
                 runtime.changeChat(owner, name, ChatAction.SELECT)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: CommandFailure) {
                 toast(e.message.orEmpty())
+            } catch (e: Exception) {
+                Log.w("EchoMuse", "Chat switch failed: ${e.message}")
             }
         }
     }
@@ -505,9 +519,8 @@ internal class SettingsView(
         }
         change {
             engine.updateLibrary { library ->
-                library.update(profile.number) {
-                    it.copy(threshold = cutoff, sensitivityLevel = WakeSensitivity.levelForThreshold(it.recommendedThreshold, cutoff))
-                }
+                if (library.profileOrNull(profile.number) == null) library
+                else library.update(profile.number) { it.withThreshold(cutoff) }
             }
         }
     }
@@ -519,7 +532,13 @@ internal class SettingsView(
         headerNote(str(R.string.settings_try_note))
         val model = active()?.model
         var sens = sensitivity()
-        if (model != null) engine.startLiveTest(model, sens.cutoff) else runtime.startStandardLiveTest(sens.cutoff)
+        if (model != null) {
+            runtime.stopStandardLiveTest()
+            engine.startLiveTest(model, sens.cutoff)
+        } else {
+            engine.stopLiveTest()
+            runtime.startStandardLiveTest(sens.cutoff)
+        }
         runtime.suppressLiveTestFor(TOUCH_MS)
         val mic = SmallOrb(context)
         val caption = context.text("", 20, bold = true, gravity = Gravity.CENTER)
