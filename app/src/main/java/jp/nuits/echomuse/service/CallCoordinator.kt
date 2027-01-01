@@ -24,6 +24,9 @@ internal class CallCoordinator(
     private var quietSince: Long? = null
     private var loudFrames = 0
     private var hadTurn = false
+    private var working = false
+    /** Keeps listening after the user interrupts a reply instead of returning to older work. */
+    private var interrupted = false
 
     private inline fun updateCall(change: (EchoMuseUiState) -> EchoMuseUiState) {
         _state.update { if (active() && it.callPhase != CallPhase.IDLE) change(it) else it }
@@ -55,6 +58,7 @@ internal class CallCoordinator(
     private fun audioLevel(rms: Int, isSpeaking: Boolean, settleMs: Long) {
         val state = _state.value
         if (isSpeaking) {
+            interrupted = false
             speaking()
             if (state.callPhase != CallPhase.SPEAKING || state.micRms != rms) {
                 updateCall { it.copy(micRms = rms, callPhase = CallPhase.SPEAKING) }
@@ -65,10 +69,17 @@ internal class CallCoordinator(
                 val since = quietSince ?: now().also { quietSince = it }
                 loudFrames = if (rms >= VOICE_RMS) loudFrames + 1 else 0
                 if (loudFrames >= VOICE_FRAMES) {
+                    interrupted = working
                     handOver()
                     hadTurn = true
                 } else if (now() - since >= settleMs) {
-                    handOver()
+                    if (state.callPhase == CallPhase.SPEAKING && working && !interrupted) {
+                        speaking()
+                        updateCall { it.copy(callPhase = CallPhase.THINKING) }
+                        hadTurn = false
+                    } else {
+                        handOver()
+                    }
                 }
             }
         }
@@ -81,6 +92,8 @@ internal class CallCoordinator(
         when (ev) {
             is VoiceCallEvent.Ready -> ready()
             is VoiceCallEvent.WorkingChanged -> {
+                working = ev.working
+                interrupted = false
                 val phase = _state.value.callPhase
                 if (ev.working && phase != CallPhase.SPEAKING) {
                     speaking()
@@ -93,6 +106,7 @@ internal class CallCoordinator(
             is VoiceCallEvent.TranscriptDelta -> {
                 val text = transcript.update(ev.responseId, sanitizeDisplayText(ev.text), final = false)
                 silenceTimer.reply(text.takeLast(32))
+                interrupted = false
                 speaking()
                 updateCall { it.copy(callPhase = CallPhase.SPEAKING, transcriptText = text) }
                 hadTurn = false
@@ -107,6 +121,7 @@ internal class CallCoordinator(
             }
             is VoiceCallEvent.AudioLevel -> audioLevel(ev.micRms, ev.speaking, VOICE_SETTLE_MS)
             is VoiceCallEvent.PlaybackFlushed -> {
+                interrupted = true
                 handOver()
                 signalTurn()
             }
