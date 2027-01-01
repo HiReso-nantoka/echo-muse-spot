@@ -1635,10 +1635,26 @@ class MainActivity : Activity() {
         updateBusy = true
         setUpdateStatus(getString(R.string.update_status_downloading))
         try {
-            val apk = File(File(cacheDir, "updates"), release.apkName)
+            val updatesDir = File(cacheDir, "updates")
+            val apk = File(updatesDir, release.apkName)
             // Fresh download every attempt; never reuse a cached APK, so a
-            // corrupt/partial file from an earlier try cannot stick.
-            apk.delete()
+            // corrupt/partial file from an earlier try cannot stick. Clear
+            // stale update files first so they do not eat the free space
+            // the precheck below measures.
+            updatesDir.listFiles()?.forEach { it.delete() }
+            if (release.apkSize > 0) {
+                val free = AppUpdater.usableBytes(updatesDir)
+                if (free >= 0 && !AppUpdater.hasEnoughSpace(free, release.apkSize)) {
+                    setUpdateStatus(
+                        getString(
+                            R.string.update_status_no_space,
+                            (AppUpdater.requiredFreeBytes(release.apkSize) / (1024 * 1024)).toInt(),
+                            (free / (1024 * 1024)).toInt(),
+                        ),
+                    )
+                    return
+                }
+            }
             var failure: String? = null
             val verified = withContext(Dispatchers.IO) {
                 // Require the published digest; no digest, no install.
@@ -1653,6 +1669,8 @@ class MainActivity : Activity() {
                 for (attempt in 1..3) {
                     if (!AppUpdater.download(release.apkUrl, apk, release.apkSize)) {
                         failure = AppUpdater.lastDownloadError ?: "download"
+                        // Retrying cannot create space.
+                        if (failure.startsWith("insufficient space")) break
                         continue
                     }
                     if (AppUpdater.sha256Hex(apk) != expected) {

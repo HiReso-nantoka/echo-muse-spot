@@ -390,6 +390,7 @@
     <string name="update_status_latest">Up to date</string>
     <string name="update_status_failed">Check failed</string>
     <string name="update_status_verify_failed">Verification failed</string>
+    <string name="update_status_no_space">Not enough space (need %1$dMB, free %2$dMB)</string>
     <string name="update_toast_available">Update v%1$s is available in Settings</string>
     <string name="update_toast_allow_install">Allow installs from this app, then tap Update again</string>
     <string name="notif_boot_channel_name">Echo Muse Boot</string>

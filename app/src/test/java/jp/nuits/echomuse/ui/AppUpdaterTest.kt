@@ -69,6 +69,19 @@ class AppUpdaterTest {
     }
 
     @Test
+    fun freeSpacePrecheckRequiresApkTwicePlusMargin() {
+        val mb = 1024L * 1024
+        // 57MB APK: 57*2 + 32MB margin = 146MB.
+        assertEquals(146 * mb, AppUpdater.requiredFreeBytes(57 * mb))
+        assertTrue(AppUpdater.hasEnoughSpace(146 * mb, 57 * mb))
+        assertFalse(AppUpdater.hasEnoughSpace(145 * mb, 57 * mb))
+        // Large APK: 10% margin (40MB) exceeds the 32MB floor.
+        assertEquals(840 * mb, AppUpdater.requiredFreeBytes(400 * mb))
+        // Unknown size: margin only; Content-Length gate runs later.
+        assertEquals(32 * mb, AppUpdater.requiredFreeBytes(-1))
+    }
+
+    @Test
     fun parsesSha256Text() {
         val digest = "a".repeat(64)
         assertEquals(digest, AppUpdater.parseSha256("$digest  echo-muse-spot.apk\n"))

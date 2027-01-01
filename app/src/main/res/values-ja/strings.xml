@@ -389,6 +389,7 @@
     <string name="update_status_latest">最新です</string>
     <string name="update_status_failed">確認失敗</string>
     <string name="update_status_verify_failed">検証失敗</string>
+    <string name="update_status_no_space">空き不足（要%1$dMB／空き%2$dMB）</string>
     <string name="update_toast_available">設定から v%1$s に更新できます</string>
     <string name="update_toast_allow_install">このアプリからのインストールを許可して、もう一度「更新」を押してください</string>
     <string name="notif_boot_channel_name">Echo Muse 起動</string>

@@ -3,6 +3,7 @@ package jp.nuits.echomuse.ui
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.StatFs
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
@@ -186,6 +187,31 @@ object AppUpdater {
         }
     }.getOrNull()
 
+    /**
+     * Free bytes required before an update download starts: the APK itself,
+     * a second copy for the system installer's staging/extraction, plus a
+     * safety margin (32 MiB or 10% of the APK, whichever is larger).
+     * Unknown size (<=0) requires just the margin; the Content-Length is
+     * re-checked after response headers, before the body is read.
+     */
+    fun requiredFreeBytes(apkSize: Long): Long {
+        val margin = maxOf(32L * 1024 * 1024, if (apkSize > 0) apkSize / 10 else 0)
+        return if (apkSize > 0) apkSize * 2 + margin else margin
+    }
+
+    fun hasEnoughSpace(freeBytes: Long, apkSize: Long): Boolean =
+        freeBytes >= requiredFreeBytes(apkSize)
+
+    /** Usable bytes on the filesystem holding [dir], or -1 if unknown. */
+    fun usableBytes(dir: File): Long = runCatching {
+        dir.mkdirs()
+        StatFs(dir.absolutePath).availableBytes
+    }.getOrDefault(-1)
+
+    fun insufficientSpaceError(freeBytes: Long, apkSize: Long): String =
+        "insufficient space: need ${requiredFreeBytes(apkSize) / (1024 * 1024)}MB" +
+            " free ${freeBytes / (1024 * 1024)}MB"
+
     /** Last download failure detail, for display/diagnostics. */
     @Volatile var lastDownloadError: String? = null
         private set
@@ -202,6 +228,16 @@ object AppUpdater {
         return runCatching {
             dest.parentFile?.mkdirs()
             part.delete()
+            // Precheck before any network traffic when the asset size is
+            // known (GitHub always reports it), so a full device fails
+            // immediately instead of midway through the download/install.
+            if (expectedSize > 0) {
+                val free = usableBytes(dest.parentFile ?: dest)
+                if (free >= 0 && !hasEnoughSpace(free, expectedSize)) {
+                    lastDownloadError = insufficientSpaceError(free, expectedSize)
+                    return false
+                }
+            }
             val connection = open(url)
             try {
                 if (connection.responseCode !in 200..299) {
@@ -209,6 +245,16 @@ object AppUpdater {
                     return false
                 }
                 val contentLength = connection.contentLengthLong
+                // Second gate for unknown/mismatched asset size: headers
+                // are in but the body has not been read yet.
+                val declared = maxOf(contentLength, expectedSize)
+                if (declared > 0) {
+                    val free = usableBytes(dest.parentFile ?: dest)
+                    if (free >= 0 && !hasEnoughSpace(free, declared)) {
+                        lastDownloadError = insufficientSpaceError(free, declared)
+                        return false
+                    }
+                }
                 connection.inputStream.use { input ->
                     part.outputStream().use { output -> input.copyTo(output) }
                 }
