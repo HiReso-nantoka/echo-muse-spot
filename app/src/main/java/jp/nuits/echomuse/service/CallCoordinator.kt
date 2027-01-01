@@ -78,19 +78,76 @@ internal class CallCoordinator(
             is VideoCallEvent.AudioLevel -> audioLevel(ev.micRms, ev.speaking)
         }
     }
+
+    fun onVideoUserLine(line: UserLine) {
+        // A new subscription could repeat messages from before the call.
+        if (!active() || _state.value.callPhase !in talking) return
+        transcript.user(line)
+        showTranscript()
+    }
+
+    /** What Muse replied in a video call. The text can arrive at another time than the voice. */
+    fun onVideoReplyLine(line: ReplyLine) {
+        if (!active() || _state.value.callPhase !in talking) return
+        if (line.done) silenceTimer.reply(line.text)
+        transcript.update(line.id, line.text, final = true)
+        showTranscript()
+    }
+
+    private fun showTranscript() = updateCall {
+        val (text, userParts) = transcript.snapshot()
+        it.copy(transcriptText = text, transcriptUserParts = userParts)
+    }
+
+    private companion object {
+        val talking = setOf(CallPhase.LISTENING, CallPhase.THINKING, CallPhase.SPEAKING)
+    }
 }
 
+/** The captions of a call, oldest first. */
 internal class CallTranscript {
-    private val responses = linkedMapOf<String, String>()
+    private class Entry(val user: Boolean, val text: String)
+
+    private val entries = linkedMapOf<String, Entry>()
     private var anonymous = 0L
 
+    /** Returns the text of all captions. */
+    @Synchronized
     fun update(id: String?, text: String, final: Boolean): String {
         val key = id?.let { "id:$it" } ?: "anonymous:$anonymous"
-        responses[key] = (if (final) text else responses[key].orEmpty() + text).takeLast(2400)
+        put(key, user = false, if (final) text else entries[key]?.text.orEmpty() + text)
         if (id == null && final) anonymous++
-        while (responses.size > 1 && responses.values.drop(1).sumOf { it.length + 2 } >= 2400)
-            responses.remove(responses.keys.first())
-        return responses.values.joinToString("\n\n").takeLast(2400)
+        return snapshot().first
+    }
+
+    @Synchronized
+    fun user(line: UserLine) = put("user:${line.id}", user = true, line.text)
+
+    private fun put(key: String, user: Boolean, text: String) {
+        entries[key] = Entry(user, text.takeLast(MAX_CHARS))
+        while (entries.size > 1 && entries.values.drop(1).sumOf { it.text.length + SEPARATOR.length } >= MAX_CHARS)
+            entries.remove(entries.keys.first())
+    }
+
+    /** The text of all captions, and the parts of it that the user said. */
+    @Synchronized
+    fun snapshot(): Pair<String, List<IntRange>> {
+        val full = entries.values.joinToString(SEPARATOR) { it.text }
+        val cut = maxOf(0, full.length - MAX_CHARS)
+        var start = -cut
+        val parts = buildList {
+            for (entry in entries.values) {
+                val end = start + entry.text.length
+                if (entry.user && end > 0) add(maxOf(0, start) until end)
+                start = end + SEPARATOR.length
+            }
+        }
+        return full.substring(cut) to parts
+    }
+
+    private companion object {
+        const val MAX_CHARS = 2400
+        const val SEPARATOR = "\n\n"
     }
 }
 

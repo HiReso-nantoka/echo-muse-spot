@@ -532,6 +532,7 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
                 },
                 pinnedNotice = if (sameOwner) prev.pinnedNotice else "",
                 transcriptText = if (sameOwner) prev.transcriptText else "",
+                transcriptUserParts = if (sameOwner) prev.transcriptUserParts else emptyList(),
                 linkStatusText = if (pairing == null) {
                     s(R.string.status_unpaired, "Unpaired")
                 } else if (effectiveConnected) {
@@ -799,6 +800,7 @@ Echo Show 5 の呼び方「$existingWakeName」の反応を調整します。今
                 wakeDialogDraft = WakeDialogDraft(mode = mode, wakeName = existingWake),
                 callPhase = CallPhase.CONNECTING,
                 transcriptText = "",
+                transcriptUserParts = emptyList(),
                 hangupSeconds = 0,
                 errorSeverity = ErrorSeverity.NONE,
                 errorMessage = "",
@@ -826,7 +828,7 @@ Echo Show 5 の呼び方「$existingWakeName」の反応を調整します。今
                     Log.i(TAG, "Wake wizard opening reply in ${SystemClock.elapsedRealtime() - wizStart}ms (msgId=${reply.messageId}, len=${openingText.length})")
                     _state.update {
                         if (it.wakeDialogDraft != null) {
-                            it.copy(callPhase = CallPhase.SPEAKING, transcriptText = openingText)
+                            it.copy(callPhase = CallPhase.SPEAKING, transcriptText = openingText, transcriptUserParts = emptyList())
                         } else it
                     }
                     val mp3 = withContext(Dispatchers.IO) {
@@ -1082,12 +1084,14 @@ Echo Show 5 の呼び方「$existingWakeName」の反応を調整します。今
                 it.copy(
                     callPhase = CallPhase.SPEAKING,
                     transcriptText = s(R.string.preview_transcript, "Good morning. It's sunny today with a high of 14°C. You have a design review scheduled at 10:00 AM. Are there any notes or items you'd like to prepare?"),
+                    transcriptUserParts = emptyList(),
                 )
             }
             "listening" -> _state.update {
                 it.copy(
                     callPhase = CallPhase.LISTENING,
                     transcriptText = "",
+                    transcriptUserParts = emptyList(),
                     micRms = 1100,
                 )
             }
@@ -1098,6 +1102,7 @@ Echo Show 5 の呼び方「$existingWakeName」の反応を調整します。今
                         callPhase = CallPhase.IDLE,
                         hangupSeconds = 0,
                         transcriptText = "",
+                        transcriptUserParts = emptyList(),
                         setupOverrideStep = null,
                         errorSeverity = ErrorSeverity.NONE,
                         errorMessage = "",
@@ -1181,6 +1186,7 @@ Echo Show 5 の呼び方「$existingWakeName」の反応を調整します。今
                     activeChatName = if (threadId != null) s(R.string.chat_temporary, "Temporary") else requireNotNull(chats).selected,
                     hangupSeconds = 0,
                     transcriptText = initialTranscript,
+                    transcriptUserParts = emptyList(),
                     wakeDialogDraft = if (wakeSetupMode == null) null else s.wakeDialogDraft,
                     pendingWakeReturnTarget = if (wakeSetupMode == null) null else s.pendingWakeReturnTarget,
                     liveVideoActive = false,
@@ -1414,9 +1420,11 @@ Echo Show 5 の呼び方「$existingWakeName」の反応を調整します。今
                         if (!isCallGenActive(callGen)) return
                         currentCall = call
                     }
+                    val chat = if (useVideoCall) launch { callChat(ownerKey, session.vmId, destination, events).run() } else null
                     val reason = try {
                         call.run(pcmSource, createdTrack)
                     } finally {
+                        chat?.cancel()
                         admissionSent = call.admissionSent
                     }
                     CallDiagnostics.record("call", reason)
@@ -1516,6 +1524,17 @@ Echo Show 5 の呼び方「$existingWakeName」の反応を調整します。今
         }
         return true
     }
+
+    /** Uses the control connection, which stays open next to the call. */
+    private fun callChat(ownerKey: String, vmId: String, threadId: String?, events: CallCoordinator) = CallChat(
+        threadId = threadId,
+        session = {
+            activeControlLink.get()
+                ?.takeIf { it.ownerKey == ownerKey && it.session.vmId == vmId && it.session.isReadyAndOpen }?.session
+        },
+        onUserLine = events::onVideoUserLine,
+        onReplyLine = events::onVideoReplyLine,
+    )
 
     private fun wakeDisplayAndBringToFront() {
         val ctx = appContext ?: return
@@ -1819,6 +1838,7 @@ Echo Show 5 の呼び方「$existingWakeName」の反応を調整します。今
                     },
                     pinnedNotice = if (sameOwner) prev.pinnedNotice else "",
                     transcriptText = if (sameOwner) prev.transcriptText else "",
+                    transcriptUserParts = if (sameOwner) prev.transcriptUserParts else emptyList(),
                     errorSeverity = ErrorSeverity.NONE,
                     errorMessage = "",
                 )
@@ -2082,6 +2102,7 @@ Echo Show 5 の呼び方「$existingWakeName」の反応を調整します。今
                 museName = "Muse",
                 pinnedNotice = "",
                 transcriptText = "",
+                transcriptUserParts = emptyList(),
                 setupOverrideStep = if (s.hasSdkToken) 2 else 1,
                 errorSeverity = ErrorSeverity.AUTH_REQUIRED,
                 pairingStatusText = message,

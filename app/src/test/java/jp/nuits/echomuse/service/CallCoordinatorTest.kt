@@ -26,6 +26,49 @@ class CallCoordinatorTest {
         assertEquals(CallPhase.LISTENING, state.value.callPhase)
     }
 
+    @Test fun videoCallsShowTheCaptionsOfTheChat() {
+        events.onVideoReplyLine(ReplyLine("old", "またね", true))
+        events.onVideo(VideoCallEvent.Connected("udp"))
+        events.onVideoUserLine(UserLine("a", "天気は?"))
+        events.onVideoReplyLine(ReplyLine("b", "晴れ", false))
+        events.onVideoReplyLine(ReplyLine("b", "晴れです。", true))
+        events.onVideoUserLine(UserLine("c", "明日は?"))
+        events.onVideoReplyLine(ReplyLine("d", "雨です。", true))
+        assertEquals("天気は?\n\n晴れです。\n\n明日は?\n\n雨です。", state.value.transcriptText)
+        assertEquals(listOf("天気は?", "明日は?"), state.value.transcriptUserParts.map {
+            state.value.transcriptText.substring(it)
+        })
+    }
+
+    @Test fun onlyCompletedVideoQuestionsExtendTheSilenceTimeout() {
+        val timer = CallSilenceTimer(jp.nuits.muse.protocol.CallSilenceConfig(
+            initialTimeoutMs = 100, normalTimeoutMs = 200, questionTimeoutMs = 400,
+        )) {}
+        val video = CallCoordinator(state, { active }, timer) {}
+        video.onVideo(VideoCallEvent.Connected("udp"))
+        video.onVideoReplyLine(ReplyLine("a", "Ready?", false))
+        assertFalse(timer.expired(false, 0))
+        assertTrue(timer.expired(false, 100))
+        video.onVideoReplyLine(ReplyLine("a", "Ready?", true))
+        assertFalse(timer.expired(false, 200))
+        assertFalse(timer.expired(false, 400))
+        assertTrue(timer.expired(false, 600))
+        video.onVideoReplyLine(ReplyLine("b", "Done.", true))
+        assertFalse(timer.expired(false, 700))
+        assertTrue(timer.expired(false, 900))
+    }
+
+    @Test fun videoCaptionsStayWithinTheActiveCall() {
+        events.onVideo(VideoCallEvent.Connected("udp"))
+        events.onVideoUserLine(UserLine("a", "またね"))
+        assertEquals(CallPhase.LISTENING, state.value.callPhase)
+        val before = state.value
+        active = false
+        events.onVideoUserLine(UserLine("b", "late"))
+        events.onVideoReplyLine(ReplyLine("c", "late?", true))
+        assertSame(before, state.value)
+    }
+
     @Test fun closedAndReplacedCallsCannotUpdateTheScreenOrPlayReady() {
         events.onVideo(VideoCallEvent.Connected("udp"))
         assertEquals("udp", state.value.videoTransport)

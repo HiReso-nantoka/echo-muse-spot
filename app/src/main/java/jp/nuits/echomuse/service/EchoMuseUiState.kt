@@ -62,6 +62,8 @@ data class EchoMuseUiState(
     val callPhase: CallPhase = CallPhase.IDLE,
     val soundEffectActive: Boolean = false,
     val transcriptText: String = "",
+    /** Ranges of user captions within [transcriptText]. */
+    val transcriptUserParts: List<IntRange> = emptyList(),
     val hangupSeconds: Int = 0,
     val pinnedNotice: String = "",
     val nightDimEnabled: Boolean = false,

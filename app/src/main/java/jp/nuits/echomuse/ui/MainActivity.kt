@@ -227,6 +227,7 @@ class MainActivity : Activity() {
     private var userScrolledUp = false
     private var lastAutoScrollResetJob: Job? = null
     private var lastRenderedTranscript = ""
+    private var lastRenderedUserParts = emptyList<IntRange>()
     private var setupOpenedFromSettings = false
 
     companion object {
@@ -1517,9 +1518,10 @@ class MainActivity : Activity() {
         val transcript = st.transcriptText.ifBlank {
             if (st.shouldShowListeningPrompt) getString(R.string.call_prompt_speak) else ""
         }
-        if (transcript != lastRenderedTranscript) {
+        if (transcript != lastRenderedTranscript || st.transcriptUserParts != lastRenderedUserParts) {
             lastRenderedTranscript = transcript
-            captionTextView.text = transcript
+            lastRenderedUserParts = st.transcriptUserParts
+            captionTextView.text = captionText(transcript, st.transcriptUserParts)
             if (!userScrolledUp) captionScrollView.post { captionScrollView.fullScroll(View.FOCUS_DOWN) }
         }
         bargeInBtn.visibility = if (st.callPhase == CallPhase.SPEAKING) View.VISIBLE else View.GONE
