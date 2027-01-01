@@ -75,6 +75,18 @@ internal fun wakeDetectorResetAction(
     else -> WakeResetAction.NONE
 }
 
+internal fun shouldReleaseIdleDetectors(
+    willFeed: Boolean,
+    callActive: Boolean,
+    trainingActive: Boolean,
+    soundSuppressed: Boolean,
+    inCooldown: Boolean,
+    testOrCaptureConfigured: Boolean,
+): Boolean = !willFeed && (
+    callActive ||
+        (!testOrCaptureConfigured && (trainingActive || (!soundSuppressed && !inCooldown)))
+    )
+
 internal fun stepWakeTestFrame(
     test: WakeMeasurement,
     captureEndElapsedMs: Long?,
@@ -350,6 +362,23 @@ internal class AudioCaptureLoop(
                             WakeResetAction.NONE -> {
                                 if (!willFeed) {
                                     measurement = null
+                                    val testOrCaptureConfigured = engine.isSessionActive ||
+                                        standardLiveTestThreshold() != null ||
+                                        curState.wakeTest?.running == true
+                                    if (shouldReleaseIdleDetectors(
+                                            willFeed = false,
+                                            callActive = callActive,
+                                            trainingActive = curState.trainingPercent != null,
+                                            soundSuppressed = soundSuppressed,
+                                            inCooldown = inCooldown,
+                                            testOrCaptureConfigured = testOrCaptureConfigured,
+                                        )
+                                    ) {
+                                        closeStandardDetector()
+                                        customSession.selectModel(null, thresholdPercent)
+                                        selectedCustomModel = null
+                                        wasUsingCustom = false
+                                    }
                                 }
                             }
                         }

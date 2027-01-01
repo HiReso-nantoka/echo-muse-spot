@@ -46,6 +46,7 @@ internal class VoiceFlow(
     context: Context,
     private val scope: CoroutineScope,
     private val engine: WakeEngine,
+    private val onOpenChanged: () -> Unit = {},
     private val onClosed: (Exit) -> Unit,
 ) : FrameLayout(context) {
     enum class Exit { BACK, VOICES, TRY, HOME }
@@ -154,11 +155,14 @@ internal class VoiceFlow(
         }
         this.fromCall = fromCall
         visibility = View.VISIBLE
+        onOpenChanged()
         job = scope.launch {
             try {
                 block()
-            } catch (e: IOException) {
-                Log.w("EchoMuse", "Wake-word data was not saved: ${e.message}")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("EchoMuse", "Voice flow stopped after error: ${e.message}")
                 toast(str(R.string.cw_save_failed))
                 close()
             }
@@ -177,6 +181,7 @@ internal class VoiceFlow(
         runtime.resumeTraining()
         scope.launch { engine.releaseAugmentResources() }
         onClosed(if (fromCall && exit != Exit.TRY) Exit.HOME else exit)
+        onOpenChanged()
     }
 
     private fun toast(message: String) = Toast.makeText(context, message, Toast.LENGTH_LONG).show()
@@ -360,16 +365,13 @@ internal class VoiceFlow(
             if (awaitMicrophone(take.done, take.step)) countDown(3, take.done, take.step) { take.big to take.hint }
             val cueAt = SystemClock.elapsedRealtime()
             WakeCuePlayer.playStartRecord()
+            if (isOpen) stage.show(take.scene(Turn.GO, take.hint))
             val value = try {
                 coroutineScope {
-                    var active = true
                     val watch = launch { if (endsEarly) watchVoice(take) }
                     try {
-                        record(cueAt) {
-                            post { if (active && isOpen) stage.show(take.scene(Turn.GO, take.hint)) }
-                        }
+                        record(cueAt) {}
                     } finally {
-                        active = false
                         watch.cancel()
                     }
                 }

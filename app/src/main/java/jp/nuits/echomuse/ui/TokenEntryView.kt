@@ -19,7 +19,10 @@ import jp.nuits.echomuse.service.EchoMuseRuntime
 import jp.nuits.muse.protocol.GadgetStateStore
 
 /** Typing the SDK token. Everything stays in the upper part, because the system keyboard covers the rest. */
-internal class TokenEntryView(context: Context) : FrameLayout(context) {
+internal class TokenEntryView(
+    context: Context,
+    private val onOpenChanged: () -> Unit = {},
+) : FrameLayout(context) {
     private val keyboard = context.getSystemService(InputMethodManager::class.java)
     private val count = context.text("", 20, Tone.text2, gravity = Gravity.END or Gravity.CENTER_VERTICAL)
     private val save = context.pill(context.getString(R.string.dialog_save), 22, 160, PillStyle.GO) { save() }
@@ -59,7 +62,9 @@ internal class TokenEntryView(context: Context) : FrameLayout(context) {
     }
 
     fun open() {
+        val wasOpen = isOpen
         visibility = View.VISIBLE
+        if (!wasOpen) onOpenChanged()
         field.setText("mgst_")
         field.setSelection(field.text.length)
         field.requestFocus()
@@ -71,6 +76,7 @@ internal class TokenEntryView(context: Context) : FrameLayout(context) {
         keyboard.hideSoftInputFromWindow(windowToken, 0)
         visibility = View.GONE
         field.setText("")
+        onOpenChanged()
     }
 
     private fun check() {
