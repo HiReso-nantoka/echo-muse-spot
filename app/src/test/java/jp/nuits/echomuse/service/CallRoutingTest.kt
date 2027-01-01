@@ -66,31 +66,44 @@ class CallRoutingTest {
         }
     }
 
-    @Test fun hangupAlwaysClearsWakeDialogDraftAndPreservesWizardReturnTarget() {
+    @Test fun wakeTuningCanOpenWhenListeningIsDisabledOnlyWhenExplicitlyAllowed() {
         val runtime = EchoMuseRuntime
-        val draft = WakeDialogDraft(
-            mode = WakeDialogMode.EDIT,
-            wakeName = "へいくろすけ",
-            memberName = "パパ",
-        )
-        val manageTarget = WakeReturnTarget.WakeManage(1)
         runtime.attachStoreForTest(
             null,
             initialState = EchoMuseUiState(
-                callPhase = CallPhase.SPEAKING,
-                wakeDialogDraft = draft,
-                pendingWakeReturnTarget = manageTarget,
-                pendingWakeEnrollment = WakeEnrollmentRequest(id = 7L, mode = WakeEnrollmentMode.NEW),
+                hasSdkToken = true,
+                isPaired = true,
+                wakeWordEnabled = false,
             ),
         )
         try {
-            // Explicit cancel from WakeDialogView clears draft and pending enrollment, while preserving return target
-            runtime.hangupCall(reason = "wake_dialog_cancel")
-            assertNull(runtime.state.value.wakeDialogDraft)
+            assertFalse(runtime.beginWakeTuning())
+            assertTrue(runtime.beginWakeTuning(allowWhenDisabled = true))
+            assertTrue(runtime.state.value.wakeTuning)
+            runtime.endWakeTuning()
+            assertFalse(runtime.state.value.wakeTuning)
+        } finally {
+            runtime.attachStoreForTest(null, initialState = EchoMuseUiState())
+        }
+    }
+
+    @Test fun explicitHangupClearsPendingWakeEnrollmentWhileHandoffKeepsIt() {
+        val runtime = EchoMuseRuntime
+        val req = WakeEnrollmentRequest(id = 7L, mode = WakeEnrollmentMode.ADD_MEMBER, memberName = "パパ")
+        try {
+            runtime.attachStoreForTest(
+                null,
+                initialState = EchoMuseUiState(callPhase = CallPhase.SPEAKING, pendingWakeEnrollment = req),
+            )
+            runtime.hangupCall("enrollment_handoff")
+            assertEquals(req, runtime.state.value.pendingWakeEnrollment)
+
+            runtime.attachStoreForTest(
+                null,
+                initialState = EchoMuseUiState(callPhase = CallPhase.SPEAKING, pendingWakeEnrollment = req),
+            )
+            runtime.hangupCall("user_hangup")
             assertNull(runtime.state.value.pendingWakeEnrollment)
-            assertEquals(CallPhase.IDLE, runtime.state.value.callPhase)
-            assertEquals(manageTarget, runtime.consumePendingWakeReturnTarget())
-            assertNull(runtime.state.value.pendingWakeReturnTarget)
         } finally {
             runtime.attachStoreForTest(null, initialState = EchoMuseUiState())
         }

@@ -76,11 +76,8 @@ object WakeCuePlayer {
         ))
     }
 
-    suspend fun playStartRecordAndSettle() {
-        playBlocking(startRecordPcm)
-        delay(120L)
-    }
-
+    /** The recording that follows starts after the echo guard of [onCuePlayback], so no further pause is needed. */
+    suspend fun playStartRecord() = playBlocking(startRecordPcm)
     suspend fun playCapturedOk() = playBlocking(capturedOkPcm)
     suspend fun playStepBack() = playBlocking(stepBackPcm)
     suspend fun playTick() = playBlocking(tickPcm)
@@ -89,7 +86,6 @@ object WakeCuePlayer {
 
     private suspend fun playBlocking(pcm: ByteArray) = withContext(Dispatchers.IO) {
         val durationMs = (pcm.size / 2L) * 1000L / SAMPLE_RATE
-        onCuePlayback(durationMs + 70L)
         var track: AudioTrack? = null
         try {
             track = AudioTrack.Builder()
@@ -110,6 +106,7 @@ object WakeCuePlayer {
                 .setTransferMode(AudioTrack.MODE_STATIC)
                 .build()
             track.write(pcm, 0, pcm.size)
+            onCuePlayback(durationMs + 70L)
             track.play()
             delay(durationMs + 70L)
         } catch (_: Throwable) {
