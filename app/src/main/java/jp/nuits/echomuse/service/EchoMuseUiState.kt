@@ -80,6 +80,7 @@ data class EchoMuseUiState(
     val notifyStatus: NotifyStatus? = null,
     val notifyResult: NotifyResult? = null,
     val nightDimEnabled: Boolean = false,
+    val presence: PresenceSnapshot = PresenceSnapshot(),
     // Spot fork beta.12: overall call limit 600s (upstream default 5 min).
     val callLimitMinutes: Int = 10,
     val videoCallEnabled: Boolean = false,

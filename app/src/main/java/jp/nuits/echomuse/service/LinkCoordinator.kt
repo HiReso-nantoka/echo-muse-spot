@@ -157,8 +157,9 @@ internal class LinkCoordinator(
 
     fun ensurePrewarmedVoiceLink(delayMs: Long = 0L, ownerKey: String? = null) {
         val owners = if (ownerKey != null) listOf(ownerKey) else {
-            val activeOwner = store()?.loadPairing()?.pairingId
-            (connectedOwners() + listOfNotNull(activeOwner)).distinct()
+            // Default (no explicit owner) warms only the displayed
+            // profile; see handleControlRegistered for why.
+            listOfNotNull(store()?.loadPairing()?.pairingId)
         }
         for (owner in owners) ensurePrewarmedVoiceLinkFor(owner, delayMs)
     }

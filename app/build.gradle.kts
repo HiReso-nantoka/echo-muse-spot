@@ -9,8 +9,8 @@ plugins {
 // own versionName/versionCode sequence so the in-app updater (dotted-version
 // comparison) sees beta.13 as newer than the installed 0.2.4-beta.12.
 val appVersion = "0.2.0"
-val forkVersionName = "0.2.4-beta.18"
-val forkVersionCode = 23
+val forkVersionName = "0.2.4-beta.19"
+val forkVersionCode = 24
 val appVersionParts = Regex("""^(\d+)\.(\d+)\.(\d+)$""").matchEntire(appVersion)
     ?.groupValues?.drop(1)?.map(String::toInt)
     ?: error("appVersion must be X.Y.Z: $appVersion")

@@ -68,6 +68,12 @@ import jp.nuits.echomuse.service.BootLaunch
 import jp.nuits.echomuse.service.BootLaunchStatus
 import jp.nuits.echomuse.service.ChatAction
 import jp.nuits.echomuse.service.ChatTargets
+import jp.nuits.echomuse.service.AudioOutputChoice
+import jp.nuits.echomuse.service.AudioOutputs
+import jp.nuits.echomuse.service.InternetRadioPlayer
+import jp.nuits.echomuse.service.RadioState
+import jp.nuits.echomuse.service.RadioStation
+import jp.nuits.echomuse.service.TuneInDirectory
 import jp.nuits.muse.protocol.CommandFailure
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
@@ -90,6 +96,11 @@ import jp.nuits.echomuse.service.MediaAccessService
 import jp.nuits.echomuse.service.ProfileLanguage
 import jp.nuits.echomuse.service.NightClockConfig
 import jp.nuits.echomuse.service.NightClockStore
+import jp.nuits.echomuse.service.PresenceConfig
+import jp.nuits.echomuse.service.PresenceLedPolicy
+import jp.nuits.echomuse.service.PresenceRuntime
+import jp.nuits.echomuse.service.PresenceState
+import jp.nuits.echomuse.service.PresenceStore
 import jp.nuits.echomuse.service.ScreenStage
 import jp.nuits.echomuse.service.SpaceElement
 import jp.nuits.echomuse.service.SpaceSettings
@@ -133,6 +144,7 @@ class PerimeterFrameView(context: android.content.Context) : View(context) {
         NOTIFY_CARD_DIM,
         NOTIFY_IMPORTANT_DIM,
         NOTIFY_INFO_DIM,
+        PRESENCE_DIM,
     }
 
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -192,6 +204,7 @@ class PerimeterFrameView(context: android.content.Context) : View(context) {
             SignalMode.NOTIFY_CARD_DIM -> 0xFFF59E0B.toInt()
             SignalMode.NOTIFY_IMPORTANT_DIM -> 0xFFEF4444.toInt()
             SignalMode.NOTIFY_INFO_DIM -> 0xFF38BDF8.toInt()
+            SignalMode.PRESENCE_DIM -> 0xFF9AF4E3.toInt()
         }
 
         val pulse = when (mode) {
@@ -224,11 +237,12 @@ class PerimeterFrameView(context: android.content.Context) : View(context) {
             SignalMode.NOTIFY_CARD_DIM,
             SignalMode.NOTIFY_IMPORTANT_DIM,
             SignalMode.NOTIFY_INFO_DIM -> 0.18f
+            SignalMode.PRESENCE_DIM -> 0.12f
             else -> 0.95f
         }
         val nightScale = if (dimFactor < 1f &&
             (mode == SignalMode.NOTIFY_CARD_DIM || mode == SignalMode.NOTIFY_IMPORTANT_DIM ||
-                mode == SignalMode.NOTIFY_INFO_DIM)
+                mode == SignalMode.NOTIFY_INFO_DIM || mode == SignalMode.PRESENCE_DIM)
         ) 0.6f else 1f
         val alpha = (255 * pulse * dimFactor * nightScale).toInt().coerceIn(8, 255)
         strokePaint.strokeWidth = strokeWidthPx
@@ -418,6 +432,14 @@ class MainActivity : Activity() {
     private var notifyCardRenderedKey: String? = null
     private lateinit var weatherPanel: FrameLayout
     private lateinit var pagePanel: FrameLayout
+    private lateinit var radioPanel: FrameLayout
+    private var radioStatusView: TextView? = null
+    private var radioOutputView: TextView? = null
+    private var radioStationList: LinearLayout? = null
+    private var radioPlayer: InternetRadioPlayer? = null
+    private var radioStationsLoaded = false
+    private var audioOutputStatusLabel: TextView? = null
+    private var audioOutputButtons: Map<AudioOutputChoice, TextView> = emptyMap()
     private var pageTitleView: TextView? = null
     private var pageBodyView: TextView? = null
     private var pageIndicatorView: TextView? = null
@@ -457,6 +479,10 @@ class MainActivity : Activity() {
     private var skyBackgroundView: SkyBackgroundView? = null
     private var standbyLakeView: ImageView? = null
     private var skySwitch: android.widget.Switch? = null
+    private var presenceSwitch: android.widget.Switch? = null
+    private var presenceStatusLabel: TextView? = null
+    private var presenceIndicatorView: TextView? = null
+    private var presenceConfig: PresenceConfig = PresenceConfig()
     private lateinit var pinnedNoticeView: TextView
     private lateinit var standbyNightBtn: TextView
     private lateinit var standbyProfileBtn: TextView
@@ -543,6 +569,7 @@ class MainActivity : Activity() {
             if (lux.isNaN() || lux < 0f) return
             lastRawLux = lux
             smoothedLux = LightDimPolicy.smooth(smoothedLux, lux)
+            PresenceRuntime.onLux(lux, SystemClock.elapsedRealtime())
             updateLuxLabel()
             evaluateAutoDim(fromTimer = false)
         }
@@ -706,6 +733,8 @@ class MainActivity : Activity() {
         ensureScreenUnlockedAndAwake()
 
         EchoMuseRuntime.initialize(this)
+        presenceConfig = PresenceStore.load(this)
+        PresenceRuntime.configure(presenceConfig)
         EchoMuseService.start(this)
 
         buildLayout()
@@ -924,6 +953,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        radioPlayer?.stop()
         releaseClip()
         EchoMuseRuntime.attachVideoSurface(null)
         callLiveSurface?.release()
@@ -1040,6 +1070,25 @@ class MainActivity : Activity() {
         if (label.text.toString() != text) label.text = text
     }
 
+    /** Highlight the stored audio-output choice and show which outputs /
+     * inputs Android currently sees (3.5mm jack, Bluetooth A2DP out,
+     * Bluetooth input/sink). Called from render, not from sensor events. */
+    private fun refreshAudioOutputRow() {
+        if (audioOutputButtons.isEmpty() && audioOutputStatusLabel == null) return
+        val snap = AudioOutputs.snapshot(this)
+        audioOutputButtons.forEach { (choice, button) ->
+            button.selectOption(choice == snap.choice)
+        }
+        fun mark(ok: Boolean) = getString(
+            if (ok) R.string.audio_connected else R.string.audio_not_connected,
+        )
+        audioOutputStatusLabel?.text = getString(
+            R.string.audio_output_status,
+            mark(snap.wiredAvailable), mark(snap.bluetoothAvailable),
+            mark(snap.bluetoothInputAvailable),
+        )
+    }
+
     private fun buildLayout() {
         rootFrame = FrameLayout(this).apply {
             setBackgroundColor(0xFF11172E.toInt())
@@ -1047,6 +1096,7 @@ class MainActivity : Activity() {
         standbyContainer = buildStandbyLayout()
         weatherPanel = buildWeatherLayout()
         pagePanel = buildPageLayout()
+        radioPanel = buildRadioLayout()
         callContainer = buildCallLayout()
         setupContainer = buildSetupLayout()
         suspendedPanel = buildSuspendedLayout()
@@ -1079,6 +1129,7 @@ class MainActivity : Activity() {
         rootFrame.addView(standbyContainer, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         rootFrame.addView(weatherPanel, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         rootFrame.addView(pagePanel, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        rootFrame.addView(radioPanel, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         pageIndicatorView = label("", r(16, 14)).apply {
             setTextColor(0xFFB4C1DF.toInt())
             visibility = View.GONE
@@ -1153,7 +1204,9 @@ class MainActivity : Activity() {
             (currentSpace?.weatherSwipeEnabled != false &&
                 swipePageIds().isNotEmpty() ||
                 (::weatherPanel.isInitialized &&
-                    weatherPanel.visibility == View.VISIBLE))
+                    weatherPanel.visibility == View.VISIBLE) ||
+                (::radioPanel.isInitialized &&
+                    radioPanel.visibility == View.VISIBLE))
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 swipeTracking = swipeable
@@ -1230,6 +1283,186 @@ class MainActivity : Activity() {
         place(label(getString(R.string.page_hint), r(20, 16)).apply {
             setTextColor(0xFFB4C1DF.toInt())
         }, r(80, 110), r(400, 392), r(800, 260), r(40, 32))
+    }
+
+
+    // Internet radio page (TuneIn directory): category chips, station
+    // list, stop, and the current output choice. Playback itself lives in
+    // InternetRadioPlayer; output routing in AudioOutputs.
+    private fun buildRadioLayout() = FrameLayout(this).apply {
+        visibility = View.GONE
+        setBackgroundColor(0xFF11172E.toInt())
+        isClickable = true
+        place(label(getString(R.string.radio_title), r(40, 30), true),
+            r(80, 90), r(28, 36), r(800, 300), r(56, 42))
+        radioStatusView = label(getString(R.string.radio_stopped), r(24, 19)).apply {
+            setTextColor(mint); maxLines = 2; ellipsize = TextUtils.TruncateAt.END
+        }
+        place(radioStatusView!!, r(80, 70), r(90, 82), r(800, 340), r(64, 48))
+        val chips = LinearLayout(context).apply {
+            gravity = Gravity.CENTER
+            val categories = listOf(
+                null to R.string.radio_category_local,
+                "NHK" to R.string.radio_category_nhk,
+                "jazz" to R.string.radio_category_jazz,
+                "classical" to R.string.radio_category_classical,
+                "news" to R.string.radio_category_news,
+                "rock" to R.string.radio_category_rock,
+            )
+            for ((query, res) in categories) {
+                addView(label(getString(res), r(20, 16), true).apply {
+                    background = roundedBg(0x12FFFFFF, 22f, 0x2BFFFFFF, 1)
+                    setPadding(r(18, 10), 6, r(18, 10), 6)
+                    setOnClickListener { loadRadioStations(query) }
+                }, LinearLayout.LayoutParams(WRAP_CONTENT, r(44, 38)).apply {
+                    marginStart = 6; marginEnd = 6
+                })
+            }
+        }
+        place(chips, r(80, 55), r(160, 134), r(800, 370), r(52, 44))
+        val list = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        radioStationList = list
+        val scroll = ScrollView(context).apply {
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(list, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        }
+        place(scroll, r(120, 75), r(220, 182), r(720, 330), r(180, 158))
+        val controls = LinearLayout(context).apply {
+            gravity = Gravity.CENTER
+            addView(label(getString(R.string.radio_stop), r(22, 18), true).apply {
+                background = roundedBg(0x33FF949A, 24f, 0x66FF949A, 1)
+                setPadding(28, 8, 28, 8)
+                setOnClickListener { radioPlayer?.stop(); refreshRadioPanel() }
+            }, LinearLayout.LayoutParams(WRAP_CONTENT, r(48, 42)))
+            radioOutputView = label("", r(20, 16)).apply {
+                setTextColor(0xFFB4C1DF.toInt())
+                setPadding(18, 8, 18, 8)
+                setOnClickListener { cycleAudioOutput() }
+            }
+            addView(radioOutputView, LinearLayout.LayoutParams(WRAP_CONTENT, r(48, 42)))
+        }
+        place(controls, r(80, 70), r(408, 346), r(800, 340), r(52, 46))
+        place(label(getString(R.string.radio_hint), r(18, 14)).apply {
+            setTextColor(0xFFB4C1DF.toInt())
+        }, r(80, 110), r(452, 398), r(800, 260), r(30, 26))
+    }
+
+    private fun ensureRadioPlayer(): InternetRadioPlayer =
+        radioPlayer ?: InternetRadioPlayer(applicationContext).also { player ->
+            player.onStatus = { runOnUiThread { refreshRadioPanel() } }
+            radioPlayer = player
+        }
+
+    private fun audioOutputLabel(choice: AudioOutputChoice): String = getString(
+        when (choice) {
+            AudioOutputChoice.AUTO -> R.string.audio_output_auto
+            AudioOutputChoice.SPEAKER -> R.string.audio_output_speaker
+            AudioOutputChoice.WIRED -> R.string.audio_output_wired
+            AudioOutputChoice.BLUETOOTH -> R.string.audio_output_bluetooth
+        },
+    )
+
+    private fun cycleAudioOutput() {
+        val choices = AudioOutputChoice.entries
+        val next = choices[(choices.indexOf(AudioOutputs.choice(this)) + 1) % choices.size]
+        AudioOutputs.setChoice(this, next)
+        radioPlayer?.refreshOutput()
+        refreshRadioPanel()
+        if (::settingsOverlay.isInitialized &&
+            settingsOverlay.visibility == View.VISIBLE
+        ) {
+            renderSettings(EchoMuseRuntime.state.value)
+        }
+    }
+
+    private fun refreshRadioPanel() {
+        val status = radioPlayer?.status
+        radioStatusView?.text = when (status?.state) {
+            RadioState.PLAYING -> getString(
+                R.string.radio_playing, status.station?.name ?: "",
+            ) + if (status.routedToChoice) "" else
+                "\n" + getString(R.string.audio_output_unavailable)
+            RadioState.LOADING -> getString(
+                R.string.radio_loading, status.station?.name ?: "",
+            )
+            RadioState.ERROR -> getString(
+                R.string.radio_error, status.station?.name ?: "",
+            )
+            else -> getString(R.string.radio_stopped)
+        }
+        radioOutputView?.text = getString(
+            R.string.radio_output, audioOutputLabel(AudioOutputs.choice(this)),
+        )
+    }
+
+    private fun loadRadioStations(query: String?) {
+        radioStationsLoaded = true
+        val list = radioStationList ?: return
+        list.removeAllViews()
+        list.addView(label(getString(R.string.radio_loading_stations), r(22, 18)).apply {
+            setTextColor(0xFFB4C1DF.toInt()); setPadding(12, 14, 12, 14)
+        })
+        uiScope.launch {
+            val stations = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                if (query == null) TuneInDirectory.featured()
+                else TuneInDirectory.search(query)
+            }
+            list.removeAllViews()
+            if (stations.isEmpty()) {
+                list.addView(label(getString(R.string.radio_no_stations), r(20, 16)).apply {
+                    setTextColor(0xFFB4C1DF.toInt()); setPadding(12, 14, 12, 14)
+                    maxLines = 3
+                })
+                return@launch
+            }
+            for (station in stations) {
+                val detail = listOf(station.detail,
+                    if (station.bitrate > 0) "${station.bitrate}kbps" else "")
+                    .filter { it.isNotBlank() }.joinToString(" · ")
+                list.addView(label(
+                    if (detail.isBlank()) station.name
+                    else station.name + "\n" + detail,
+                    r(22, 18), true,
+                ).apply {
+                    gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                    background = roundedBg(0x12FFFFFF, 18f, 0x2BFFFFFF, 1)
+                    setPadding(20, 10, 20, 10)
+                    maxLines = 2; ellipsize = TextUtils.TruncateAt.END
+                    setOnClickListener { playRadioStation(station) }
+                }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+                    bottomMargin = 8
+                })
+            }
+        }
+    }
+
+    private fun playRadioStation(station: RadioStation) {
+        radioStatusView?.text = getString(R.string.radio_loading, station.name)
+        uiScope.launch {
+            val urls = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                TuneInDirectory.streamUrls(station.id)
+            }
+            ensureRadioPlayer().play(station, urls)
+            refreshRadioPanel()
+        }
+    }
+
+    private fun showRadioPage() {
+        setSettingsVisible(false)
+        val index = swipePageIds().indexOf("radio")
+        if (index >= 0) {
+            showPage(index)
+            return
+        }
+        currentPageIndex = -1
+        if (!::radioPanel.isInitialized) return
+        radioPanel.visibility = View.VISIBLE
+        weatherPanel.visibility = View.GONE
+        pagePanel.visibility = View.GONE
+        refreshRadioPanel()
+        if (!radioStationsLoaded) loadRadioStations(null)
+        updatePageIndicator()
     }
 
     private fun buildSuspendedLayout() = FrameLayout(this).apply {
@@ -1420,6 +1653,13 @@ class MainActivity : Activity() {
             panel.place(weatherIconView!!, 24, 144, 92, 72)
             registerSpaceElement("weatherIcon", weatherIconView!!, weatherIconView!!)
         }
+        presenceIndicatorView = label("", 14, true).apply {
+            gravity = Gravity.CENTER
+            maxLines = 1
+            visibility = View.GONE
+        }
+        if (isRound) panel.place(presenceIndicatorView!!, 14, 218, 112, 24)
+        else panel.place(presenceIndicatorView!!, 40, 330, 180, 24)
         talk = label("", r(25, 22), true).apply {
             setTextColor(ink)
             maxLines = 1
@@ -2103,6 +2343,23 @@ class MainActivity : Activity() {
         }
         volumeRow(R.string.settings_row_media_volume, AudioManager.STREAM_MUSIC, 582, "mediaVolume")
         volumeRow(R.string.settings_row_alarm_volume, AudioManager.STREAM_ALARM, 638, "alarmVolume")
+        // Audio output choice for radio/media: auto (Android routing,
+        // normally 3.5mm > Bluetooth > speaker) or an explicit device.
+        // Status shows what is actually connected, including Bluetooth
+        // input (A2DP sink) availability.
+        val audioOut = row(getString(R.string.settings_row_audio_output), 1142, stacked = true, id = "audioOutput")
+        audioOutputStatusLabel = label("", r(17, 16)).settingsStatus()
+        audioOut.addView(audioOutputStatusLabel, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
+        audioOutputButtons = AudioOutputChoice.entries.associateWith { choice ->
+            audioOut.option(audioOutputLabel(choice), optionCount = 4, hasStatus = true) {
+                AudioOutputs.setChoice(this@MainActivity, choice)
+                radioPlayer?.refreshOutput()
+                refreshRadioPanel()
+                renderSettings(EchoMuseRuntime.state.value)
+            }
+        }
+        val radioRow = row(getString(R.string.settings_row_radio), 1198, stacked = true, id = "radio")
+        radioRow.option(getString(R.string.page_radio), fill = true) { showRadioPage() }
         if (isRound) {
             val weather = row(getString(R.string.settings_row_weather), 694, id = "weather")
             weather.option(getString(R.string.settings_action_change), fill = true) { showWeatherSettingsDialog() }
@@ -2112,6 +2369,28 @@ class MainActivity : Activity() {
             light.addView(luxLabel, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
             light.option(getString(R.string.settings_action_adjust), hasStatus = true) {
                 showNightClockDialog()
+            }
+            // Nearby-presence estimate: explicit opt-in, aggregate
+            // sound features + lux steps only (docs/presence-detection.md).
+            val presenceRow = row(getString(R.string.settings_row_presence), 806, stacked = true, id = "presence")
+            presenceStatusLabel = label("", 16).settingsStatus()
+            presenceRow.addView(presenceStatusLabel, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
+            presenceSwitch = android.widget.Switch(context).apply {
+                contentDescription = getString(R.string.settings_row_presence)
+                thumbTintList = android.content.res.ColorStateList(
+                    arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()), intArrayOf(mint, Color.LTGRAY))
+                switchMinWidth = 70
+                isChecked = presenceConfig.enabled
+                setOnClickListener {
+                    presenceConfig = presenceConfig.copy(enabled = isChecked)
+                    PresenceStore.save(this@MainActivity, presenceConfig)
+                    renderSettings(EchoMuseRuntime.state.value)
+                    renderState(EchoMuseRuntime.state.value)
+                }
+            }
+            presenceRow.addView(presenceSwitch, r(80, 72), r(48, 44))
+            presenceRow.option(getString(R.string.settings_action_adjust), hasStatus = true) {
+                showPresenceDialog()
             }
             // Animated sky background on/off (sunset gradient + weather).
             skySwitch = android.widget.Switch(context).apply {
@@ -2836,7 +3115,7 @@ class MainActivity : Activity() {
     }
 
     private fun swipePageIds(): List<String> =
-        currentSpace?.swipePages ?: listOf("weather")
+        currentSpace?.swipePages ?: listOf("weather", "radio")
 
     /**
      * Re-read the stored Space settings and apply them to the standby
@@ -3044,6 +3323,7 @@ class MainActivity : Activity() {
         if (!::weatherPanel.isInitialized) return
         weatherPanel.visibility = View.VISIBLE
         pagePanel.visibility = View.GONE
+        if (::radioPanel.isInitialized) radioPanel.visibility = View.GONE
         lastWeatherMinute = -1
         refreshWeather()
         updatePageIndicator()
@@ -3056,9 +3336,17 @@ class MainActivity : Activity() {
         if (!::weatherPanel.isInitialized) return
         weatherPanel.visibility =
             if (pageId == "weather") View.VISIBLE else View.GONE
+        if (::radioPanel.isInitialized) {
+            radioPanel.visibility =
+                if (pageId == "radio") View.VISIBLE else View.GONE
+        }
         pagePanel.visibility =
-            if (pageId != null && pageId != "weather") View.VISIBLE else View.GONE
-        if (pageId == "weather") {
+            if (pageId != null && pageId != "weather" && pageId != "radio")
+                View.VISIBLE else View.GONE
+        if (pageId == "radio") {
+            refreshRadioPanel()
+            if (!radioStationsLoaded) loadRadioStations(null)
+        } else if (pageId == "weather") {
             lastWeatherMinute = -1
             refreshWeather()
         } else if (pageId != null) {
@@ -3130,6 +3418,57 @@ class MainActivity : Activity() {
         }
     }
 
+
+    private fun presenceStatusText(st: EchoMuseUiState): String {
+        val p = st.presence
+        if (!presenceConfig.enabled) return getString(R.string.presence_off)
+        val stateRes = when (p.state) {
+            PresenceState.LIKELY_PRESENT -> R.string.presence_likely_present
+            PresenceState.POSSIBLE -> R.string.presence_possible
+            PresenceState.LIKELY_ABSENT -> R.string.presence_likely_absent
+            PresenceState.UNKNOWN -> R.string.presence_unknown
+            PresenceState.DISABLED -> R.string.presence_off
+        }
+        return getString(R.string.presence_status, getString(stateRes), (p.confidence * 100).toInt())
+    }
+
+    private fun showPresenceDialog() {
+        var cfg = presenceConfig
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        fun addRow(labelRes: Int, value: () -> String, cycle: () -> Unit) {
+            val tv = TextView(this).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                setPadding(28, 18, 28, 18)
+                fun refresh() { text = getString(labelRes) + "  " + value() }
+                setOnClickListener {
+                    cycle(); cfg = cfg.sanitized(); presenceConfig = cfg
+                    PresenceStore.save(this@MainActivity, cfg)
+                    refresh(); renderSettings(EchoMuseRuntime.state.value)
+                    renderState(EchoMuseRuntime.state.value)
+                }
+                refresh()
+            }
+            list.addView(tv, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        }
+        fun <T> next(values: List<T>, cur: T): T =
+            values[(values.indexOf(cur).coerceAtLeast(0) + 1) % values.size]
+        addRow(R.string.presence_enabled, { if (cfg.enabled) "ON" else "OFF" }) {
+            cfg = cfg.copy(enabled = !cfg.enabled) }
+        addRow(R.string.presence_sensitivity, { cfg.sensitivity.toString() }) {
+            cfg = cfg.copy(sensitivity = next(listOf(1,2,3,4,5), cfg.sensitivity)) }
+        addRow(R.string.presence_hold, { "${cfg.holdMinutes} min" }) {
+            cfg = cfg.copy(holdMinutes = next(listOf(3,5,10,20,30,60), cfg.holdMinutes)) }
+        addRow(R.string.presence_use_lux, { if (cfg.useLux) "ON" else "OFF" }) {
+            cfg = cfg.copy(useLux = !cfg.useLux) }
+        addRow(R.string.presence_show_indicator, { if (cfg.showIndicator) "ON" else "OFF" }) {
+            cfg = cfg.copy(showIndicator = !cfg.showIndicator) }
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(getString(R.string.settings_row_presence))
+            .setMessage(getString(R.string.presence_note))
+            .setView(ScrollView(this).apply { addView(list) })
+            .setPositiveButton(getString(R.string.dialog_close), null)
+            .show().fitRoundWindow()
+    }
 
     /** Dark-room clock settings: tap a row to cycle its value; saved
      *  immediately as an on-device override (Space push can replace). */
@@ -3364,7 +3703,9 @@ class MainActivity : Activity() {
                 jp.nuits.echomuse.service.LedPattern.INFO_DIM_STATIC ->
                     PerimeterFrameView.SignalMode.NOTIFY_INFO_DIM
                 jp.nuits.echomuse.service.LedPattern.OFF ->
-                    PerimeterFrameView.SignalMode.OFF
+                    if (PresenceLedPolicy.screenHint(st.presence, higherPriorityActive = false)) {
+                        PerimeterFrameView.SignalMode.PRESENCE_DIM
+                    } else PerimeterFrameView.SignalMode.OFF
             }
         }
         perimeterView.setSignal(sig, applyLowBrightness)
@@ -3378,6 +3719,7 @@ class MainActivity : Activity() {
             notifyCardPanel.visibility = View.GONE
             weatherPanel.visibility = View.GONE
             pagePanel.visibility = View.GONE
+            if (::radioPanel.isInitialized) radioPanel.visibility = View.GONE
             currentPageIndex = -1
         }
         updatePageIndicator()
@@ -3441,6 +3783,19 @@ class MainActivity : Activity() {
             micState.setTextColor(0xFFFF949A.toInt())
             micState.icon(if (muted) R.drawable.ic_muted else R.drawable.ic_mic, 22,
                 if (muted) 0xFFFF949A.toInt() else mint)
+        }
+        presenceIndicatorView?.let { indicator ->
+            val p = st.presence
+            indicator.visibility = if (p.enabled && p.showIndicator) View.VISIBLE else View.GONE
+            if (indicator.visibility == View.VISIBLE) {
+                indicator.text = getString(R.string.presence_indicator)
+                indicator.setTextColor(when (p.state) {
+                    PresenceState.LIKELY_PRESENT -> mint
+                    PresenceState.POSSIBLE -> 0xFFF2C94C.toInt()
+                    else -> 0xFF8FA3C8.toInt()
+                })
+                indicator.alpha = if (p.state == PresenceState.LIKELY_PRESENT) 0.95f else 0.65f
+            }
         }
         // Sun whenever effectively dimmed (manual night or auto-dim not
         // under a daytime override): tapping it brightens. Moon when
@@ -3795,14 +4150,15 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun TextView.selectOption(selected: Boolean) {
+        if (tag == selected) return
+        tag = selected
+        isSelected = selected
+        setTextColor(if (selected) ink else Color.WHITE)
+        background = if (selected) roundedBg(mint, 24f) else roundedBg(0x12FFFFFF, 24f, 0x2BFFFFFF, 1)
+    }
+
     private fun renderSettings(st: EchoMuseUiState) {
-        fun TextView.selectOption(selected: Boolean) {
-            if (tag == selected) return
-            tag = selected
-            isSelected = selected
-            setTextColor(if (selected) ink else Color.WHITE)
-            background = if (selected) roundedBg(mint, 24f) else roundedBg(0x12FFFFFF, 24f, 0x2BFFFFFF, 1)
-        }
         val selectedChat = st.chats?.selected
         chatButton.text = when (selectedChat) {
             null -> getString(R.string.settings_chat_load_error)
@@ -3867,6 +4223,9 @@ class MainActivity : Activity() {
         }
         profileSwitchButton.text = getString(R.string.settings_action_switch_profile, otherSlot)
         updateLuxLabel()
+        refreshAudioOutputRow()
+        presenceSwitch?.isChecked = presenceConfig.enabled
+        presenceStatusLabel?.text = presenceStatusText(st)
         updateBootButton()
         spaceStatusLabel?.let { updateSpaceStatusLabel(it) }
         tokenStatus.text = if (st.hasSdkToken) getString(R.string.settings_token_registered) else getString(R.string.settings_token_unregistered)

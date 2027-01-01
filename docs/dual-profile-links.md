@@ -23,3 +23,19 @@ Command routing while a profile is hidden:
 Token rotation, avatar sync, network-recovery restart and end-call
 retries run per profile. Unpairing or auth rejection in one profile
 does not disturb the other.
+
+## beta.19 reconnect hardening
+
+After beta.18 both profiles could sit at "waiting to connect" with Wi-Fi
+up. The watchdog only watched the displayed profile, waited 5 minutes,
+then restarted both loops (kicking a healthy profile too), and runtime
+status strings were read through the application context (OS locale,
+en-US on rook) instead of the active profile's language.
+
+beta.19: per-profile liveness (75s disconnected while online restarts
+only that profile, throttled to 90s), the reconnect action restarts
+every stale paired profile, profile B's first loop is staggered 2.5s,
+voice prewarm is kept only for the displayed profile (both control
+links stay up; the hidden profile warms on switch), a restarted loop's
+old session can no longer register or evict its replacement, and
+runtime strings resolve through the active profile's language.

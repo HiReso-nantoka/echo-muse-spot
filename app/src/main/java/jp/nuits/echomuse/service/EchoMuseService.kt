@@ -186,6 +186,16 @@ object EchoMuseRuntime {
         @Volatile var ownerKey: String = ""
         @Volatile var avatarSyncJob: Job? = null
         @Volatile var snapshot: ProfileDisplaySnapshot = ProfileDisplaySnapshot()
+        // Per-profile liveness for the watchdog. The old watchdog only
+        // watched the displayed profile and restarted both loops, so a
+        // stuck hidden profile was invisible and a healthy profile was
+        // needlessly kicked whenever the shown one was down.
+        @Volatile var disconnectedSinceMs: Long = 0L
+        @Volatile var lastWatchdogRestartMs: Long = 0L
+        @Volatile var linkGeneration: Long = 0L
+        // Session sequence the current loop will accept registrations
+        // from; Long.MIN_VALUE blocks a just-restarted loop's old session.
+        @Volatile var acceptingSessionSeq: Long? = null
         val commandSlots = CommandSlots()
     }
 
@@ -778,30 +788,44 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
         if (watchdogJob?.isActive == true) return
         watchdogJob = scope.launch {
             while (isActive) {
-                delay(30_000L)
+                delay(15_000L)
                 expireWorkStatusIfNeeded()
                 expireNotifyStatusIfNeeded()
-                val st = _state.value
-                if (st.linkConnected) {
-                    lastConnectedElapsedMs = SystemClock.elapsedRealtime()
-                    continue
-                }
-                if (!st.isPaired) continue
+                val ctx = appContext ?: continue
                 val now = SystemClock.elapsedRealtime()
-                val disconnectedMs = now - lastConnectedElapsedMs
-                // Offline grace 90s: brief Wi-Fi/AP hiccups are not treated as
-                // a stuck link. Stage 1 log at 90s, stage 2 restart at 5min,
-                // then throttle restarts to 10min so backoff can work.
-                if (disconnectedMs > 90_000L && disconnectedMs <= 120_000L) {
-                    DiagLog.log("watchdog: disconnected ${disconnectedMs / 1000}s (grace elapsed, waiting)")
-                }
-                if (disconnectedMs > 5 * 60_000L && now - lastWatchdogRestartMs > 10 * 60_000L &&
-                    isNetworkOnline()
-                ) {
-                    lastWatchdogRestartMs = now
-                    DiagLog.log("watchdog: disconnected ${disconnectedMs / 1000}s while online; restarting link loops")
-                    restartLinkLoop(slot = "A")
-                    restartLinkLoop(slot = "B")
+                val online = isNetworkOnline()
+                for (slot in listOf("A", "B")) {
+                    val rt = profileRuntime(ctx, slot)
+                    val owner = rt.store.loadPairing()?.pairingId
+                    if (owner.isNullOrEmpty()) {
+                        rt.disconnectedSinceMs = 0L
+                        continue
+                    }
+                    if (hasLiveControlSession(owner)) {
+                        rt.disconnectedSinceMs = 0L
+                        if (slot == activeProfileSlot) lastConnectedElapsedMs = now
+                        continue
+                    }
+                    if (rt.disconnectedSinceMs == 0L) rt.disconnectedSinceMs = now
+                    val disconnectedMs = now - rt.disconnectedSinceMs
+                    // A paired profile with Wi-Fi up but no live control
+                    // session for 75s is stuck (half-open socket, dead
+                    // loop, or a session the server dropped without a
+                    // close frame). Restart only that profile's loop;
+                    // never kick the other, possibly healthy, profile.
+                    // Throttle to one restart per 90s per profile so the
+                    // normal reconnect backoff still gets room to work.
+                    if (online && disconnectedMs > 75_000L &&
+                        now - rt.lastWatchdogRestartMs > 90_000L
+                    ) {
+                        rt.lastWatchdogRestartMs = now
+                        rt.disconnectedSinceMs = now
+                        DiagLog.log(
+                            "watchdog: profile $slot disconnected " +
+                                "${disconnectedMs / 1000}s while online; restarting its link loop",
+                        )
+                        restartLinkLoop(slot = slot)
+                    }
                 }
             }
         }
@@ -1589,7 +1613,24 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
 
     fun reconnectNow() {
         _state.update { it.copy(errorSeverity = ErrorSeverity.NONE, errorMessage = "") }
-        restartLinkLoop()
+        // Restart every paired profile that has no live session, not just
+        // the displayed one: "waiting to connect" on both accounts must
+        // be recoverable from the one reconnect action. Healthy profiles
+        // are left alone.
+        val ctx = appContext
+        if (ctx == null) {
+            restartLinkLoop()
+            return
+        }
+        var restarted = false
+        for (slot in listOf("A", "B")) {
+            val owner = profileRuntime(ctx, slot).store.loadPairing()?.pairingId
+            if (!owner.isNullOrEmpty() && !hasLiveControlSession(owner)) {
+                restartLinkLoop(slot = slot)
+                restarted = true
+            }
+        }
+        if (!restarted) restartLinkLoop()
     }
 
     /**
@@ -2446,7 +2487,10 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
 
     private fun ensureBackgroundLoops() {
         ensureLinkLoop("A")
-        ensureLinkLoop("B")
+        // Stagger the second profile so both control registrations (and
+        // their avatar syncs) do not hit the network in the same instant
+        // at boot / after an update.
+        ensureLinkLoop("B", initialDelayMs = 2_500L)
         ensureTokenRotationLoop()
         ensureAvatarSyncLoop()
         if (_state.value.hasMicPermission) {
@@ -2505,6 +2549,11 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
         if (clearVmCache && owner.isNotEmpty()) {
             links.clearPrewarmedVoiceLink(clearVmCache = true, ownerKey = owner)
         }
+        // Invalidate the old loop/session first: if its socket was
+        // half-open, cancellation may not stop it promptly, and a late
+        // registration from it must not fight the replacement session.
+        rt.linkGeneration++
+        rt.acceptingSessionSeq = Long.MIN_VALUE
         rt.stopDeferred?.complete(Unit)
         rt.stopDeferred = null
         rt.linkJob?.cancel()
@@ -2541,6 +2590,8 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
         val st = rt?.store ?: store
         if (ownerKey.isEmpty() || !session.isReadyAndOpen) return
         if (st != null && !st.matchesPairing(ownerKey)) return
+        val accepting = rt?.acceptingSessionSeq
+        if (accepting != null && accepting != sessionSeq) return
         val owned = OwnedControlSession(ownerKey, session, sessionSeq)
         val link = if (rt != null) {
             rt.controlLink.updateAndGet { cur ->
@@ -2630,8 +2681,15 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
         if (pendingEndCalls.hasPending(ownerKey)) {
             scope.launch { flushPendingEndCalls(ownerKey) }
         }
+        rt?.disconnectedSinceMs = 0L
         DiagLog.log("control link registered profile=$slot")
-        if (!isCallActive) links.ensurePrewarmedVoiceLink(ownerKey = ownerKey)
+        // Prewarm voice only for the displayed profile. Both control
+        // links stay up, but four simultaneous sessions (2 control +
+        // 2 voice) made reconnects fragile; the hidden profile warms
+        // on switch / wake routing instead.
+        if (!isCallActive && slot == activeProfileSlot) {
+            links.ensurePrewarmedVoiceLink(ownerKey = ownerKey)
+        }
         triggerAvatarSync(slot)
     }
 
@@ -2660,17 +2718,19 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
         return true
     }
 
-    private fun ensureLinkLoop(slot: String = activeProfileSlot) {
+    private fun ensureLinkLoop(slot: String = activeProfileSlot, initialDelayMs: Long = 0L) {
         val ctx = appContext ?: return
         val rt = profileRuntime(ctx, slot)
         if (rt.linkJob?.isActive == true) return
+        val generation = rt.linkGeneration
         rt.linkJob = scope.launch {
+            if (initialDelayMs > 0L) delay(initialDelayMs)
             val backoff = ControlReconnectBackoff()
             val authGate = AuthRejectionGate()
             var loopOwnerKey = ""
             var wakeJob: Job? = null
             try {
-                while (isActive) {
+                while (isActive && rt.linkGeneration == generation) {
                     val st = rt.store
                     run {
                         val ps = st.pairingState()
@@ -2760,6 +2820,7 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
                     val noiseHost = ServerHosts.noiseHost(pairing.noiseHost)
                     val registeredAtMs = AtomicLong(0L)
                     val sessionSeq = nextControlSessionSeq.incrementAndGet()
+                    rt.acceptingSessionSeq = sessionSeq
                     lateinit var session: LinkSession
                     session = LinkSession(
                         noiseHost = noiseHost,
@@ -2853,8 +2914,16 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
             session.run(stopDef)
         } finally {
             if (slot == activeProfileSlot) closeSoundPlayer()
+            // Only clear our own session: a restarted loop may already
+            // have registered a replacement that must not be evicted by
+            // this old session finally ending.
             rt?.controlLink?.updateAndGet { cur ->
-                if (cur != null && (cur.session === session || !cur.session.isReadyAndOpen)) null else cur
+                if (cur != null && cur.session === session) null else cur
+            }
+            if (rt != null && rt.disconnectedSinceMs == 0L &&
+                !hasLiveControlSession(ownerKey)
+            ) {
+                rt.disconnectedSinceMs = SystemClock.elapsedRealtime()
             }
             activeControlLink.updateAndGet { cur ->
                 if (cur != null && cur.session === session) null else cur

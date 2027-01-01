@@ -567,9 +567,20 @@ internal class AudioCaptureLoop(
                             }
                         }
 
+                        // Presence estimation reuses this capture only while
+                        // standby/unmuted/no call. It receives PCM transiently
+                        // and retains one-second scalar features only.
+                        val presenceSnapshot = if (!softwareMuted && !hwMuted && !callActive &&
+                            !soundSuppressed && curState.effectiveStage == ScreenStage.STANDBY
+                        ) {
+                            PresenceRuntime.onAudioPcm(pcmBytes, frameDurationMs, nowElapsed)
+                        } else {
+                            PresenceRuntime.suspend()
+                        }
                         val cur = _state.value
                         val soundEffectInCall = callActive && soundSuppressed
                         if (woke ||
+                            cur.presence != presenceSnapshot ||
                             cur.wakeListeningActive != shouldDetect ||
                             cur.hardwareMicMuted != hwMuted ||
                             cur.soundEffectActive != soundEffectInCall
@@ -589,6 +600,7 @@ internal class AudioCaptureLoop(
                             }
                             _state.update { s ->
                                 s.copy(
+                                    presence = presenceSnapshot,
                                     wakeListeningActive = shouldDetect,
                                     hardwareMicMuted = hwMuted,
                                     soundEffectActive = soundEffectInCall,

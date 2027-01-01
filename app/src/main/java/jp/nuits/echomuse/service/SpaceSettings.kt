@@ -225,7 +225,7 @@ internal object SpaceSettings {
     val DEFAULT_SETTINGS_ORDER = listOf(
         "profile", "chat", "callMode", "wake", "micMute", "sensitivity",
         "customWake", "callLimit", "pairing", "token", "update", "language",
-        "mediaVolume", "alarmVolume", "weather", "light", "sky", "camera",
+        "mediaVolume", "alarmVolume", "audioOutput", "radio", "weather", "light", "presence", "sky", "camera",
         "space", "boot",
     )
     val KNOWN_SETTINGS_ROWS = DEFAULT_SETTINGS_ORDER.toSet()
@@ -793,7 +793,7 @@ internal object SpaceSettings {
                 "mediavol" to "mediaVolume",
                 "alarmvol" to "alarmVolume",
                 "weatherlocation" to "weather", "weatherplace" to "weather",
-                "lux" to "light", "ambientlight" to "light",
+                "lux" to "light", "ambientlight" to "light", "presence" to "presence", "occupancy" to "presence",
                 "brightnesssensor" to "light",
                 "skybackground" to "sky", "background" to "sky",
                 "spacesettings" to "space", "sync" to "space",
