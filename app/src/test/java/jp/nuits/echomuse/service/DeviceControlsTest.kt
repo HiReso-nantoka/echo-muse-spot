@@ -50,7 +50,9 @@ class DeviceControlsTest {
         val guide = requireNotNull(description.guide)
         assertTrue(guide.toByteArray(Charsets.UTF_8).size in 1..4096)
         assertTrue(guide.contains("echomuse.health"))
+        assertTrue(guide.contains("app_version"))
         assertTrue(guide.contains("sdk_version"))
+        assertTrue(guide.contains("custom_wake_version"))
         assertTrue(guide.contains("sound.play"))
         assertTrue(guide.contains("wakeword.status"))
         assertTrue(guide.contains("wakeword.start_enrollment"))
@@ -136,10 +138,25 @@ class DeviceControlsTest {
     }
 
     @Test fun healthReportsValidSdkVersionTag() {
+        val tagPattern = Regex("^v(\\d+)\\.(\\d+)\\.(\\d+)$")
         val health = EchoMuseRuntime.executeDeviceCommand("echomuse.health", JSONObject())
+        val appVersion = health.getString("app_version")
         val sdkVersion = health.getString("sdk_version")
+        val customWakeVersion = health.getString("custom_wake_version")
+        assertEquals(BuildConfig.APP_VERSION, appVersion)
         assertEquals(BuildConfig.MUSE_GADGET_SDK_VERSION, sdkVersion)
-        assertTrue("Expected v-prefixed SemVer tag, got $sdkVersion", Regex("^v\\d+\\.\\d+\\.\\d+$").matches(sdkVersion))
+        assertEquals(BuildConfig.CUSTOM_WAKE_VERSION, customWakeVersion)
+        for ((field, value) in listOf(
+            "app_version" to appVersion,
+            "sdk_version" to sdkVersion,
+            "custom_wake_version" to customWakeVersion,
+        )) {
+            assertTrue("Expected v-prefixed SemVer tag for $field, got $value", tagPattern.matches(value))
+        }
+        val appMatch = requireNotNull(tagPattern.matchEntire(appVersion))
+        val (major, minor, patch) = appMatch.groupValues.drop(1).map(String::toInt)
+        assertEquals("$major.$minor.$patch", BuildConfig.VERSION_NAME)
+        assertEquals(major * 10_000 + minor * 100 + patch, BuildConfig.VERSION_CODE)
         assertTrue(health.has("uptime_seconds"))
         assertTrue(health.has("jvm_used_mb"))
         assertTrue(health.has("wake_word_enabled"))

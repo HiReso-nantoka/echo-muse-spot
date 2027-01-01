@@ -492,7 +492,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
 - For a new side chat, ask for any missing local name and whether to use it for future calls. Explain that creation sends "$firstMsg" to the new chat and ask permission. If declined, stop. Only after explicit consent call `chat.create` with confirmed=true and select=true for a requested switch (select=false for creation only).
 - Example request "Use a side chat called Living Room from next time" means select Living Room for future calls. If missing, follow the creation steps above. Report success only from the result. Never retry a failed creation automatically.
 - Changing the destination keeps the live call in its original chat. Tell the user to end the call and say their configured wake word or tap to start the next one. The selection persists. History is not copied.
-- Supports `echomuse.health` to inspect `sdk_version`, uptime, memory, and wake-word status.
+- Supports `echomuse.health` to inspect `app_version`, `sdk_version`, `custom_wake_version`, uptime, memory, and wake-word status.
 - Supports `display.card` to pin or clear a short reminder or status note on the ambient clock screen.
 - Supports `sound.play` to play an MP3 file stored on this VM (up to 512 KiB and 30 seconds).
 - Use `audio.set_volume` for media volume and `display.set_brightness` for system brightness. Both take an integer percent (0-100).

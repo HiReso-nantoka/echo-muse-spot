@@ -81,7 +81,9 @@ internal class DeviceCommandHandler(
                 val rt = Runtime.getRuntime()
                 val s = _state.value
                 JSONObject()
+                    .put("app_version", BuildConfig.APP_VERSION)
                     .put("sdk_version", BuildConfig.MUSE_GADGET_SDK_VERSION)
+                    .put("custom_wake_version", BuildConfig.CUSTOM_WAKE_VERSION)
                     .put("uptime_seconds", SystemClock.elapsedRealtime() / 1000L)
                     .put("jvm_used_mb", (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024))
                     .put("wake_word_enabled", s.wakeWordEnabled)
