@@ -143,7 +143,7 @@ internal object SpaceSettings {
     val DEFAULT_SETTINGS_ORDER = listOf(
         "profile", "chat", "callMode", "wake", "micMute", "sensitivity",
         "pairing", "token", "update", "language", "mediaVolume",
-        "alarmVolume", "weather", "light", "sky", "space", "boot",
+        "alarmVolume", "weather", "light", "sky", "camera", "space", "boot",
     )
     val KNOWN_SETTINGS_ROWS = DEFAULT_SETTINGS_ORDER.toSet()
 

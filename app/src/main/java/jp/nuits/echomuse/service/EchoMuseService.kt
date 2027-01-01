@@ -2714,6 +2714,13 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
                 description = "Report the active notify card and the last card button tapped on this Echo Spot (card_id, action_id, at_wall_ms). Poll after pushing a card with actions; a tap clears the card.",
             ) { params -> invokeGuarded("status.get_notify", params) },
             Command(
+                name = "camera.check",
+                description = "Report camera metadata on this Echo Spot: camera_count, permission_granted, lens facing, max preview size, and state (no_camera | permission_needed | ready). Metadata only: this never opens the camera. The one-frame operation test runs only from an explicit on-device Settings > Camera check tap; open_test=true returns needs_on_device_tap. On the current OS camera_count is 0, which is expected; re-check after an OS with camera support.",
+                optional = mapOf(
+                    "open_test" to Parameter(JsonType.BOOLEAN, "Ask for the frame test; always refused remotely with needs_on_device_tap."),
+                ),
+            ) { params -> invokeGuarded("camera.check", params) },
+            Command(
                 name = "settings.get_space_state",
                 description = "Report the Space settings revision and updatedAt currently applied on this Echo Spot (-1 when none). Compare with the settings Space revision before pushing.",
             ) { params -> invokeGuarded("settings.get_space_state", params) },

@@ -191,6 +191,22 @@ internal class DeviceCommandHandler(
                         .put("action_id", result.actionId)
                         .put("at_wall_ms", result.atWallMs))
             }
+            name == "camera.check" -> {
+                // Metadata only. Opening the camera requires an explicit
+                // on-device Settings tap (docs/camera-check.md); a remote
+                // caller can never start capture.
+                if (ownerKey == null || store()?.matchesPairing(ownerKey) != true) {
+                    throw CommandFailure("unpaired", "unpaired")
+                }
+                val ctx = appContext() ?: throw CommandFailure("unavailable", "device unavailable")
+                val result = CameraCheck.probe(ctx).toJson()
+                if (params.optBoolean("open_test", false)) {
+                    result.put("open_test_result", "needs_on_device_tap")
+                        .put("message", "Open Settings > Camera check on the device and tap Start. " +
+                            "The frame test cannot be started remotely; nothing is saved or sent.")
+                }
+                result
+            }
             name == "settings.apply_space" || name == "settings.get_space_state" -> {
                 // Space settings are authored by the paired Muse's user;
                 // only the paired owner may push or inspect them.

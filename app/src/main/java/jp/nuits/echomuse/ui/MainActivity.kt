@@ -425,6 +425,7 @@ class MainActivity : Activity() {
     private val spaceElementDefaults = mutableMapOf<String, ElementDefault>()
     private var alarmBadgeView: TextView? = null
     private var spaceStatusLabel: TextView? = null
+    private var cameraStatusLabel: TextView? = null
     private var currentSpace: SpaceSettingsData? = null
     private var lastAppliedSpaceRevision = Long.MIN_VALUE
     private var lastBuiltSettingsRevision = Long.MIN_VALUE
@@ -654,6 +655,7 @@ class MainActivity : Activity() {
     companion object {
         private val TIME_FMT = DateTimeFormatter.ofPattern("HH:mm")
         private const val REQ_PERMISSIONS = 2001
+        private const val REQ_CAMERA = 2002
     }
 
     override fun attachBaseContext(newBase: Context) {
@@ -1982,6 +1984,17 @@ class MainActivity : Activity() {
             row(getString(R.string.settings_row_weather), 694, id = "weather")
                 .option(getString(R.string.settings_action_change)) { showWeatherSettingsDialog() }
         }
+        // Camera operation check only (docs/camera-check.md): the camera
+        // opens solely from the explicit tap in its dialog, one frame is
+        // discarded, nothing is saved or sent.
+        val cameraRow = row(getString(R.string.settings_row_camera), 1030, stacked = true, id = "camera")
+        cameraStatusLabel = label("", r(17, 16)).apply {
+            setTextColor(0xFFB4C1DF.toInt())
+            if (isRound) { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
+        }
+        cameraRow.addView(cameraStatusLabel, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
+        cameraRow.option(getString(R.string.settings_action_check)) { showCameraCheckDialog() }
+        updateCameraStatusLabel()
         // Space settings sync status + manual JSON import fallback.
         val space = row(getString(R.string.settings_row_space), 806, stacked = true, id = "space")
         spaceStatusLabel = label("", r(17, 16)).apply {
@@ -2308,6 +2321,65 @@ class MainActivity : Activity() {
             }
             .setNegativeButton(getString(R.string.dialog_cancel), null)
             .show().fitRoundWindow()
+    }
+
+
+    // --- Camera operation check (docs/camera-check.md) ---
+    // Metadata (count/permission) is shown first; the camera itself is
+    // opened only when the user taps Start here, with a visible running
+    // indicator, and the single test frame is discarded unsaved/unsent.
+    private fun updateCameraStatusLabel() {
+        val label = cameraStatusLabel ?: return
+        val probe = jp.nuits.echomuse.service.CameraCheck.probe(this)
+        label.text = when (probe.state) {
+            jp.nuits.echomuse.service.CameraCheckPolicy.State.NO_CAMERA -> "0"
+            jp.nuits.echomuse.service.CameraCheckPolicy.State.PERMISSION_NEEDED ->
+                getString(R.string.camera_perm_needed)
+            else -> "${probe.cameraCount}"
+        }
+    }
+
+    private fun showCameraCheckDialog() {
+        val probe = jp.nuits.echomuse.service.CameraCheck.probe(this)
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(getString(R.string.camera_check_title))
+            .setMessage(getString(
+                R.string.camera_check_intro, probe.cameraCount,
+                getString(if (probe.permissionGranted) R.string.camera_perm_granted
+                    else R.string.camera_perm_needed)))
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(getString(R.string.camera_check_start), null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                if (!probe.permissionGranted && probe.cameraCount > 0) {
+                    requestPermissions(arrayOf(Manifest.permission.CAMERA), REQ_CAMERA)
+                    dialog.setMessage(getString(R.string.camera_result_permission))
+                    return@setOnClickListener
+                }
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = false
+                dialog.setMessage(getString(R.string.camera_check_running))
+                jp.nuits.echomuse.service.CameraCheck.runFrameTest(this) { result ->
+                    runOnUiThread {
+                        if (!dialog.isShowing) return@runOnUiThread
+                        dialog.setMessage(when (result.state) {
+                            jp.nuits.echomuse.service.CameraCheckPolicy.State.NO_CAMERA ->
+                                getString(R.string.camera_result_none)
+                            jp.nuits.echomuse.service.CameraCheckPolicy.State.PERMISSION_NEEDED ->
+                                getString(R.string.camera_result_permission)
+                            jp.nuits.echomuse.service.CameraCheckPolicy.State.FRAME_OK ->
+                                getString(R.string.camera_result_ok, result.width, result.height)
+                            jp.nuits.echomuse.service.CameraCheckPolicy.State.TIMEOUT ->
+                                getString(R.string.camera_result_timeout, result.detail)
+                            else -> getString(R.string.camera_result_failed, result.detail)
+                        })
+                        dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = true
+                        updateCameraStatusLabel()
+                    }
+                }
+            }
+        }
+        dialog.show()
     }
 
     // --- Space settings application (docs/space-settings-sync.md) ---
