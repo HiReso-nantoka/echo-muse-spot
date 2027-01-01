@@ -11,7 +11,16 @@ class CallCoordinatorTest {
     private val state = MutableStateFlow(EchoMuseUiState(callPhase = CallPhase.CONNECTING))
     private var active = true
     private var chimes = 0
-    private val events = CallCoordinator(state, { active }, CallSilenceTimer {}) { chimes++ }
+    private var clock = 0L
+    private var sound = false
+    private val events =
+        CallCoordinator(state, { active }, CallSilenceTimer {}, { sound }, { clock }) { chimes++ }
+
+    private fun quiet(ms: Long, rms: Int = 10) {
+        events.onVoice(VoiceCallEvent.AudioLevel(rms, false))
+        clock += ms
+        events.onVoice(VoiceCallEvent.AudioLevel(rms, false))
+    }
 
     @Test fun levelsDoNotSignalReadinessOrEndThinking() {
         events.onVideo(VideoCallEvent.AudioLevel(10, false))
@@ -22,7 +31,9 @@ class CallCoordinatorTest {
         assertEquals(CallPhase.THINKING, state.value.callPhase)
         events.onVoice(VoiceCallEvent.AudioLevel(0, true))
         assertEquals(CallPhase.SPEAKING, state.value.callPhase)
-        events.onVoice(VoiceCallEvent.AudioLevel(10, false))
+        quiet(CallCoordinator.VOICE_SETTLE_MS - 1)
+        assertEquals(CallPhase.SPEAKING, state.value.callPhase)
+        quiet(1)
         assertEquals(CallPhase.LISTENING, state.value.callPhase)
     }
 
@@ -69,6 +80,52 @@ class CallCoordinatorTest {
         assertSame(before, state.value)
     }
 
+    @Test fun eachUserTurnSoundsOnce() {
+        events.onVoice(VoiceCallEvent.Ready)
+        quiet(1_000)
+        assertEquals(1, chimes)
+        events.onVoice(VoiceCallEvent.AudioLevel(0, true))
+        assertEquals(1, chimes)
+        quiet(CallCoordinator.VOICE_SETTLE_MS)
+        quiet(1_000)
+        assertEquals(2, chimes)
+    }
+
+    @Test fun talkingRightAfterTheReplyIsNotCutByTheTurnSound() {
+        events.onVoice(VoiceCallEvent.Ready)
+        events.onVoice(VoiceCallEvent.AudioLevel(0, true))
+        repeat(3) { events.onVoice(VoiceCallEvent.AudioLevel(3_000, false)) }
+        assertEquals(CallPhase.LISTENING, state.value.callPhase)
+        quiet(1_000)
+        assertEquals(1, chimes)
+    }
+
+    @Test fun aPauseInsideAVideoReplyIsNotTheUsersTurn() {
+        events.onVideo(VideoCallEvent.Connected("udp"))
+        events.onVideo(VideoCallEvent.AudioLevel(0, true))
+        events.onVideo(VideoCallEvent.AudioLevel(0, false))
+        clock += CallCoordinator.VIDEO_SETTLE_MS - 1
+        events.onVideo(VideoCallEvent.AudioLevel(0, false))
+        assertEquals(CallPhase.SPEAKING, state.value.callPhase)
+        clock += 1
+        events.onVideo(VideoCallEvent.AudioLevel(0, false))
+        assertEquals(CallPhase.LISTENING, state.value.callPhase)
+        assertEquals(2, chimes)
+    }
+
+    @Test fun theTurnSoundWaitsForTheMicrophoneAndForSounds() {
+        state.value = state.value.copy(hardwareMicMuted = true)
+        events.onVoice(VoiceCallEvent.Ready)
+        assertEquals(0, chimes)
+        state.value = state.value.copy(hardwareMicMuted = false)
+        sound = true
+        quiet(100)
+        assertEquals(0, chimes)
+        sound = false
+        quiet(100)
+        assertEquals(1, chimes)
+    }
+
     @Test fun closedAndReplacedCallsCannotUpdateTheScreenOrPlayReady() {
         events.onVideo(VideoCallEvent.Connected("udp"))
         assertEquals("udp", state.value.videoTransport)
@@ -95,20 +152,15 @@ class CallCoordinatorTest {
         assertFalse(target.usableBy("a", "one", 10L + 25 * 60_000L))
     }
 
-    @Test fun soundEffectDuringListeningCallSuppressesSpeakPromptUntilEchoTailClears() {
-        val listening = EchoMuseUiState(callPhase = CallPhase.LISTENING, soundEffectActive = false, transcriptText = "")
-        assertFalse(listening.isSoundEffectPlayingInCall)
-        assertTrue(listening.shouldShowListeningPrompt)
-
-        val playingSound = listening.copy(soundEffectActive = true)
-        assertTrue(playingSound.isSoundEffectPlayingInCall)
-        assertFalse(playingSound.shouldShowListeningPrompt)
-
-        val withCaption = listening.copy(transcriptText = "Hello")
-        assertFalse(withCaption.shouldShowListeningPrompt)
-
-        val resumed = playingSound.copy(soundEffectActive = false)
-        assertFalse(resumed.isSoundEffectPlayingInCall)
-        assertTrue(resumed.shouldShowListeningPrompt)
+    @Test fun onlyAnOpenMicrophoneWithoutSoundMeansSpeakNow() {
+        val listening = EchoMuseUiState(callPhase = CallPhase.LISTENING)
+        assertEquals(Turn.GO, listening.callTurn)
+        assertEquals(Turn.GO, listening.copy(transcriptText = "Hello").callTurn)
+        assertEquals(Turn.LAST, listening.copy(hangupSeconds = 3).callTurn)
+        assertEquals(Turn.WARN, listening.copy(hardwareMicMuted = true, hangupSeconds = 3).callTurn)
+        assertEquals(Turn.MUSE, listening.copy(soundEffectActive = true).callTurn)
+        for (phase in CallPhase.entries - CallPhase.LISTENING) {
+            assertFalse(phase.name, EchoMuseUiState(callPhase = phase).callTurn.speakNow)
+        }
     }
 }

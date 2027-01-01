@@ -36,6 +36,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -48,6 +49,7 @@ import jp.nuits.echomuse.audio.EarconPlayer
 import jp.nuits.echomuse.audio.WakeCuePlayer
 import jp.nuits.echomuse.ui.MainActivity
 import jp.nuits.muse.audio.AndroidPcm24kTrack
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import jp.nuits.muse.audio.AndroidSoundPlayer
 import jp.nuits.muse.audio.PlaybackEchoGuard
@@ -79,12 +81,13 @@ import jp.nuits.muse.protocol.SavedPairing
 import jp.nuits.muse.protocol.SavedPairingState
 import jp.nuits.muse.protocol.ServerHosts
 import jp.nuits.muse.protocol.chat
-import jp.nuits.muse.protocol.sendEndCall
 import jp.nuits.muse.protocol.streamTts
+import jp.nuits.muse.protocol.sendEndCall
 import jp.nuits.muse.rtc.RealtimeVideoCall
 import jp.nuits.muse.video.AndroidH264SurfaceDecoder
 import jp.nuits.muse.wakeword.PreRollFrameBuffer
 import jp.nuits.echomuse.customwake.WakeEngine
+import jp.nuits.echomuse.customwake.WakeProfile
 import jp.nuits.echomuse.customwake.WakeSensitivity
 import org.json.JSONArray
 import org.json.JSONObject
@@ -103,6 +106,12 @@ object EchoMuseRuntime {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + runtimeExceptionHandler)
     private val _state = MutableStateFlow(EchoMuseUiState())
     val state: StateFlow<EchoMuseUiState> = _state.asStateFlow()
+    private val _wakeLiveTelemetry = MutableStateFlow(WakeLiveTelemetry())
+    val wakeLiveTelemetry: StateFlow<WakeLiveTelemetry> = _wakeLiveTelemetry.asStateFlow()
+    @Volatile
+    private var standardLiveTestCutoff: Int? = null
+    @Volatile
+    private var liveTestSuppressedUntilMs: Long = 0L
     internal val commandPermissions = CommandPermissions()
 
     private var appContext: Context? = null
@@ -180,11 +189,11 @@ object EchoMuseRuntime {
 
     internal fun callSilenceConfigFor(
         wakeGeneration: Long?,
-        wakeSetupWizard: Boolean = false,
+        naming: Boolean = false,
     ): CallSilenceConfig =
         CallSilenceConfig(
             initialTimeoutMs = when {
-                wakeSetupWizard -> WAKE_WIZARD_INITIAL_SILENCE_MS
+                naming -> NAMING_INITIAL_SILENCE_MS
                 wakeGeneration != null -> WAKE_CALL_INITIAL_SILENCE_MS
                 else -> MANUAL_CALL_INITIAL_SILENCE_MS
             },
@@ -248,13 +257,19 @@ object EchoMuseRuntime {
         ::isNetworkOnline, ::buildDeviceDescription,
     )
     private const val POST_HANGUP_GUARD_MS = 1_000L
-    private const val WAKE_CHIME_MUTE_MS = 340L
-    private const val READY_CHIME_MUTE_MS = 190L
+    private const val WAKE_CHIME_MUTE_MS = 190L
+    private const val TURN_CHIME_MUTE_MS = 250L
     private const val END_CHIME_MUTE_MS = 470L
+    private const val CUE_ECHO_TAIL_MS = 80L
     private const val SOUND_ECHO_TAIL_MS = 220L
+    private const val ENROLLMENT_HANDOFF_REASON = "enrollment_handoff"
     private const val WAKE_CALL_INITIAL_SILENCE_MS = 5_000L
     private const val MANUAL_CALL_INITIAL_SILENCE_MS = 7_000L
-    private const val WAKE_WIZARD_INITIAL_SILENCE_MS = 20_000L
+    private const val NAMING_INITIAL_SILENCE_MS = 20_000L
+    private const val NAME_SET = "name.set"
+    private const val NAMING_LINK_WAIT_MS = 10_000L
+    private const val NAMING_REPLY_TIMEOUT_MS = 20_000L
+    private const val NAMING_SPEECH_TIMEOUT_MS = 12_000L
     private const val AVATAR_SYNC_INTERVAL_MS = 10_000L
     private const val CALL_AVATAR_SYNC_INTERVAL_MS = 2_000L
 
@@ -292,32 +307,99 @@ object EchoMuseRuntime {
         engineProvider = { wakeEngine },
         standardWakeLabel = { s(R.string.wake_default, "Hey Muse") },
         defaultMemberLabel = { num -> sf(R.string.cw_member_default, "Member %1\$d", num) },
-        currentDraft = { _state.value.wakeDialogDraft },
-        currentReturnTarget = { _state.value.pendingWakeReturnTarget },
-        onDraftChanged = { draft -> _state.update { it.copy(wakeDialogDraft = draft) } },
         onEnrollmentRequested = ::onWakeEnrollmentRequested,
-        onMemberRemovedRetrain = ::retrainAfterVoiceMemberRemoval,
+        onMemberRemovedRetrain = { trainInBackground(it) },
+        onAllMembersRemoved = {
+            cancelTraining()
+            clearCustomTrainedSignature()
+        },
     )
 
-    private var voiceRetrainJob: Job? = null
+    private var trainingJob: Job? = null
+    @Volatile
+    private var selectWhenTrained = false
+    private var trainingPaused = false
 
-    private fun retrainAfterVoiceMemberRemoval(modelNumber: Int) {
+    /** Trains in the background and keeps going when the screen that started it is closed. */
+    fun trainInBackground(modelNumber: Int, select: Boolean = false) {
         val engine = wakeEngine ?: return
-        voiceRetrainJob?.cancel()
-        voiceRetrainJob = scope.launch {
+        val previous = trainingJob
+        previous?.cancel()
+        selectWhenTrained = selectWhenTrained || select
+        trainingPaused = false
+        _state.update { it.copy(trainingPercent = 0, trainingFailed = false) }
+        trainingJob = scope.launch {
+            previous?.join()
+            _state.update { it.copy(trainingPercent = 0, trainingFailed = false) }
             try {
-                val profile = engine.store.library.profileOrNull(modelNumber) ?: return@launch
-                if (!engine.store.library.canTrain(profile)) return@launch
-                val candidate = engine.trainOnDevice(modelNumber = modelNumber)
-                val level = profile.sensitivityLevel.coerceIn(WakeSensitivity.MIN_LEVEL, WakeSensitivity.MAX_LEVEL)
+                val profile = engine.store.library.profileOrNull(modelNumber) ?: run {
+                    selectWhenTrained = false
+                    _state.update { it.copy(trainingPercent = null) }
+                    return@launch
+                }
+                val level = profile.sensitivityLevel
+                    .coerceIn(WakeSensitivity.MIN_LEVEL, WakeSensitivity.MAX_LEVEL)
+                val candidate = engine.trainOnDevice(modelNumber = modelNumber) { percent ->
+                    if (isActive) _state.update { it.copy(trainingPercent = percent) }
+                }
+                ensureActive()
+                if (engine.store.library.profileOrNull(modelNumber) == null) {
+                    selectWhenTrained = false
+                    _state.update { it.copy(trainingPercent = null) }
+                    return@launch
+                }
                 val cutoff = WakeSensitivity.thresholdForLevel(candidate.evaluation.recommendedThreshold, level)
-                engine.applyTrainedCandidate(candidate, cutoff, level)
-                Log.i(TAG, "Background retrain completed after voice member removal (model=$modelNumber)")
+                val updated = engine.applyTrainedCandidate(candidate, cutoff, level)
+                markCustomProfileTrained(updated.profile(modelNumber), updated.householdSounds.size)
+                if (selectWhenTrained) engine.selectProfile(modelNumber)
+                selectWhenTrained = false
+                _state.update { it.copy(trainingPercent = null) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.w(TAG, "Background retrain after voice member removal failed: ${e.message}")
+                Log.w(TAG, "Wake-word training failed: ${e.message}")
+                _state.update { it.copy(trainingPercent = null, trainingFailed = true) }
             }
+        }
+    }
+
+    /** Training competes with recording for the processor, so it stops first and [resumeTraining] starts it again. */
+    fun pauseTraining() {
+        trainingPaused = trainingPaused || _state.value.trainingPercent != null
+        trainingJob?.cancel()
+        _state.update { it.copy(trainingPercent = null, trainingFailed = false) }
+    }
+
+    fun resumeTraining() {
+        if (!trainingPaused) return
+        trainingPaused = false
+        wakeEngine?.store?.library?.primaryCustomProfile()?.let { trainInBackground(it.number) }
+    }
+
+    /** Stops training permanently when all custom wake-word profiles are cleared or reset. */
+    fun cancelTraining() {
+        selectWhenTrained = false
+        trainingPaused = false
+        trainingJob?.cancel()
+        trainingJob = null
+        _state.update { it.copy(trainingPercent = null, trainingFailed = false) }
+    }
+
+    internal suspend fun awaitCallClosed() {
+        closingCallJob?.join()
+    }
+
+    /** Switches between "Hey Muse" and the custom wake word, training the custom one first when needed. */
+    fun useCustomWake(custom: Boolean) {
+        val engine = wakeEngine ?: return
+        val profile = engine.store.library.primaryCustomProfile()
+        when {
+            !custom || profile == null -> {
+                selectWhenTrained = false
+                engine.selectProfile(null)
+            }
+            profile.model != null -> engine.selectProfile(profile.number)
+            else -> trainInBackground(profile.number, select = true)
         }
     }
 
@@ -328,10 +410,13 @@ object EchoMuseRuntime {
         wakeCalls = wakeCalls,
         wakeEngine = ::requireWakeEngine,
         isCallActive = { isCallActive },
-        canListen = { closingCallJob?.isCompleted != false && !pendingEndCalls.paused },
+        canListen = { closingCallJob?.isCompleted != false && !pendingEndCalls.paused && _state.value.naming == null },
         muteCallInput = { captureStart, now ->
             shouldMuteCallMicForSound(nowElapsedMs = now, captureStartElapsedMs = captureStart)
         },
+        standardLiveTestThreshold = { standardLiveTestCutoff },
+        suppressLiveUntilMs = { liveTestSuppressedUntilMs },
+        onLiveTelemetry = { _wakeLiveTelemetry.value = it },
         onWake = { generation -> startVoiceCall(wakeGeneration = generation) },
     ) {
         hangupCall("input_overflow")
@@ -373,7 +458,7 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
             if (appContext == null) {
                 appContext = ctx
                 WakeCuePlayer.onCuePlayback = { durationMs ->
-                    soundEchoGuard.suppressFor(durationMs + SOUND_ECHO_TAIL_MS)
+                    soundEchoGuard.suppressFor(durationMs + CUE_ECHO_TAIL_MS)
                 }
                 val engine = WakeEngine(
                     context = ctx,
@@ -593,9 +678,12 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
         if (stop != null) hangupCall(expectedCall = stop)
     }
 
-    fun beginWakeTuning(): Boolean = synchronized(callLock) {
+    fun beginWakeTuning(allowWhenDisabled: Boolean = false): Boolean = synchronized(callLock) {
         val state = _state.value
-        if (isCallActive || (!state.wakeWordEnabled && !state.wakeDataError) || state.effectiveStage != ScreenStage.STANDBY) {
+        if (isCallActive ||
+            (!allowWhenDisabled && !state.wakeWordEnabled && !state.wakeDataError) ||
+            state.effectiveStage != ScreenStage.STANDBY
+        ) {
             return false
         }
         _state.update {
@@ -608,6 +696,75 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
         }
         wakeCalls.reset()
         true
+    }
+
+    fun startStandardLiveTest(thresholdPercent: Int) {
+        val clamped = thresholdPercent.coerceIn(WakeTest.MIN_THRESHOLD, WakeTest.MAX_THRESHOLD)
+        _wakeLiveTelemetry.value = WakeLiveTelemetry()
+        standardLiveTestCutoff = clamped
+        suppressLiveTestFor(220L)
+    }
+
+    fun updateStandardLiveTestThreshold(thresholdPercent: Int) {
+        val clamped = thresholdPercent.coerceIn(WakeTest.MIN_THRESHOLD, WakeTest.MAX_THRESHOLD)
+        if (standardLiveTestCutoff != null) {
+            standardLiveTestCutoff = clamped
+        }
+        suppressLiveTestFor(220L)
+    }
+
+    fun stopStandardLiveTest() {
+        standardLiveTestCutoff = null
+        _wakeLiveTelemetry.value = WakeLiveTelemetry()
+    }
+
+    fun suppressLiveTestFor(durationMs: Long) {
+        val until = SystemClock.elapsedRealtime() + durationMs.coerceAtLeast(0L)
+        if (until > liveTestSuppressedUntilMs) {
+            liveTestSuppressedUntilMs = until
+        }
+    }
+
+    fun getStandardWakeThreshold(): Int =
+        (appContext?.getSharedPreferences("wake", Context.MODE_PRIVATE)
+            ?.getInt("threshold", WakeTest.DEFAULT) ?: _state.value.wakeThreshold)
+            .coerceIn(WakeTest.MIN_THRESHOLD, WakeTest.MAX_THRESHOLD)
+
+    fun setStandardWakeThreshold(threshold: Int) {
+        val clamped = threshold.coerceIn(WakeTest.MIN_THRESHOLD, WakeTest.MAX_THRESHOLD)
+        appContext?.getSharedPreferences("wake", Context.MODE_PRIVATE)
+            ?.edit()?.putInt("threshold", clamped)?.apply()
+        val lib = wakeEngine?.takeIf { !it.store.loadFailed }?.store?.library
+        if (lib?.active == null) {
+            _state.update { it.copy(wakeThreshold = clamped) }
+        }
+    }
+
+    private fun trainingSignature(profile: WakeProfile, householdCount: Int): String =
+        "${profile.number}|${profile.speakers.joinToString(",") { "${it.number}:${it.clips.size}:${it.talkClips.size}" }}|${profile.similarPhrases.size}|$householdCount"
+
+    fun markCustomProfileTrained(profile: WakeProfile, householdCount: Int) {
+        val sig = trainingSignature(profile, householdCount)
+        appContext?.getSharedPreferences("wake", Context.MODE_PRIVATE)
+            ?.edit()?.putString("custom_trained_sig", sig)?.apply()
+    }
+
+    fun clearCustomTrainedSignature() {
+        appContext?.getSharedPreferences("wake", Context.MODE_PRIVATE)
+            ?.edit()?.remove("custom_trained_sig")?.apply()
+    }
+
+    fun isCustomProfileDirty(profile: WakeProfile, householdCount: Int): Boolean {
+        if (profile.model == null) return true
+        val prefs = appContext?.getSharedPreferences("wake", Context.MODE_PRIVATE) ?: return false
+        val currentSig = trainingSignature(profile, householdCount)
+        val savedSig = prefs.getString("custom_trained_sig", null)
+        if (savedSig == null) {
+            // Existing pre-upgrade trained profile starts clean.
+            prefs.edit().putString("custom_trained_sig", currentSig).apply()
+            return false
+        }
+        return savedSig != currentSig
     }
 
     fun startWakeTest(threshold: Int, kind: WakeTest.Kind = WakeTest.Kind.STANDARD) {
@@ -636,6 +793,8 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
 
     fun endWakeTuning(threshold: Int? = null) {
         val clamped = threshold?.coerceIn(WakeTest.MIN_THRESHOLD, WakeTest.MAX_THRESHOLD)
+        standardLiveTestCutoff = null
+        _wakeLiveTelemetry.value = WakeLiveTelemetry()
         synchronized(callLock) {
             if (!_state.value.wakeTuning) return
             if (clamped != null) {
@@ -680,10 +839,13 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
     }
 
     private var enrollmentHangupJob: Job? = null
-    private var wakeWizardJob: Job? = null
 
     private fun onWakeEnrollmentRequested(request: WakeEnrollmentRequest) {
         _state.update { it.copy(pendingWakeEnrollment = request) }
+        hangUpAfterClosingSentence()
+    }
+
+    private fun hangUpAfterClosingSentence() {
         enrollmentHangupJob?.cancel()
         val callGenToEnd = synchronized(callLock) { activeCallGen }
         if (callGenToEnd == 0L) return
@@ -702,9 +864,123 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
                 delay(150L)
             }
             if (isCallGenActive(callGenToEnd)) {
-                hangupCall(expectedCall = callGenToEnd)
+                hangupCall(reason = ENROLLMENT_HANDOFF_REASON, expectedCall = callGenToEnd)
             }
         }
+    }
+
+    private val nextNamingId = AtomicLong(0L)
+    private var namingJob: Job? = null
+
+    /** Muse asks for a name in the selected chat, then sets it with `name.set` from the spoken answer. */
+    fun startNaming(kind: NamingKind, subject: String = "", speaker: Int? = null, startsOver: Boolean = false) {
+        val previous = namingJob
+        previous?.cancel()
+        if (_state.value.naming != null) endNamingCall()
+        val naming = Naming(kind, subject, speaker, startsOver, id = nextNamingId.incrementAndGet())
+        _state.update { it.copy(naming = naming, errorSeverity = ErrorSeverity.NONE, errorMessage = "") }
+        namingJob = scope.launch {
+            previous?.join()
+            runNaming(naming)
+        }
+    }
+
+    fun stopNaming() {
+        if (_state.value.naming == null) return
+        namingJob?.cancel()
+        endNamingCall()
+        _state.update { it.copy(naming = null) }
+    }
+
+    private fun endNamingCall() {
+        if (isCallActive) hangupCall("naming_closed") else closeSoundPlayer()
+    }
+
+    private fun updateNaming(id: Long, change: (Naming) -> Naming) =
+        _state.update { s -> if (s.naming?.id == id) s.copy(naming = change(s.naming)) else s }
+
+    private suspend fun runNaming(naming: Naming) {
+        fun step(step: NamingStep) = updateNaming(naming.id) { it.copy(step = step) }
+        // Muse must not ask while the answer cannot be heard.
+        state.first { !it.hardwareMicMuted }
+        withTimeoutOrNull(NAMING_LINK_WAIT_MS) { state.first { it.canTalkWithMuse } }
+        closingCallJob?.join()
+        val session = activeControlLink.get()?.session?.takeIf { it.isReadyAndOpen && _state.value.canTalkWithMuse }
+        val chats = _state.value.chats
+        if (session == null || chats == null) return step(NamingStep.OFFLINE)
+        val question = when (naming.kind) {
+            NamingKind.ADD_VOICE -> s(R.string.naming_question_add, "Whose voice are we adding?")
+            NamingKind.RENAME_VOICE -> sf(R.string.naming_question_rename, "What should I call \"%1\$s\" from now on?", naming.subject)
+            NamingKind.NEW_CHAT -> s(R.string.naming_question_chat, "What should the new chat be called?")
+        }
+        val startedAt = SystemClock.elapsedRealtime()
+        val speech = try {
+            val reply = session.chat(
+                message = Naming.prompt(naming.kind, question, naming.subject),
+                sessionId = chats.threadId,
+                voice = true,
+                timeoutMs = NAMING_REPLY_TIMEOUT_MS,
+            ).last()
+            val mp3 = java.io.ByteArrayOutputStream()
+            withTimeout(NAMING_SPEECH_TIMEOUT_MS) { session.streamTts(reply.messageId) { mp3.write(it) } }
+            mp3.toByteArray()
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            Log.w(TAG, "Muse could not ask for the name: ${e.javaClass.simpleName}")
+            return step(NamingStep.OFFLINE)
+        }
+        Log.i(TAG, "Name question ready in ${SystemClock.elapsedRealtime() - startedAt}ms")
+        step(NamingStep.ASKING)
+        // The question is also on the screen, so a muted speaker does not stop the conversation.
+        try {
+            runtimeSoundPlayer.play(speech, limitMs = 30_000) {}
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            Log.w(TAG, "Name question was not played: ${e.message}")
+        }
+        currentCoroutineContext().ensureActive()
+        // Connect while the question plays. The microphone stays muted until it has finished.
+        if (!startVoiceCall(naming = true)) return step(NamingStep.OFFLINE)
+        val connected = state.first { it.callPhase != CallPhase.CONNECTING && it.callPhase != CallPhase.WAKING_VM }
+            .callPhase != CallPhase.IDLE
+        val ended = state.first { it.callPhase == CallPhase.IDLE }
+        val failed = !connected || ended.errorSeverity != ErrorSeverity.NONE
+        _state.update { s ->
+            if (s.naming?.id != naming.id) s else s.copy(
+                naming = if (s.naming.step == NamingStep.DECIDED) s.naming
+                else s.naming.copy(step = if (failed) NamingStep.OFFLINE else NamingStep.NO_NAME),
+                errorSeverity = if (s.showsEndWarning()) s.errorSeverity else ErrorSeverity.NONE,
+                errorMessage = if (s.showsEndWarning()) s.errorMessage else "",
+            )
+        }
+    }
+
+    private fun setNameFromMuse(params: JSONObject, ownerKey: String?): JSONObject {
+        if (ownerKey == null || store?.matchesPairing(ownerKey) != true) throw CommandFailure("unpaired", "unpaired")
+        val naming = _state.value.naming?.takeIf { it.step == NamingStep.ASKING }
+            ?: throw CommandFailure("not_asked", "Echo Muse is not asking for a name now")
+        val raw = params.opt("name") as? String ?: throw CommandFailure("invalid_params", "name must be a string")
+        val profile = wakeEngine?.takeIf { !it.store.loadFailed }?.store?.library?.primaryCustomProfile()
+        val taken = when (naming.kind) {
+            NamingKind.NEW_CHAT -> _state.value.chats?.threads?.keys.orEmpty() + mainChatNames() +
+                ChatTargets.RESERVED_MAIN_NAMES
+            else -> if (naming.startsOver) emptyList() else profile?.speakers.orEmpty()
+                .filter { it.number != naming.speaker }.map { it.alias }
+        }
+        val name = try {
+            Naming.check(raw, taken)
+        } catch (e: CommandFailure) {
+            if (e.code == "duplicate_name") updateNaming(naming.id) { it.copy(duplicate = Naming.clean(raw)) }
+            throw e
+        }
+        if (naming.kind == NamingKind.RENAME_VOICE) {
+            val engine = requireWakeEngine()
+            engine.renameSpeaker(requireNotNull(profile).number, requireNotNull(naming.speaker), name)
+        }
+        updateNaming(naming.id) { it.copy(step = NamingStep.DECIDED, name = name) }
+        hangUpAfterClosingSentence()
+        return JSONObject().put("ok", true).put("name", name)
+            .put("next_step", "Say one short closing sentence, then stop speaking.")
     }
 
     fun consumePendingWakeEnrollment(id: Long): WakeEnrollmentRequest? {
@@ -712,11 +988,7 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
         _state.update { s ->
             if (s.pendingWakeEnrollment?.id == id) {
                 consumed = s.pendingWakeEnrollment
-                s.copy(
-                    pendingWakeEnrollment = null,
-                    pendingWakeReturnTarget = null,
-                    wakeDialogDraft = null,
-                )
+                s.copy(pendingWakeEnrollment = null)
             } else {
                 s
             }
@@ -724,174 +996,9 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
         return consumed
     }
 
-    fun consumePendingWakeReturnTarget(): WakeReturnTarget? {
-        var consumed: WakeReturnTarget? = null
-        _state.update { s ->
-            consumed = s.pendingWakeReturnTarget
-            if (consumed != null) s.copy(pendingWakeReturnTarget = null) else s
-        }
-        return consumed
-    }
-
-    private fun buildWakeWizardPrompt(mode: WakeDialogMode, existingWakeName: String): String = when (mode) {
-        WakeDialogMode.NEW -> """
-[Echo Show 5 カスタム呼び方設定ウィザード開始]
-あなたは Echo Show 5 の画面前で初めて使う人に、好きな呼び方（「へい〇〇」「ねえ〇〇」など）の設定を声でやさしく案内するウィザードです。
-厳守ルール：
-1. 必ず一問一答（1回に1つだけ質問）で短く簡潔に話す。
-2. 今回の最初の返答では、ツールを呼ばずに「新しい呼び方を設定しましょう。どんな呼び方にしたいですか？4〜7文字くらいがおすすめです。」のように**呼び方だけ**を1問聞いて終える。
-3. 次の発話で呼び方を聞いたら、すぐ `wakeword.set_draft(mode="new", wake_name=呼び方)` を呼び出してから「最初に声を登録する人のお名前を教えてください。」と1問だけ聞く。
-4. 登録する人のお名前を聞いたら、すぐ `wakeword.set_draft(mode="new", wake_name=呼び方, member_name=名前)` を呼び出して「『呼び方』を〇〇さんの声で登録しますね。よろしいですか？」と短く確認する。
-5. ユーザーが同意したら `wakeword.start_enrollment(mode="new", wake_name=呼び方, member_name=名前)` を呼び出し、「では録音画面へ切り替えます。最初だけ12秒ほど静かにお待ちください。」と一言伝えて終える。
-        """.trimIndent()
-        WakeDialogMode.ADD_MEMBER -> """
-[Echo Show 5 家族の声追加ウィザード開始]
-Echo Show 5 の呼び方「$existingWakeName」に、ほかの家族の声を追加します。
-厳守ルール：
-1. 必ず一問一答で短く簡潔に話す。
-2. 今回の最初の返答では、ツールを呼ばずに「『$existingWakeName』に家族の声を追加しますね。声を登録する人のお名前を教えてください。」と1問だけ聞いて終える。
-3. 次の発話でお名前を聞いたら、すぐ `wakeword.set_draft(mode="add_member", wake_name="$existingWakeName", member_name=名前)` を呼び出し、続けて `wakeword.start_enrollment(mode="add_member", wake_name="$existingWakeName", member_name=名前)` を呼び出して「〇〇さんの声を登録しますね。録音画面へ切り替えます。」と一言伝えて終える。
-        """.trimIndent()
-        WakeDialogMode.EDIT -> {
-            val lib = wakeEngine?.store?.library
-            val primary = lib?.let { it.active ?: it.profiles.firstOrNull() }
-            val members = primary?.speakers
-                ?.joinToString("、") { it.alias.ifBlank { "${it.number}人目" } }.orEmpty()
-            """
-[Echo Show 5 呼び方・家族名の編集ウィザード開始]
-現在設定されている呼び方は「$existingWakeName」、登録されている家族は「$members」です。
-厳守ルール：
-1. 必ず一問一答で短く簡潔に話す。
-2. 今回の最初の返答では、ツールを呼ばずに「今の呼び方は『$existingWakeName』です。呼び方の表記と、家族のお名前、どちらを変更しますか？」と1問だけ聞いて終える。
-3. 変更内容が決まったら `wakeword.rename` を呼び出し、続けて `wakeword.set_draft(mode="edit", wake_name=最新呼び方, detail=変更内容)` で画面へ反映してから完了を伝える。
-            """.trimIndent()
-        }
-        WakeDialogMode.TROUBLESHOOT -> """
-[Echo Show 5 呼び方の反応調整ウィザード開始]
-Echo Show 5 の呼び方「$existingWakeName」の反応を調整します。今回の最初の返答では「誤反応や聞き逃しなど、気になっていることを教えてください。」と1問だけ聞いて終えてください。
-        """.trimIndent()
-    }
-
-    fun startWakeSetupCall(
-        mode: WakeDialogMode,
-        returnTarget: WakeReturnTarget = WakeReturnTarget.WakeHome,
-    ): Boolean {
-        val st = _state.value
-        val control = activeControlLink.get()
-        if (!st.linkConnected || !st.isPaired || st.suspendedVmId != null || !st.hasMicPermission || control == null) {
-            return false
-        }
-        val engine = wakeEngine ?: return false
-        synchronized(callLock) {
-            if (activeCallGen != 0L || wakeWizardJob?.isActive == true) return false
-        }
-        endWakeTuning()
-        val existingWake = if (mode != WakeDialogMode.NEW) {
-            val lib = engine.store.library
-            (lib.active ?: lib.profiles.firstOrNull())?.name.orEmpty()
-        } else {
-            ""
-        }
-        val destination = st.chats?.threadId
-        _state.update {
-            it.copy(
-                pendingWakeEnrollment = null,
-                pendingWakeReturnTarget = returnTarget,
-                wakeDialogDraft = WakeDialogDraft(mode = mode, wakeName = existingWake),
-                callPhase = CallPhase.CONNECTING,
-                transcriptText = "",
-                transcriptUserParts = emptyList(),
-                hangupSeconds = 0,
-                errorSeverity = ErrorSeverity.NONE,
-                errorMessage = "",
-            )
-        }
-        wakeDisplayAndBringToFront()
-
-        val wizardPrompt = buildWakeWizardPrompt(mode, existingWake)
-        wakeWizardJob = scope.launch {
-            var openingText = ""
-            try {
-                // Phase 1: Ask Muse to speak the opening wizard question via Chat + TTS on the exact same thread.
-                val wizStart = SystemClock.elapsedRealtime()
-                val replies = withContext(Dispatchers.IO) {
-                    control.session.chat(
-                        message = wizardPrompt,
-                        sessionId = destination,
-                        voice = true,
-                        timeoutMs = 20_000L,
-                    )
-                }
-                val reply = replies.lastOrNull()
-                if (reply != null && reply.text.isNotBlank()) {
-                    openingText = sanitizeDisplayText(reply.text).trim()
-                    Log.i(TAG, "Wake wizard opening reply in ${SystemClock.elapsedRealtime() - wizStart}ms (msgId=${reply.messageId}, len=${openingText.length})")
-                    _state.update {
-                        if (it.wakeDialogDraft != null) {
-                            it.copy(callPhase = CallPhase.SPEAKING, transcriptText = openingText, transcriptUserParts = emptyList())
-                        } else it
-                    }
-                    val mp3 = withContext(Dispatchers.IO) {
-                        runCatching {
-                            val buf = java.io.ByteArrayOutputStream()
-                            withTimeoutOrNull(12_000L) {
-                                control.session.streamTts(reply.messageId) { chunk -> buf.write(chunk) }
-                            }
-                            buf.toByteArray()
-                        }.onFailure { err ->
-                            Log.w(TAG, "Wake wizard TTS fetch failed: ${err.message}")
-                        }.getOrNull()
-                    }
-                    Log.i(TAG, "Wake wizard TTS bytes=${mp3?.size ?: 0} muted=${isMediaMuted()}")
-                    if (mp3 != null && mp3.isNotEmpty() && !isMediaMuted()) {
-                        val playedMs = runCatching {
-                            runtimeSoundPlayer.play(mp3, limitMs = 30_000) {}
-                        }.onFailure { err ->
-                            Log.w(TAG, "Wake wizard TTS playback failed: ${err.message}")
-                        }.getOrDefault(0)
-                        if (playedMs > 0) {
-                            Log.i(TAG, "Wake wizard TTS playing (${playedMs}ms)")
-                            val endWait = SystemClock.elapsedRealtime() + playedMs.toLong().coerceIn(500L, 30_000L) + 400L
-                            while (runtimeSoundPlayer.state == SoundPlayer.State.BUSY &&
-                                SystemClock.elapsedRealtime() < endWait
-                            ) {
-                                delay(80L)
-                            }
-                            delay(250L)
-                        }
-                    }
-                } else {
-                    Log.w(TAG, "Wake wizard received empty chat replies (${replies.size})")
-                }
-                // Phase 2: Seamlessly open RealtimeVoiceCall on the same thread so the user answers naturally.
-                val started = startVoiceCall(
-                    threadId = destination,
-                    wakeSetupMode = mode,
-                    initialTranscript = openingText,
-                )
-                if (!started) {
-                    resetCallState(SystemClock.elapsedRealtime())
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.w(TAG, "Wake setup wizard greeting failed, falling back to live voice call: ${e.message}")
-                val started = startVoiceCall(
-                    threadId = destination,
-                    wakeSetupMode = mode,
-                    initialTranscript = openingText,
-                )
-                if (!started) {
-                    resetCallState(SystemClock.elapsedRealtime())
-                }
-            } finally {
-                wakeWizardJob = null
-            }
-        }
-        return true
-    }
-
     internal fun clearFamilyTest() {
+        standardLiveTestCutoff = null
+        _wakeLiveTelemetry.value = WakeLiveTelemetry()
         wakeEngine?.clearActiveSessionState()
         clearWakeMeasurement()
         wakeCalls.reset()
@@ -1116,13 +1223,13 @@ Echo Show 5 の呼び方「$existingWakeName」の反応を調整します。今
     fun startVoiceCall(
         threadId: String? = null,
         wakeGeneration: Long? = null,
-        wakeSetupMode: WakeDialogMode? = null,
-        initialTranscript: String = "",
+        naming: Boolean = false,
     ): Boolean {
         if (threadId != null && threadId.isBlank()) return false
         if (_state.value.suspendedVmId != null) return false
+        if (!naming && _state.value.naming != null) return false
         val nowElapsed = SystemClock.elapsedRealtime()
-        if (wakeSetupMode == null && nowElapsed < _state.value.postHangupGuardUntilElapsedMs) {
+        if (!naming && nowElapsed < _state.value.postHangupGuardUntilElapsedMs) {
             return false
         }
         val st = store ?: return false
@@ -1152,10 +1259,10 @@ Echo Show 5 の呼び方「$existingWakeName」の反応を調整します。今
         val destination = threadId ?: chats?.threadId
         val callGen: Long
         synchronized(callLock) {
-            if (_state.value.wakeTuning || activeCallGen != 0L || closingCallJob?.isCompleted == false) {
+            if ((_state.value.wakeTuning && !naming) || activeCallGen != 0L || closingCallJob?.isCompleted == false) {
                 return false
             }
-            if (SystemClock.elapsedRealtime() < _state.value.postHangupGuardUntilElapsedMs) {
+            if (!naming && SystemClock.elapsedRealtime() < _state.value.postHangupGuardUntilElapsedMs) {
                 return false
             }
             callGen = ++nextCallGen
@@ -1163,32 +1270,34 @@ Echo Show 5 の呼び方「$existingWakeName」の反応を調整します。今
             // Arm capture before exposing the call so a concurrent disable cannot be undone.
             preRollBuffer.startCapture(
                 includePreRoll = false,
-                muteUntilElapsedMs = SystemClock.elapsedRealtime() + WAKE_CHIME_MUTE_MS,
+                muteUntilElapsedMs = SystemClock.elapsedRealtime() + if (naming) 0L else WAKE_CHIME_MUTE_MS,
             )
             wakeCalls.reset()
             activeCallGen = callGen
             activeCallOwnerKey = pairing.pairingId
         }
 
-        closeSoundPlayer()
+        // Muse is still reading out the question when a naming call starts.
+        if (!naming) closeSoundPlayer()
 
         if (!isCallGenActive(callGen)) return false
-        CallDiagnostics.record("call", if (wakeGeneration != null) "wake" else "manual")
-        wakeDisplayAndBringToFront()
-        if (wakeSetupMode == null) {
+        CallDiagnostics.record("call", if (naming) "naming" else if (wakeGeneration != null) "wake" else "manual")
+        if (!naming) {
+            wakeDisplayAndBringToFront()
             EarconPlayer.playWakeChime()
         }
 
+        enrollmentHangupJob?.cancel()
+        enrollmentHangupJob = null
         _state.update { s ->
             if (isCallGenActive(callGen)) {
                 s.copy(
                     callPhase = CallPhase.CONNECTING,
                     activeChatName = if (threadId != null) s(R.string.chat_temporary, "Temporary") else requireNotNull(chats).selected,
+                    pendingWakeEnrollment = null,
                     hangupSeconds = 0,
-                    transcriptText = initialTranscript,
+                    transcriptText = "",
                     transcriptUserParts = emptyList(),
-                    wakeDialogDraft = if (wakeSetupMode == null) null else s.wakeDialogDraft,
-                    pendingWakeReturnTarget = if (wakeSetupMode == null) null else s.pendingWakeReturnTarget,
                     liveVideoActive = false,
                     videoTransport = "",
                     errorSeverity = ErrorSeverity.NONE,
@@ -1359,7 +1468,7 @@ Echo Show 5 の呼び方「$existingWakeName」の反応を調整します。今
                 ) { isCallGenActive(callGen) }
 
                 val silenceTimer = CallSilenceTimer(
-                    config = callSilenceConfigFor(wakeGeneration, wakeSetupWizard = wakeSetupMode != null),
+                    config = callSilenceConfigFor(wakeGeneration, naming),
                     isBusy = ::shouldMuteCallMicForSound,
                 ) { seconds ->
                     if (isCallGenActive(callGen)) {
@@ -1367,16 +1476,22 @@ Echo Show 5 の呼び方「$existingWakeName」の反応を調整します。今
                         Log.i(TAG, "Silence countdown: $seconds")
                     }
                 }
-                val events = CallCoordinator(_state, { isCallGenActive(callGen) }, silenceTimer) {
-                    preRollBuffer.muteUntil(SystemClock.elapsedRealtime() + READY_CHIME_MUTE_MS)
-                    EarconPlayer.playReadyChime()
+                val events = CallCoordinator(
+                    _state, { isCallGenActive(callGen) }, silenceTimer, soundPlaying = ::shouldMuteCallMicForSound,
+                ) {
+                    // No turn follows Muse's closing sentence.
+                    val s = _state.value
+                    if (s.pendingWakeEnrollment == null && s.naming?.step != NamingStep.DECIDED) {
+                        preRollBuffer.muteUntil(SystemClock.elapsedRealtime() + TURN_CHIME_MUTE_MS)
+                        EarconPlayer.playTurnChime()
+                    }
                 }
                 fun cleanupFailure(session: LinkSession): (String, ByteArray) -> Unit = { id, body ->
                     enqueuePendingEndCall(ownerKey, session.vmId, id, body)
                 }
                 var admissionSent = false
 
-                val useVideoCall = wakeSetupMode == null && _state.value.videoCallEnabled
+                val useVideoCall = _state.value.videoCallEnabled && !naming
                 h264Decoder.resetSession()
 
                 suspend fun runOnSession(session: LinkSession) {
@@ -1500,9 +1615,8 @@ Echo Show 5 の呼び方「$existingWakeName」の反応を調整します。今
                     enrollmentHangupJob?.cancel()
                     enrollmentHangupJob = null
                     closeSoundPlayer()
-                    soundEchoGuard.suppressFor(END_CHIME_MUTE_MS)
                     resetCallState(SystemClock.elapsedRealtime() + POST_HANGUP_GUARD_MS)
-                    EarconPlayer.playEndChime()
+                    playEndChime()
                     resumeAfterCall(500L)
                 }
                 try {
@@ -1582,12 +1696,9 @@ Echo Show 5 の呼び方「$existingWakeName」の反応を調整します。今
         var wasActive = false
         val guardUntil = SystemClock.elapsedRealtime() + POST_HANGUP_GUARD_MS
 
+        val keepEnrollment = reason == ENROLLMENT_HANDOFF_REASON
         synchronized(callLock) {
             if (expectedCall != null && activeCallGen != expectedCall) return
-            if (expectedCall == null) {
-                wakeWizardJob?.cancel()
-                wakeWizardJob = null
-            }
             if (activeCallGen != 0L || _state.value.callPhase != CallPhase.IDLE) {
                 wasActive = true
                 activeCallGen = 0L
@@ -1599,17 +1710,27 @@ Echo Show 5 の呼び方「$existingWakeName」の反応を調整します。今
                 closingCallJob = jobToCancel
             }
         }
+        if (!keepEnrollment) {
+            enrollmentHangupJob?.cancel()
+            enrollmentHangupJob = null
+        }
 
-        resetCallState(guardUntil, clearPendingEnrollment = reason == "wake_dialog_cancel")
+        resetCallState(guardUntil, clearPendingEnrollment = !keepEnrollment)
         if (wasActive) {
             closeSoundPlayer()
-            soundEchoGuard.suppressFor(END_CHIME_MUTE_MS)
-            EarconPlayer.playEndChime()
+            playEndChime()
         }
 
         // Leave the transport and playback owner alive until end-call completes.
         callToStop?.requestHangup(reason) ?: jobToCancel?.cancel()
         if (wasActive) resumeAfterCall(700L)
+    }
+
+    private fun playEndChime() {
+        if (_state.value.naming?.step != NamingStep.DECIDED) {
+            soundEchoGuard.suppressFor(END_CHIME_MUTE_MS)
+            EarconPlayer.playEndChime()
+        }
     }
 
     private fun resetCallState(guardUntil: Long, clearPendingEnrollment: Boolean = false) {
@@ -1619,7 +1740,6 @@ Echo Show 5 の呼び方「$existingWakeName」の反応を調整します。今
         _state.update {
             it.copy(
                 callPhase = CallPhase.IDLE,
-                wakeDialogDraft = null,
                 pendingWakeEnrollment = if (clearPendingEnrollment) null else it.pendingWakeEnrollment,
                 soundEffectActive = false,
                 hangupSeconds = 0,
@@ -2087,6 +2207,7 @@ Echo Show 5 の呼び方「$existingWakeName」の反応を調整します。今
             avatarSyncJob?.cancel()
             avatarSyncJob = null
             avatarSyncOwnerKey = ""
+            stopNaming()
             hangupCall(hangupReason)
         }
         refreshStateFromDisk()
@@ -2223,6 +2344,13 @@ Echo Show 5 の呼び方「$existingWakeName」の反応を調整します。今
                 ),
             ) { params -> invokeGuarded("display.card", params) },
             Command(
+                name = NAME_SET,
+                description = "Set the name that Echo Muse is asking for right now. Only works during that question.",
+                required = mapOf(
+                    "name" to Parameter(JsonType.STRING, "Only the name or nickname from the user's answer, up to ${Naming.MAX_LENGTH} characters."),
+                ),
+            ) { params -> invokeGuarded(NAME_SET, params) },
+            Command(
                 name = "audio.set_volume",
                 description = "Set media volume to the nearest supported step. Zero mutes playback.",
                 required = percentParam,
@@ -2263,7 +2391,8 @@ Echo Show 5 の呼び方「$existingWakeName」の反応を調整します。今
         params: JSONObject,
         ownerKey: String? = null,
         onBeforeStateUpdateForTest: (() -> Unit)? = null,
-    ): JSONObject = deviceCommands.executeDeviceCommand(name, params, ownerKey, onBeforeStateUpdateForTest)
+    ): JSONObject = if (name == NAME_SET) setNameFromMuse(params, ownerKey)
+    else deviceCommands.executeDeviceCommand(name, params, ownerKey, onBeforeStateUpdateForTest)
 
     private fun isNetworkOnline(): Boolean {
         val ctx = appContext ?: return false
