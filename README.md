@@ -17,7 +17,8 @@
 >   (the 960x480 landscape layout is unchanged)
 > - Two-account profile switching (A/B credential stores; long-press the
 >   standby pill to switch)
-> - Longer call silence timeout (about 2x upstream defaults)
+> - Longer call timeouts (silence 20/45/90s, overall 600s, connect 45s x3; see beta.12 notes)
+- Notify ring/card with snooze, software mic mute, sky background, weather page, work-status avatar
 > - Japanese locale forced for correct kanji glyph forms
 > - Standby clock pinned to Asia/Tokyo; ambient-light readout and
 >   standby auto-dim on the round panel
@@ -28,7 +29,7 @@
 >   Echo Muse設定 Space are pushed by the paired Muse and applied in place
 >   (see [docs/space-settings-sync.md](docs/space-settings-sync.md))
 >
-> Current fork release: 0.2.3 (based on upstream 0.1.0).
+> Current fork release: 0.2.4-beta.13 (based on upstream v0.2.0, muse-gadget SDK v0.5.1, echo-muse-custom-wake v0.2.4).
 >
 > Prebuilt APKs for this fork are distributed via this repository's
 > GitHub Releases. An APK can only update an existing install when it is

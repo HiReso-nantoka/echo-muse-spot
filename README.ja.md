@@ -31,7 +31,7 @@
 >   アラーム表示を、ペアリング済みMuse経由で受け取りその場で反映
 >   （[docs/space-settings-sync.md](docs/space-settings-sync.md)）
 >
-> 現在のフォーク版：0.2.3（本家 0.1.0 ベース）。
+> 現在のフォーク版：0.2.4-beta.13（本家 v0.2.0 / muse-gadget SDK v0.5.1 / echo-muse-custom-wake v0.2.4 ベース）。
 >
 > ビルド済み APK は本リポジトリの GitHub Releases で配布します。
 > 既存インストールを上書き更新できるのは同じ鍵で署名された APK

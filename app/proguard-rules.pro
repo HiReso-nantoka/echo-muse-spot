@@ -1,7 +1,5 @@
 # SDK keep rules for MuseTrustManager, MuseOpusNative, and MuseWakeWordNative are bundled in
-# the muse-gadget-android AAR consumer-rules.pro files. Add app-specific rules here if needed.
+# the muse-gadget-android AAR consumer-rules.pro files, and ONNX Runtime / JNI trainer keep rules
+# are bundled in echo-muse-custom-wake's consumer-rules.pro. Add app-specific rules here if needed.
 
-# SilenceTimeoutExtender scales CallSilenceTimer.timeoutMs via reflection.
--keepclassmembers class jp.nuits.muse.protocol.CallSilenceTimer {
-    private long timeoutMs;
-}
+# (Silence timeouts use the SDK CallSilenceConfig since SDK v0.5.1; no reflection keep needed.)

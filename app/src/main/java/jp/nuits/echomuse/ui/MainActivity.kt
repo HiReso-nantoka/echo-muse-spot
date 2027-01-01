@@ -92,13 +92,20 @@ import jp.nuits.echomuse.service.SpaceSettingsData
 import org.json.JSONObject
 import jp.nuits.muse.protocol.AvatarAssets
 import jp.nuits.muse.protocol.GadgetStateStore
-import jp.nuits.muse.wakeword.WakeSensitivity
 import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.sin
+import android.media.MediaMetadataRetriever
+import android.util.Log
+import kotlinx.coroutines.CoroutineExceptionHandler
+import jp.nuits.echomuse.service.Turn
+import jp.nuits.echomuse.service.callTurn
+import jp.nuits.echomuse.service.primaryCustomProfile
+
+
 
 class PerimeterFrameView(context: android.content.Context) : View(context) {
     enum class SignalMode {
@@ -379,12 +386,16 @@ class ArcScrollbarView(context: Context) : View(context) {
 }
 
 class MainActivity : Activity() {
-    private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val uiExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        Log.e("EchoMuse", "Unhandled UI coroutine exception", throwable)
+    }
+    private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + uiExceptionHandler)
     private var clockJob: Job? = null
 
     private lateinit var rootFrame: FrameLayout
     private var commandBanner: TextView? = null
     private lateinit var perimeterView: PerimeterFrameView
+    private lateinit var voiceFlow: VoiceFlow
     private lateinit var dimScrimView: View
 
     private lateinit var standbyContainer: FrameLayout
@@ -460,6 +471,7 @@ class MainActivity : Activity() {
 
     private var loadedStillKey: String? = null
     private var loadedStillBitmap: Bitmap? = null
+    private var faceJob: Job? = null
     private lateinit var callAvatarVideo: TextureView
     private var clipPlayer: MediaPlayer? = null
     private var clipTarget: TextureView? = null
@@ -630,11 +642,14 @@ class MainActivity : Activity() {
     private lateinit var chatLabel: TextView
     private var chatDialog: AlertDialog? = null
     private lateinit var modeButtons: List<TextView>
-    private lateinit var sensitivityButtons: Map<WakeSensitivity, TextView>
-
+    private lateinit var sensitivityButtons: Map<Int, TextView>
+    private var customWakeStatus: TextView? = null
+    private lateinit var customWakeButtons: List<TextView>
+    private lateinit var callLimitButtons: Map<Int, TextView>
     private var userScrolledUp = false
     private var lastAutoScrollResetJob: Job? = null
     private var lastRenderedTranscript = ""
+
 
     companion object {
         private val TIME_FMT = DateTimeFormatter.ofPattern("HH:mm")
@@ -763,10 +778,14 @@ class MainActivity : Activity() {
         val intent = if (command.brightness) {
             Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:$packageName"))
         } else {
-            Intent(Settings.ACTION_NOTIFICATION_LISTENER_DETAIL_SETTINGS).putExtra(
-                Settings.EXTRA_NOTIFICATION_LISTENER_COMPONENT_NAME,
-                ComponentName(this, MediaAccessService::class.java).flattenToString(),
-            )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Intent(Settings.ACTION_NOTIFICATION_LISTENER_DETAIL_SETTINGS).putExtra(
+                    Settings.EXTRA_NOTIFICATION_LISTENER_COMPONENT_NAME,
+                    ComponentName(this, MediaAccessService::class.java).flattenToString(),
+                )
+            } else {
+                Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+            }
         }
         return try {
             startActivity(intent)
@@ -813,6 +832,10 @@ class MainActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
+        if (::voiceFlow.isInitialized && voiceFlow.isOpen) {
+            voiceFlow.close()
+            return
+        }
         if (::settingsOverlay.isInitialized && settingsOverlay.visibility == View.VISIBLE) {
             setSettingsVisible(false)
             return
@@ -846,6 +869,7 @@ class MainActivity : Activity() {
         unregisterLightSensor()
         EchoMuseRuntime.commandPermissions.openSettings = null
         resumed = false
+        if (::voiceFlow.isInitialized) voiceFlow.close()
         super.onPause()
         walk.stop()
         releaseClip()
@@ -865,9 +889,22 @@ class MainActivity : Activity() {
     }
 
     private fun applyImmersiveFullscreen() {
-        window.insetsController?.let { ctrl ->
-            ctrl.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
-            ctrl.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.insetsController?.let { ctrl ->
+                ctrl.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+                ctrl.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            }
+        } else {
+            // Android 9-10 (Fire OS 7) has no WindowInsetsController
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = (
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_FULLSCREEN
+                )
         }
     }
 
@@ -950,7 +987,6 @@ class MainActivity : Activity() {
         rootFrame = FrameLayout(this).apply {
             setBackgroundColor(0xFF11172E.toInt())
         }
-
         standbyContainer = buildStandbyLayout()
         weatherPanel = buildWeatherLayout()
         pagePanel = buildPageLayout()
@@ -959,8 +995,24 @@ class MainActivity : Activity() {
         suspendedPanel = buildSuspendedLayout()
         settingsOverlay = buildSettingsOverlay()
         notifyCardPanel = buildNotifyCardLayout()
-
         perimeterView = PerimeterFrameView(this)
+        // Upstream custom-wake enrollment / naming flow (960x480 design).
+        // On the round 480 panel it is scaled to half size so the whole
+        // flow stays visible and tappable; a native round layout is future work.
+        voiceFlow = VoiceFlow(
+            this, uiScope, EchoMuseRuntime.requireWakeEngine(),
+            onOpenChanged = { if (::rootFrame.isInitialized && resumed) renderState(EchoMuseRuntime.state.value) },
+        ) { exit ->
+            if (exit == VoiceFlow.Exit.BACK || exit == VoiceFlow.Exit.VOICES || exit == VoiceFlow.Exit.TRY) {
+                settingsOverlay.visibility = View.VISIBLE
+                renderSettings(EchoMuseRuntime.state.value)
+            }
+        }
+        if (isRound) {
+            voiceFlow.scaleX = 0.5f
+            voiceFlow.scaleY = 0.5f
+        }
+
         dimScrimView = View(this).apply {
             setBackgroundColor(0x66000000)
             visibility = View.GONE
@@ -983,6 +1035,7 @@ class MainActivity : Activity() {
         rootFrame.addView(suspendedPanel, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         rootFrame.addView(settingsOverlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         rootFrame.addView(notifyCardPanel, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        rootFrame.addView(voiceFlow, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         rootFrame.addView(perimeterView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         rootFrame.addView(dimScrimView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
 
@@ -1018,7 +1071,7 @@ class MainActivity : Activity() {
         setCompoundDrawables(image, null, null, null)
     }
 
-    // Pixel coordinates match the fixed 960x480 Echo Show panel.
+    // Pixel coordinates match the fixed 960x480 / round 480 design panels.
     private fun FrameLayout.place(view: View, x: Int, y: Int, w: Int, h: Int) {
         addView(view, FrameLayout.LayoutParams(w, h).apply { leftMargin = x; topMargin = y })
     }
@@ -1774,12 +1827,40 @@ class MainActivity : Activity() {
         }
         row(getString(R.string.settings_row_mic_mute), 862, stacked = true, id = "micMute").addView(micMuteSwitch, r(80, 72), r(48, 44))
         val sensitivity = row(getString(R.string.settings_row_sensitivity), 302, stacked = true, id = "sensitivity")
+        // Upstream replaced the LOW/DEFAULT/HIGH enum with a threshold
+        // (hundredths); the three presets keep the same meaning.
         sensitivityButtons = mapOf(
-            WakeSensitivity.LOW to getString(R.string.settings_sensitivity_low),
-            WakeSensitivity.DEFAULT to getString(R.string.settings_sensitivity_default),
-            WakeSensitivity.HIGH to getString(R.string.settings_sensitivity_high),
+            jp.nuits.echomuse.service.WakeTest.LOW to getString(R.string.settings_sensitivity_low),
+            jp.nuits.echomuse.service.WakeTest.DEFAULT to getString(R.string.settings_sensitivity_default),
+            jp.nuits.echomuse.service.WakeTest.HIGH to getString(R.string.settings_sensitivity_high),
         ).mapValues { (level, name) ->
-            sensitivity.option(name) { EchoMuseRuntime.setWakeSensitivity(level) }
+            sensitivity.option(name) { EchoMuseRuntime.setStandardWakeThreshold(level) }
+        }
+        // Upstream custom wake word: choose Hey Muse / custom, or add a
+        // voice (opens the upstream VoiceFlow, scaled on the round panel).
+        val customWake = row(getString(R.string.settings_group_wake), 918, stacked = true, id = "customWake")
+        customWakeStatus = label("", r(17, 16)).apply {
+            setTextColor(0xFFB4C1DF.toInt())
+            if (isRound) { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
+        }
+        customWake.addView(customWakeStatus, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
+        customWakeButtons = listOf(
+            customWake.option(getString(R.string.wake_default)) { EchoMuseRuntime.useCustomWake(false) },
+            customWake.option(getString(R.string.cw_custom_label)) { EchoMuseRuntime.useCustomWake(true) },
+            customWake.option(getString(R.string.settings_voices_add)) {
+                val st = EchoMuseRuntime.state.value
+                if (!st.canTalkWithMuse) {
+                    Toast.makeText(this@MainActivity, getString(R.string.settings_offline_add), Toast.LENGTH_LONG).show()
+                } else {
+                    setSettingsVisible(false)
+                    voiceFlow.addVoice(startsOver = EchoMuseRuntime.requireWakeEngine().store.library.primaryCustomProfile() == null)
+                }
+            },
+        )
+        // Upstream configurable overall call limit (fork default 10 min).
+        val callLimit = row(getString(R.string.settings_row_call_limit), 974, stacked = true, id = "callLimit")
+        callLimitButtons = listOf(5, 10, 15, 30).associateWith { minutes ->
+            callLimit.option(minutes.toString()) { EchoMuseRuntime.setCallLimitMinutes(minutes) }
         }
         val pairing = row(getString(R.string.settings_row_pairing), 358, stacked = true, id = "pairing")
         pairStatus = label("", r(17, 16)).apply { setTextColor(0xFFB4C1DF.toInt()); if (isRound) { maxLines = 1; ellipsize = TextUtils.TruncateAt.END } }
@@ -2568,12 +2649,32 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun hasOpenOverlay(): Boolean =
+        settingsOverlay.visibility == View.VISIBLE ||
+            (::voiceFlow.isInitialized && voiceFlow.isOpen)
+
+    private var rendering = false
+
+    private fun renderState(st: EchoMuseUiState) {
+        if (rendering) return
+        rendering = true
+        try {
+            renderStateLocked(st)
+        } finally {
+            rendering = false
+        }
+    }
+
     private var lastAppliedDimLevel: Int? = null
     private var lastRenderedStage: ScreenStage? = null
 
-    private fun renderState(st: EchoMuseUiState) {
+    private fun renderStateLocked(st: EchoMuseUiState) {
         val stage = st.effectiveStage
-        if (stage != ScreenStage.STANDBY || !st.isPaired) chatDialog?.dismiss()
+        if (stage != ScreenStage.STANDBY || !st.isPaired) {
+            chatDialog?.dismiss()
+            if (::voiceFlow.isInitialized) voiceFlow.close(VoiceFlow.Exit.HOME)
+            settingsOverlay.visibility = View.GONE
+        }
         if (stage != lastRenderedStage) {
             lastRenderedStage = stage
             applyImmersiveFullscreen()
@@ -2665,20 +2766,31 @@ class MainActivity : Activity() {
         callContainer.visibility = if (stage == ScreenStage.CALL) View.VISIBLE else View.GONE
         setupContainer.visibility = if (stage == ScreenStage.SETUP) View.VISIBLE else View.GONE
 
-        if (stage != ScreenStage.STANDBY || showSuspended) walk.stop()
+        if (stage == ScreenStage.STANDBY) {
+            val pending = st.pendingWakeEnrollment
+            if (resumed && pending != null && st.isPaired && !voiceFlow.isOpen) {
+                EchoMuseRuntime.consumePendingWakeEnrollment(pending.id)?.let { request ->
+                    settingsOverlay.visibility = View.GONE
+                    voiceFlow.continueFromCall(request)
+                }
+            }
+        }
+
+        val overlayOpen = hasOpenOverlay()
+        if (stage != ScreenStage.STANDBY || showSuspended || overlayOpen) walk.stop()
         // Live H.264 and avatar clips share the hardware decoder, so release the clip first.
-        if (stage == ScreenStage.SETUP || (stage == ScreenStage.CALL && st.videoCallEnabled)) releaseClip()
+        if (stage == ScreenStage.SETUP || (stage == ScreenStage.CALL && st.videoCallEnabled) || overlayOpen) releaseClip()
         ensureStillBitmapLoaded(st.avatarAssets)
 
         when (stage) {
-            ScreenStage.STANDBY -> if (!showSuspended) renderStandby(st) else releaseClip()
+            ScreenStage.STANDBY -> if (!showSuspended) renderStandby(st, overlayOpen) else releaseClip()
             ScreenStage.CALL -> renderCall(st)
             ScreenStage.SETUP -> renderSetup(st)
         }
         if (settingsOverlay.visibility == View.VISIBLE) renderSettings(st)
     }
 
-    private fun renderStandby(st: EchoMuseUiState) {
+    private fun renderStandby(st: EchoMuseUiState, overlayOpen: Boolean = false) {
         updateSpaceVisibility(st)
         val label = when (val selected = st.chats?.selected) {
             ChatTargets.MAIN -> getString(R.string.app_name)
@@ -2902,7 +3014,8 @@ class MainActivity : Activity() {
         // TextureView only creates its surface while VISIBLE, so a cover hides it until live video starts.
         val live = st.videoCallEnabled && st.liveVideoActive
         callLiveVideoView.visibility = if (st.videoCallEnabled) View.VISIBLE else View.GONE
-        callLiveVideoCover.visibility = if (live) View.GONE else View.VISIBLE
+        val muted = st.callTurn == Turn.WARN
+        callLiveVideoCover.visibility = if (live && !muted) View.GONE else View.VISIBLE
         if (live && st.liveVideoWidth > 0 && st.liveVideoHeight > 0 &&
             (st.liveVideoWidth != lastLiveVideoW || st.liveVideoHeight != lastLiveVideoH)) {
             lastLiveVideoW = st.liveVideoWidth
@@ -2910,7 +3023,7 @@ class MainActivity : Activity() {
             applyAspectFitMatrix(callLiveVideoView, lastLiveVideoW, lastLiveVideoH)
         }
         val assets = st.avatarAssets
-        val clip = if (st.videoCallEnabled) null else when (st.callPhase) {
+        val clip = if (st.videoCallEnabled || muted) null else when (st.callPhase) {
             CallPhase.CONNECTING, CallPhase.WAKING_VM -> assets.wakingClip
             CallPhase.THINKING -> assets.workingClip
             else -> assets.idleClip
@@ -2948,6 +3061,11 @@ class MainActivity : Activity() {
     private fun renderSetup(st: EchoMuseUiState) {
         val step = st.effectiveSetupStep
         setupCloseBtn.visibility = if (st.hasSdkToken && st.isPaired) View.VISIBLE else View.GONE
+        setupStatus.setTextColor(when (st.errorSeverity) {
+            ErrorSeverity.AUTH_REQUIRED -> 0xFFEF4444.toInt()
+            ErrorSeverity.NETWORK_WARNING -> 0xFFF59E0B.toInt()
+            ErrorSeverity.NONE -> mint
+        })
 
         setupPrimaryBtn.background = roundedBg(if (step == 2 && st.pairingWindowOpen) 0xFFF59E0B.toInt() else mint, 30f)
         when (step) {
@@ -3076,7 +3194,23 @@ class MainActivity : Activity() {
         chatButton.isEnabled = st.isPaired && st.chats != null
         wakeSwitch.isChecked = st.wakeWordEnabled
         if (::micMuteSwitch.isInitialized) micMuteSwitch.isChecked = st.softwareMicMuted
-        sensitivityButtons.forEach { (level, button) -> button.selectOption(level == st.wakeSensitivity) }
+        sensitivityButtons.forEach { (level, button) -> button.selectOption(level == st.wakeThreshold) }
+        if (::customWakeButtons.isInitialized) {
+            val custom = st.customWakeName != null
+            customWakeButtons[0].selectOption(!custom)
+            customWakeButtons[1].selectOption(custom)
+            customWakeStatus?.text = when {
+                st.wakeDataError -> getString(R.string.settings_voices_broken)
+                st.trainingPercent != null -> "${st.trainingPercent}%"
+                custom -> st.customWakeName
+                EchoMuseRuntime.requireWakeEngine().store.library.primaryCustomProfile() != null ->
+                    getString(R.string.cw_custom_label)
+                else -> getString(R.string.settings_voices_none)
+            }
+        }
+        if (::callLimitButtons.isInitialized) {
+            callLimitButtons.forEach { (minutes, button) -> button.selectOption(minutes == st.callLimitMinutes) }
+        }
         modeButtons.forEachIndexed { i, button -> button.selectOption((i == 1) == st.videoCallEnabled) }
         val otherSlot = if (st.activeProfile == "B") "A" else "B"
         profileStatus.text = st.activeProfile + " • " + if (st.isPaired) {
@@ -3093,8 +3227,8 @@ class MainActivity : Activity() {
     }
 
     private fun stillCacheKey(assets: AvatarAssets): String? {
-        val file = assets.stillFile?.takeIf { it.isFile } ?: return null
-        return "${assets.ownerKey}|${file.absolutePath}|${assets.revision}|${assets.stillVersion}|${file.lastModified()}|${file.length()}"
+        val file = assets.stillFile?.takeIf { it.isFile } ?: assets.idleClip ?: return null
+        return "${assets.idleClip?.path}|${assets.idleVersion}|${assets.ownerKey}|${file.absolutePath}|${assets.revision}|${assets.stillVersion}|${file.lastModified()}|${file.length()}"
     }
 
     private fun ensureStillBitmapLoaded(assets: AvatarAssets) {
@@ -3110,6 +3244,30 @@ class MainActivity : Activity() {
             }
         } else {
             null
+        }
+        loadFace(assets.idleClip?.takeIf { it.isFile })
+    }
+
+    /** The still can show the whole body, so the face comes from the clip that the standby screen plays. */
+    private fun loadFace(clip: File?) {
+        MuseFace.bitmap = loadedStillBitmap
+        faceJob?.cancel()
+        if (clip == null) return
+        faceJob = uiScope.launch {
+            val frame = withContext(Dispatchers.IO) {
+                val reader = MediaMetadataRetriever()
+                try {
+                    reader.setDataSource(clip.absolutePath)
+                    reader.getFrameAtTime(0L)
+                } catch (e: RuntimeException) {
+                    Log.w("EchoMuse", "Muse's face was not read: ${e.message}")
+                    null
+                } finally {
+                    reader.release()
+                }
+            } ?: return@launch
+            MuseFace.bitmap = frame
+            renderState(EchoMuseRuntime.state.value)
         }
     }
 
