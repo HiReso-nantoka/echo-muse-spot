@@ -133,6 +133,14 @@ object EchoMuseRuntime {
     @Volatile
     private var activeProfileSlot: String = "A"
 
+    // Wake routing table (standard/custom phrase -> profile A/B and/or chat).
+    // Device-level, like active-profile.txt, because rows reference both
+    // profiles. Empty rows keep the previous single-phrase behaviour.
+    @Volatile
+    private var wakeRoutesState: WakeRoutes = WakeRoutes()
+
+    private fun wakeRoutesFile(ctx: Context): File = File(ctx.filesDir, WakeRouteStore.FILE)
+
     // Profile A keeps the original directory so existing pairing/token carry over
     // untouched. Profile B is a fully separate GadgetStateStore directory, so it
     // gets its own identity, SDK token, pairing, avatar cache and chat targets.
@@ -341,6 +349,8 @@ object EchoMuseRuntime {
             clearCustomTrainedSignature()
         },
         onStandardSelected = { synchronized(trainingLock) { selectWhenTrained = false } },
+        routesProvider = { wakeRoutesState },
+        onSetRoute = { source, route -> setWakeRoute(source, route) },
     )
 
     private val trainingLock = Any()
@@ -491,7 +501,9 @@ object EchoMuseRuntime {
         standardLiveTestThreshold = { standardLiveTestCutoff },
         suppressLiveUntilMs = { liveTestSuppressedUntilMs },
         onLiveTelemetry = { _wakeLiveTelemetry.value = it },
-        onWake = { generation -> startVoiceCall(wakeGeneration = generation) },
+        wakeRoutes = { wakeRoutesState },
+        standardThreshold = { getStandardWakeThreshold() },
+        onWake = { generation, source -> startRoutedVoiceCall(generation, source) },
     ) {
         hangupCall("input_overflow")
         _state.update {
@@ -542,6 +554,11 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
             if (appContext == null) {
                 appContext = ctx
                 activeProfileSlot = readActiveProfileSlot(ctx)
+                // A damaged routing file falls back to no routing (the
+                // previous behaviour) rather than guessing a destination.
+                wakeRoutesState = WakeRouteStore.load(wakeRoutesFile(ctx)) ?: WakeRoutes().also {
+                    DiagLog.log("wake routes unreadable; routing disabled")
+                }
                 WakeCuePlayer.onCuePlayback = { durationMs ->
                     soundEchoGuard.suppressFor(durationMs + CUE_ECHO_TAIL_MS)
                 }
@@ -573,6 +590,7 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
             it.copy(
                 activeProfile = activeProfileSlot,
                 otherProfileUsername = otherProfileUsername(ctx, activeProfileSlot),
+                wakeRoutes = wakeRoutesState,
                 spaceSettingsRevision = space?.revision ?: -1L,
                 spaceSettingsUpdatedAt = space?.updatedAt ?: "",
             )
@@ -1444,12 +1462,19 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
      * switching only swaps which store is active, then reconnects.
      */
     fun switchProfile() {
-        val ctx = appContext ?: return
+        switchProfileTo(if (activeProfileSlot == "B") "A" else "B")
+    }
+
+    /** Switch to a specific slot; a no-op (returning true) when already there. */
+    fun switchProfileTo(slot: String): Boolean {
+        val ctx = appContext ?: return false
+        if (slot != "A" && slot != "B") return false
+        if (slot == activeProfileSlot) return true
         if (isCallActive) hangupCall("profile_switched")
         stopBlePairing()
         val nextSlot: String
         synchronized(this) {
-            nextSlot = if (activeProfileSlot == "B") "A" else "B"
+            nextSlot = slot
             try {
                 File(ctx.filesDir, "active-profile.txt").writeText(nextSlot)
             } catch (_: Exception) {
@@ -1485,6 +1510,141 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
         // and starts a fresh loop against the newly active profile.
         restartLinkLoop(forOwnerKey = newOwnerKey, clearVmCache = true)
         triggerAvatarSync()
+        return true
+    }
+
+    // ---------------------------------------------------------------- wake routing
+
+    fun wakeRoutes(): WakeRoutes = wakeRoutesState
+
+    /**
+     * Chat labels registered in [slot] (Main first), or null when that
+     * profile is unpaired or its chat destinations could not be loaded.
+     * Reads the other profile from disk; never switches to it.
+     */
+    fun chatNamesForSlot(slot: String): List<String>? {
+        val ctx = appContext ?: return null
+        if (slot == activeProfileSlot) {
+            val chats = _state.value.chats ?: return null
+            if (!_state.value.isPaired) return null
+            return listOf(ChatTargets.MAIN) + chats.threads.keys
+        }
+        val dir = profileDir(ctx, slot)
+        val owner = try {
+            GadgetStateStore(dir).loadPairing()?.pairingId
+        } catch (_: Exception) {
+            null
+        } ?: return null
+        val chats = ChatTargets.load(dir, owner, mainChatNames()) ?: return null
+        return listOf(ChatTargets.MAIN) + chats.threads.keys
+    }
+
+    /**
+     * Set one routing-table row and persist it. A chat destination must
+     * already be registered in the target profile, so a typo can never
+     * silently route a call somewhere unexpected; a profile-only row may
+     * point at a not-yet-paired slot (it then fails visibly at wake time
+     * until that profile is paired).
+     */
+    fun setWakeRoute(source: WakeSource, route: WakeRoute): WakeRoutes {
+        val ctx = appContext ?: throw CommandFailure("unavailable", "device unavailable")
+        val chat = route.chatName
+        if (chat != null && !ChatTargets.isMain(chat) && chat !in mainChatNames()) {
+            val targetSlot = route.profileSlot ?: activeProfileSlot
+            val names = chatNamesForSlot(targetSlot)
+                ?: throw CommandFailure(
+                    "unpaired_profile",
+                    "Profile $targetSlot is not paired or its chats could not be loaded",
+                )
+            if (chat !in names) {
+                throw CommandFailure(
+                    "unknown_chat",
+                    "Chat destination is not registered in profile $targetSlot",
+                )
+            }
+        }
+        val updated = wakeRoutesState.withRoute(source, route)
+        try {
+            WakeRouteStore.save(wakeRoutesFile(ctx), updated)
+        } catch (e: Exception) {
+            throw CommandFailure("storage_error", "Could not save wake routing: ${e.message}")
+        }
+        wakeRoutesState = updated
+        _state.update { it.copy(wakeRoutes = updated) }
+        // Detector selection changes with the table; invalidate any
+        // detection still waiting to start a call, as refreshFamilySettings does.
+        wakeCalls.reset()
+        DiagLog.log("wake route ${source.wireName} -> ${route.summary("none", ChatTargets.MAIN)}")
+        return updated
+    }
+
+    /**
+     * A wake phrase was detected: apply its route (profile switch and/or
+     * chat selection) before starting the call, so the call lands in the
+     * routed Muse/chat. An empty route is the previous behaviour. When the
+     * route cannot be honoured (target profile unpaired, chat no longer
+     * registered) no call is started in the wrong place; the error is shown
+     * on standby instead.
+     */
+    internal fun startRoutedVoiceCall(wakeGeneration: Long, source: WakeSource): Boolean {
+        val route = wakeRoutesState.routeFor(source)
+        if (route.isEmpty) return startVoiceCall(wakeGeneration = wakeGeneration)
+
+        val targetSlot = route.profileSlot ?: activeProfileSlot
+        val targetChatNames = chatNamesForSlot(targetSlot)
+        val plan = planWakeRoute(
+            route = route,
+            currentSlot = activeProfileSlot,
+            targetChatNames = targetChatNames,
+            extraMainNames = mainChatNames(),
+        )
+        // Validate before switching anything: a routed call must never land
+        // in the wrong profile or chat because part of the route failed.
+        val targetPaired = targetChatNames != null ||
+            (plan.switchToSlot == null && _state.value.isPaired)
+        if (!targetPaired || plan.chatKnown == false) {
+            DiagLog.log(
+                "wake route ${source.wireName} unavailable: slot=$targetSlot " +
+                    "chat=${plan.chatName} paired=$targetPaired known=${plan.chatKnown}",
+            )
+            _state.update {
+                it.copy(
+                    errorSeverity = ErrorSeverity.NETWORK_WARNING,
+                    errorMessage = s(
+                        R.string.error_wake_route_unavailable,
+                        "Wake routing destination is unavailable. Check the routing settings.",
+                    ),
+                )
+            }
+            return false
+        }
+
+        if (plan.switchToSlot != null && !switchProfileTo(plan.switchToSlot)) return false
+
+        if (plan.chatName != null) {
+            val chats = _state.value.chats
+            val owner = _state.value.pairedOwnerKey
+            val dir = storeDir
+            if (chats == null || owner.isEmpty() || dir == null) return false
+            val selected = try {
+                chats.select(plan.chatName, mainChatNames())
+            } catch (_: CommandFailure) {
+                return false
+            }
+            if (selected != chats) {
+                // Same SELECT persistence as ChatController, minus its live
+                // session check: right after a profile switch the link is
+                // still reconnecting, and selection is a local setting.
+                try {
+                    selected.save(dir, owner)
+                } catch (_: Exception) {
+                    return false
+                }
+                _state.update { if (it.pairedOwnerKey == owner) it.copy(chats = selected) else it }
+            }
+        }
+        DiagLog.log("wake route ${source.wireName} applied: slot=$targetSlot chat=${plan.chatName}")
+        return startVoiceCall(wakeGeneration = wakeGeneration)
     }
 
     fun applyUiPreview(mode: String) {

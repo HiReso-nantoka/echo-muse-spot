@@ -52,6 +52,8 @@ internal class WakeCommandController(
     private val onMemberRemovedRetrain: (modelNumber: Int) -> Unit,
     private val onAllMembersRemoved: () -> Unit = {},
     private val onStandardSelected: () -> Unit = {},
+    private val routesProvider: () -> WakeRoutes = { WakeRoutes() },
+    private val onSetRoute: (WakeSource, WakeRoute) -> WakeRoutes = { _, _ -> WakeRoutes() },
 ) {
     private val nextEnrollmentId = AtomicLong(0L)
 
@@ -62,6 +64,7 @@ internal class WakeCommandController(
         "wakeword.set_sensitivity" -> executeSetSensitivity(params)
         "wakeword.rename" -> executeRename(params)
         "wakeword.remove_member" -> executeRemoveMember(params)
+        "wakeword.set_route" -> executeSetRoute(params)
         else -> throw CommandFailure("unsupported", "unknown command: $name")
     }
 
@@ -134,7 +137,57 @@ internal class WakeCommandController(
         } else {
             out.put("custom", JSONObject.NULL)
         }
+        val routes = routesProvider()
+        fun routeJson(route: WakeRoute): JSONObject = JSONObject()
+            .put("profile", route.profileSlot ?: JSONObject.NULL)
+            .put("chat", route.chatName ?: JSONObject.NULL)
+        out.put(
+            "routes",
+            JSONObject()
+                .put(WakeSource.STANDARD.wireName, routeJson(routes.standard))
+                .put(WakeSource.CUSTOM.wireName, routeJson(routes.custom)),
+        )
+        // Both phrases are listened for only while a route is configured
+        // and the custom phrase is trained; otherwise only the selected one.
+        out.put("dual_listen", routes.dualListen(custom?.model != null))
         return out
+    }
+
+    /**
+     * Set where one phrase's calls go: `source` is standard or custom;
+     * `profile` is "A"/"B" and `chat` a registered local chat label (or
+     * "Main"). An omitted field keeps its current value; an empty string
+     * clears it. Clearing both removes the route. The route table is
+     * independent of the wake library, so routes can be set before the
+     * custom phrase is enrolled or the other profile is paired.
+     */
+    private fun executeSetRoute(params: JSONObject): JSONObject {
+        val source = WakeSource.parse(params.opt("source") as? String)
+            ?: throw CommandFailure("invalid_params", "source must be standard or custom")
+        val current = routesProvider().routeFor(source)
+
+        fun field(key: String, keep: String?): String? {
+            if (!params.has(key) || params.isNull(key)) return keep
+            val raw = params.opt(key)
+            if (raw !is String) throw CommandFailure("invalid_params", "$key must be a string")
+            return raw.trim().takeIf { it.isNotEmpty() }
+        }
+
+        val route = WakeRoute.of(
+            profileSlot = field("profile", current.profileSlot),
+            chatName = field("chat", current.chatName),
+        ) ?: throw CommandFailure(
+            "invalid_params",
+            "profile must be A or B and chat a label of 1-32 characters",
+        )
+        val updated = onSetRoute(source, route)
+        val applied = updated.routeFor(source)
+        return JSONObject()
+            .put("ok", true)
+            .put("source", source.wireName)
+            .put("profile", applied.profileSlot ?: JSONObject.NULL)
+            .put("chat", applied.chatName ?: JSONObject.NULL)
+            .put("routing_configured", updated.anyConfigured)
     }
 
     private fun executeStatus(): JSONObject {
@@ -274,6 +327,7 @@ internal class WakeCommandController(
             "wakeword.set_sensitivity",
             "wakeword.rename",
             "wakeword.remove_member",
+            "wakeword.set_route",
         )
 
         fun isWakeCommandName(name: String): Boolean = name in COMMAND_NAMES
@@ -281,12 +335,13 @@ internal class WakeCommandController(
         fun deviceGuideSection(standardLabel: String = "Hey Muse"): String =
             "- Custom on-device wake word alongside \"$standardLabel\": use `wakeword.status`, `wakeword.start_enrollment`, `wakeword.select`, `wakeword.set_sensitivity` (1=fewest false triggers to 5=most responsive), `wakeword.rename`, and `wakeword.remove_member`.\n" +
                 "- For false triggers or misses, offer sensitivity adjustment (`wakeword.set_sensitivity`) or recording a confusing phrase (`wakeword.start_enrollment(mode=similar_phrase, phrase=...)`). " +
-                "After `wakeword.start_enrollment`, say one brief closing sentence that local recording is starting, then stop speaking."
+                "After `wakeword.start_enrollment`, say one brief closing sentence that local recording is starting, then stop speaking.\n" +
+                "- Wake routing: `wakeword.set_route` {source: standard|custom, profile: A|B, chat: label} sends that phrase's calls to that account profile/chat (empty string clears a field; status shows routes). While any route is set, both phrases are listened for."
 
         fun buildCommands(invokeGuarded: suspend (String, JSONObject) -> JSONObject): List<Command> = listOf(
             Command(
                 name = "wakeword.status",
-                description = "Inspect active wake word mode (standard or custom), sensitivity, and enrolled members.",
+                description = "Inspect active wake word mode (standard or custom), sensitivity, enrolled members, and wake routing (routes, dual_listen).",
             ) { params -> invokeGuarded("wakeword.status", params) },
             Command(
                 name = "wakeword.start_enrollment",
@@ -329,6 +384,19 @@ internal class WakeCommandController(
                     "member_name" to Parameter(JsonType.STRING, "Member label from wakeword.status."),
                 ),
             ) { params -> invokeGuarded("wakeword.remove_member", params) },
+            Command(
+                name = "wakeword.set_route",
+                description = "Route one wake phrase's calls to an account profile (A/B) and/or a registered chat label. " +
+                    "Omitted fields keep their value; an empty string clears a field; clearing both removes the route. " +
+                    "While any route is set, both the standard and custom phrases are listened for.",
+                required = mapOf(
+                    "source" to Parameter(JsonType.STRING, "Either 'standard' (Hey Muse) or 'custom'."),
+                ),
+                optional = mapOf(
+                    "profile" to Parameter(JsonType.STRING, "Account profile slot 'A' or 'B', or empty to keep the active profile."),
+                    "chat" to Parameter(JsonType.STRING, "Registered chat label in the target profile, 'Main', or empty to keep its selected chat."),
+                ),
+            ) { params -> invokeGuarded("wakeword.set_route", params) },
         )
     }
 }

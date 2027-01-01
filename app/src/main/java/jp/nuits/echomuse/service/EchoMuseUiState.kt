@@ -48,6 +48,8 @@ data class EchoMuseUiState(
     val wakeThreshold: Int = WakeTest.DEFAULT,
     val customWakeName: String? = null,
     val customWakeSensitivityLevel: Int? = null,
+    // Spot fork: per-phrase routing to a profile (A/B) and/or chat.
+    val wakeRoutes: WakeRoutes = WakeRoutes(),
     val pendingWakeEnrollment: WakeEnrollmentRequest? = null,
     val wakeDataError: Boolean = false,
     val wakeTuning: Boolean = false,

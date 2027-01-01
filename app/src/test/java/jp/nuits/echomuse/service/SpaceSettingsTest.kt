@@ -150,6 +150,25 @@ class SpaceSettingsTest {
         assertEquals(30, data.alarmVolumePercent)
     }
 
+    @Test fun profileLanguageKeysAndFallback() {
+        assertEquals("language_a", ProfileLanguage.keyFor("A"))
+        assertEquals("language_b", ProfileLanguage.keyFor("B"))
+        // Unknown/blank slots are profile A, matching active-profile.txt
+        // handling in the runtime.
+        assertEquals("A", ProfileLanguage.normalizeSlot(null))
+        assertEquals("A", ProfileLanguage.normalizeSlot("x"))
+        assertEquals("B", ProfileLanguage.normalizeSlot(" b "))
+        // Per-profile choice wins over the legacy global fallback.
+        assertEquals("en", ProfileLanguage.resolve("en", "ja"))
+        assertEquals("ja", ProfileLanguage.resolve("ja", "en"))
+        // Unset profile falls back to the legacy global value.
+        assertEquals("en", ProfileLanguage.resolve(null, "en"))
+        assertEquals("en", ProfileLanguage.resolve("", "en-US"))
+        // Nothing stored (or garbage) defaults to Japanese.
+        assertEquals("ja", ProfileLanguage.resolve(null, null))
+        assertEquals("ja", ProfileLanguage.resolve("fr", "de"))
+    }
+
     @Test fun settingsOrderNestedAndLanguageAliases() {
         val settings = JSONObject(
             """{"ui":{"language":"日本語","settingsOrder":["volume","boot"]}}""",
@@ -159,5 +178,18 @@ class SpaceSettingsTest {
         assertEquals(listOf("mediaVolume", "boot"), data.settingsOrder)
         assertNull(SpaceSettings.normalizeLanguage("fr"))
         assertNull(SpaceSettings.normalizeSettingsRowId("nope"))
+    }
+
+    @Test fun parsesNightClock() {
+        val settings = JSONObject("""{"display":{"nightClock":{
+            "enabled":true,"enterLux":5,"exit_lux":15,"delaySeconds":10,
+            "brightnessPercent":8,"overrideMinutes":30,
+            "scheduleEnabled":true,"scheduleStart":"22:30","scheduleEnd":"06:45"}}}""")
+        val c = SpaceSettings.parse(settings, 9L, "").nightClock!!
+        assertEquals(5f, c.enterLux); assertEquals(15f, c.exitLux)
+        assertEquals(10, c.delaySeconds); assertEquals(8, c.brightnessPercent)
+        assertEquals(30, c.overrideMinutes); assertTrue(c.scheduleEnabled)
+        assertEquals(22 * 60 + 30, c.scheduleStartMinute)
+        assertEquals(6 * 60 + 45, c.scheduleEndMinute)
     }
 }

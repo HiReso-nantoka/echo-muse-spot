@@ -1,5 +1,7 @@
 package jp.nuits.echomuse.ui
 
+import jp.nuits.echomuse.service.NightClockConfig
+
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -126,5 +128,27 @@ class LightDimPolicyTest {
         assertEquals(0, level(manual = true, standby = false, call = true))
         // Talk/call always brightens.
         assertEquals(0, level(manual = true, auto = true, standby = false, call = true))
+    }
+
+    @Test fun configurableThresholdDelayAndDisabled() {
+        val c = NightClockConfig(enterLux = 5f, exitLux = 12f, delaySeconds = 10)
+        var r = LightDimPolicy.decide(false, 8f, 0L, null, c)
+        assertFalse(r.dim); assertNull(r.pendingSinceMs)
+        r = LightDimPolicy.decide(false, 5f, 0L, null, c)
+        assertFalse(LightDimPolicy.decide(false, 5f, 9_999L, r.pendingSinceMs, c).dim)
+        assertTrue(LightDimPolicy.decide(false, 5f, 10_000L, r.pendingSinceMs, c).dim)
+        assertFalse(LightDimPolicy.decide(true, 0f, 0L, null, c.copy(enabled = false)).dim)
+        // Sanitizing keeps a hysteresis gap and safe brightness.
+        val bad = NightClockConfig(enterLux = 30f, exitLux = 20f, brightnessPercent = 0).sanitized()
+        assertTrue(bad.exitLux > bad.enterLux); assertEquals(1, bad.brightnessPercent)
+    }
+
+    @Test fun scheduleWindowWrapsMidnight() {
+        val c = NightClockConfig(scheduleEnabled = true,
+            scheduleStartMinute = 22 * 60, scheduleEndMinute = 7 * 60)
+        assertTrue(LightDimPolicy.scheduleActive(c, 23 * 60))
+        assertTrue(LightDimPolicy.scheduleActive(c, 6 * 60))
+        assertFalse(LightDimPolicy.scheduleActive(c, 12 * 60))
+        assertTrue(LightDimPolicy.scheduleActive(c.copy(scheduleEnabled = false), 12 * 60))
     }
 }

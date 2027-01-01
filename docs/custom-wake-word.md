@@ -39,6 +39,7 @@ Echo Muse では、標準の「Hey Muse」に加えて、家族で使う好き�
 - 感度の変更（`wakeword.set_sensitivity`）
 - 誤反応した言葉の対策：「さっきの言葉に反応しないで」と頼むと、その言葉を1回録音して学習し直します（`wakeword.start_enrollment`）
 - 声の追加・名前の変更・削除・状態の確認（`wakeword.start_enrollment`、`wakeword.rename`、`wakeword.remove_member`、`wakeword.status`）
+- 呼びかけごとの振り分け：「カスタムの呼びかけは B の echo雑談にして」（`wakeword.set_route`）。「Hey Muse」とカスタム呼びかけのそれぞれに、アカウント（A/B）と会話先を割り当てられます。設定すると両方の呼びかけを同時に聞き取ります。詳しくは `docs/wake-routing.md`。
 
 ## データの保存と削除
 

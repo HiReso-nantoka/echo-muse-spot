@@ -147,7 +147,11 @@ internal class AudioCaptureLoop(
     private val standardLiveTestThreshold: () -> Int? = { null },
     private val suppressLiveUntilMs: () -> Long = { 0L },
     private val onLiveTelemetry: (WakeLiveTelemetry) -> Unit = {},
-    private val onWake: (Long) -> Unit,
+    /** Wake routing table; any configured route opts in to dual-phrase listening. */
+    private val wakeRoutes: () -> WakeRoutes = { WakeRoutes() },
+    /** Standard-phrase threshold percent, used when both phrases are listened for. */
+    private val standardThreshold: () -> Int = { WakeTest.DEFAULT },
+    private val onWake: (Long, WakeSource) -> Unit,
     private val onOverflow: () -> Unit,
 ) {
     private var audioLoopJob: Job? = null
@@ -174,13 +178,15 @@ internal class AudioCaptureLoop(
                     customSession = engine.createAudioSession()
                     record = AndroidMic24kCapture()
                     activeRecord = record
-
                     var silentSamples = 0
                     val muteSamples = RealtimeVoiceCall.SAMPLE_RATE * 600 / 1000
                     var detectorGeneration = -1L
                     var measurement: WakeMeasurement? = null
                     var selectedCustomModel: CustomWakeModel? = null
                     var wasUsingCustom = false
+                    var wasDualListen = false
+                    var selectedStandardThreshold = -1
+                    var selectedCustomThreshold = -1
                     var wasFeedingDetector = false
                     var wasTuning = false
 
@@ -293,11 +299,23 @@ internal class AudioCaptureLoop(
                         customSession.setSuppressed(soundSuppressed || (activeCustomLiveTest && tapSuppressed))
                         standardDetector?.setSuppressed(soundSuppressed || (activeStandardLiveTest && tapSuppressed))
 
-                        val activeStandbyCustomModel = if (!curState.wakeDataError && !engine.store.loadFailed) {
-                            engine.store.library.active?.model
+                        val wakeLibrary = if (!curState.wakeDataError && !engine.store.loadFailed) {
+                            engine.store.library
                         } else {
                             null
                         }
+                        val activeStandbyCustomModel = wakeLibrary?.active?.model
+                        // The enrolled custom phrase, whether or not it is the
+                        // selected one: routing listens for it alongside the
+                        // standard phrase so either can route the call.
+                        val primaryCustomProfile = wakeLibrary?.primaryCustomProfile()
+                        val listenPlan = wakeListenPlan(
+                            shouldDetect = shouldDetect,
+                            routesConfigured = wakeRoutes().anyConfigured,
+                            customSelected = activeStandbyCustomModel != null,
+                            customTrained = primaryCustomProfile?.model != null,
+                        )
+                        val dualListen = listenPlan.dual && !activeCustomCapture && !activeCustomLiveTest
 
                         val useCustom = activeCustomCapture ||
                             activeCustomLiveTest ||
@@ -308,15 +326,27 @@ internal class AudioCaptureLoop(
                             activeCustomLiveTest ||
                             activeStandardLiveTest
 
-                        val desiredCustomModel = if (shouldDetect && !activeCustomCapture && !activeCustomLiveTest) {
-                            activeStandbyCustomModel
-                        } else {
-                            null
+                        val desiredCustomModel = when {
+                            dualListen -> primaryCustomProfile?.model
+                            shouldDetect && !activeCustomCapture && !activeCustomLiveTest ->
+                                activeStandbyCustomModel
+                            else -> null
                         }
-                        val targetChanged = useCustom != wasUsingCustom || selectedCustomModel !== desiredCustomModel
                         val thresholdPercent = standardTestRequest?.threshold
                             ?: stdLiveCutoff
                             ?: curState.wakeThreshold
+                        // Dual listening needs each detector's own line:
+                        // curState.wakeThreshold only carries the selected
+                        // phrase's. Single-phrase paths keep thresholdPercent.
+                        val dualStandardThreshold = standardThreshold()
+                        val dualCustomThreshold = primaryCustomProfile?.threshold ?: thresholdPercent
+                        val targetChanged = useCustom != wasUsingCustom ||
+                            selectedCustomModel !== desiredCustomModel ||
+                            dualListen != wasDualListen ||
+                            (dualListen && (
+                                selectedStandardThreshold != dualStandardThreshold ||
+                                    selectedCustomThreshold != dualCustomThreshold
+                                ))
 
                         val action = if (willFeed && targetChanged) {
                             WakeResetAction.COLD
@@ -335,7 +365,13 @@ internal class AudioCaptureLoop(
 
                         when (action) {
                             WakeResetAction.COLD -> {
-                                if (useCustom) {
+                                if (dualListen) {
+                                    customSession.selectModel(desiredCustomModel, dualCustomThreshold)
+                                    customSession.reset()
+                                    val std = ensureStandardDetector()
+                                    std.setSuppressed(soundSuppressed)
+                                    std.resetWithThreshold(dualStandardThreshold / 100f)
+                                } else if (useCustom) {
                                     closeStandardDetector()
                                     customSession.selectModel(desiredCustomModel, thresholdPercent)
                                     customSession.reset()
@@ -347,6 +383,9 @@ internal class AudioCaptureLoop(
                                 }
                                 selectedCustomModel = desiredCustomModel
                                 wasUsingCustom = useCustom
+                                wasDualListen = dualListen
+                                selectedStandardThreshold = dualStandardThreshold
+                                selectedCustomThreshold = dualCustomThreshold
                                 detectorGeneration = generation
                                 measurement = standardTestRequest?.let { WakeMeasurement(it) }
                                 if (activeStandardLiveTest) {
@@ -356,7 +395,12 @@ internal class AudioCaptureLoop(
                                 }
                             }
                             WakeResetAction.WARM_WINDOW -> {
-                                if (useCustom) {
+                                if (dualListen) {
+                                    customSession.resetWindow(dualCustomThreshold)
+                                    ensureStandardDetector().resetWindow(dualStandardThreshold / 100f)
+                                    selectedStandardThreshold = dualStandardThreshold
+                                    selectedCustomThreshold = dualCustomThreshold
+                                } else if (useCustom) {
                                     customSession.resetWindow(thresholdPercent)
                                 } else {
                                     ensureStandardDetector().resetWindow(thresholdPercent / 100f)
@@ -383,6 +427,7 @@ internal class AudioCaptureLoop(
                                         customSession.selectModel(null, thresholdPercent)
                                         selectedCustomModel = null
                                         wasUsingCustom = false
+                                        wasDualListen = false
                                     }
                                 }
                             }
@@ -394,10 +439,51 @@ internal class AudioCaptureLoop(
                         wasTuning = curState.wakeTuning
 
                         var woke = false
+                        var wokeSource = if (useCustom) WakeSource.CUSTOM else WakeSource.STANDARD
+                        var wokeThresholdPercent = thresholdPercent
                         var decisionScore = 0f
                         var peakScore = 0f
                         if (willFeed) {
-                            if (useCustom) {
+                            if (dualListen) {
+                                // Routing configured: feed both detectors so
+                                // either phrase can start (and route) a call.
+                                val res = customSession.feedPcm(
+                                    nativePcm = nativePcm,
+                                    nativeSampleRate = captured.nativeSampleRate,
+                                    pcm24k = pcmBytes,
+                                    captureStartElapsedMs = captureStartElapsed,
+                                    captureEndElapsedMs = captureEndElapsed,
+                                    nowElapsedMs = nowElapsed,
+                                )
+                                val std = ensureStandardDetector()
+                                val standardHit = std.feedPcm(nativePcm, captured.nativeSampleRate)
+                                val standardScore = std.takePeakWindowMean()
+                                val source = if (shouldDetect) {
+                                    pickWakeSource(
+                                        customHit = res.detected,
+                                        customScore = res.decisionScore,
+                                        customThresholdPercent = dualCustomThreshold,
+                                        standardHit = standardHit,
+                                        standardScore = standardScore,
+                                        standardThresholdPercent = dualStandardThreshold,
+                                    )
+                                } else {
+                                    null
+                                }
+                                if (source != null) {
+                                    woke = true
+                                    wokeSource = source
+                                    if (source == WakeSource.CUSTOM) {
+                                        decisionScore = res.decisionScore
+                                        peakScore = res.peakScore
+                                        wokeThresholdPercent = dualCustomThreshold
+                                    } else {
+                                        decisionScore = standardScore
+                                        peakScore = std.takePeakScore()
+                                        wokeThresholdPercent = dualStandardThreshold
+                                    }
+                                }
+                            } else if (useCustom) {
                                 val res = customSession.feedPcm(
                                     nativePcm = nativePcm,
                                     nativeSampleRate = captured.nativeSampleRate,
@@ -493,10 +579,11 @@ internal class AudioCaptureLoop(
                                     "EchoMuse",
                                     String.format(
                                         Locale.ROOT,
-                                        "Wake triggered: score=%.3f peak=%.3f threshold=%.2f",
+                                        "Wake triggered: source=%s score=%.3f peak=%.3f threshold=%.2f",
+                                        wokeSource.wireName,
                                         decisionScore,
                                         peakScore,
-                                        curState.wakeThreshold / 100f,
+                                        wokeThresholdPercent / 100f,
                                     ),
                                 )
                             }
@@ -511,8 +598,9 @@ internal class AudioCaptureLoop(
                         }
 
                         if (woke && !isCallActive()) {
-                            if (useCustom) customSession.reset() else standardDetector?.reset()
-                            onWake(generation)
+                            if (dualListen || useCustom) customSession.reset()
+                            if (dualListen || !useCustom) standardDetector?.reset()
+                            onWake(generation, wokeSource)
                         }
                     }
                 } catch (e: CancellationException) {

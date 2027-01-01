@@ -54,10 +54,12 @@ import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
+import android.widget.ArrayAdapter
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ListView
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
@@ -85,6 +87,9 @@ import jp.nuits.echomuse.service.EchoMuseUiState
 import jp.nuits.echomuse.service.WorkStatusPolicy
 import jp.nuits.echomuse.service.ErrorSeverity
 import jp.nuits.echomuse.service.MediaAccessService
+import jp.nuits.echomuse.service.ProfileLanguage
+import jp.nuits.echomuse.service.NightClockConfig
+import jp.nuits.echomuse.service.NightClockStore
 import jp.nuits.echomuse.service.ScreenStage
 import jp.nuits.echomuse.service.SpaceElement
 import jp.nuits.echomuse.service.SpaceSettings
@@ -96,12 +101,15 @@ import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.UUID
 import kotlin.math.PI
 import kotlin.math.sin
 import android.media.MediaMetadataRetriever
 import android.util.Log
 import kotlinx.coroutines.CoroutineExceptionHandler
 import jp.nuits.echomuse.service.Turn
+import jp.nuits.echomuse.service.WakeRoute
+import jp.nuits.echomuse.service.WakeSource
 import jp.nuits.echomuse.service.callTurn
 import jp.nuits.echomuse.service.primaryCustomProfile
 
@@ -514,6 +522,20 @@ class MainActivity : Activity() {
     // button actually brightens instead of falling back to auto-dim.
     private var autoDimSuppressUntilMs: Long? = null
     private var autoDimSuppressJob: Job? = null
+    private var nightClockConfig: NightClockConfig = NightClockConfig()
+    private var lastNightScheduleMinute = -1
+    private fun refreshNightClockConfig() {
+        nightClockConfig = NightClockStore.effective(this, currentSpace?.nightClock)
+        lastAppliedDimLevel = null
+        evaluateAutoDim(fromTimer = false)
+    }
+    private fun nightScheduleActive(): Boolean {
+        val cal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("Asia/Tokyo"))
+        return LightDimPolicy.scheduleActive(
+            nightClockConfig,
+            cal.get(java.util.Calendar.HOUR_OF_DAY) * 60 + cal.get(java.util.Calendar.MINUTE),
+        )
+    }
     private val lightListener = object : SensorEventListener {
         override fun onSensorChanged(event: SensorEvent) {
             if (event.sensor.type != Sensor.TYPE_LIGHT || event.values.isEmpty()) return
@@ -540,7 +562,7 @@ class MainActivity : Activity() {
     private fun evaluateAutoDim(fromTimer: Boolean) {
         val raw = lastRawLux ?: return
         var smoothed = smoothedLux ?: return
-        if (fromTimer && LightDimPolicy.needsSmoothingRecheck(autoDimEnabled, raw, smoothed)) {
+        if (fromTimer && LightDimPolicy.needsSmoothingRecheck(autoDimEnabled, raw, smoothed, nightClockConfig)) {
             // No new event arrived to finish smoothing toward the raw
             // reading; take one step per timer re-check.
             smoothed = LightDimPolicy.smooth(smoothed, raw)
@@ -550,18 +572,18 @@ class MainActivity : Activity() {
         val now = SystemClock.elapsedRealtime()
         // A bright room ends a daytime override early, so darkening
         // again afterwards auto-dims normally.
-        if (autoDimSuppressed(now) && smoothed >= LightDimPolicy.EXIT_LUX) {
+        if (autoDimSuppressed(now) && smoothed >= nightClockConfig.exitLux) {
             clearAutoDimSuppression()
         }
-        val result = LightDimPolicy.decide(autoDimEnabled, smoothed, now, autoDimPendingSinceMs)
+        val result = LightDimPolicy.decide(autoDimEnabled, smoothed, now, autoDimPendingSinceMs, nightClockConfig)
         autoDimPendingSinceMs = result.pendingSinceMs
-        val changed = result.dim != autoDimEnabled
-        autoDimEnabled = result.dim
+        val changed = (result.dim && nightScheduleActive()) != autoDimEnabled
+        autoDimEnabled = result.dim && nightScheduleActive()
         autoDimTimerJob?.cancel()
         autoDimTimerJob = null
-        var delayMs = LightDimPolicy.recheckDelayMs(result, raw, smoothed, now)
+        var delayMs = LightDimPolicy.recheckDelayMs(result, raw, smoothed, now, nightClockConfig)
         if (delayMs == null && autoDimSuppressed(now) &&
-            raw >= LightDimPolicy.EXIT_LUX && smoothed < LightDimPolicy.EXIT_LUX
+            raw >= nightClockConfig.exitLux && smoothed < nightClockConfig.exitLux
         ) {
             // Suppressed but the room turned bright: keep smoothing on
             // the timer so the override can end without another event.
@@ -573,6 +595,7 @@ class MainActivity : Activity() {
                 evaluateAutoDim(fromTimer = true)
             }
         }
+        updateLuxLabel()
         if (changed && ::rootFrame.isInitialized) renderState(EchoMuseRuntime.state.value)
     }
 
@@ -581,11 +604,11 @@ class MainActivity : Activity() {
         // Already bright: auto-dim is off/exiting anyway; don't suppress
         // a darkening that happens later.
         val smoothed = smoothedLux
-        if (smoothed != null && smoothed >= LightDimPolicy.EXIT_LUX) return
-        autoDimSuppressUntilMs = SystemClock.elapsedRealtime() + LightDimPolicy.SUPPRESS_MS
+        if (smoothed != null && smoothed >= nightClockConfig.exitLux) return
+        autoDimSuppressUntilMs = SystemClock.elapsedRealtime() + nightClockConfig.suppressMs
         autoDimSuppressJob?.cancel()
         autoDimSuppressJob = uiScope.launch {
-            delay(LightDimPolicy.SUPPRESS_MS)
+            delay(nightClockConfig.suppressMs)
             autoDimSuppressUntilMs = null
             autoDimSuppressJob = null
             // Still dark with no new sensor event: auto-dim re-engages.
@@ -643,9 +666,13 @@ class MainActivity : Activity() {
     private lateinit var chatLabel: TextView
     private var chatDialog: AlertDialog? = null
     private lateinit var modeButtons: List<TextView>
+    private lateinit var languageButtons: Map<String, TextView>
+    private var languageTitle: TextView? = null
+    private var lastRenderedProfile: String? = null
     private lateinit var sensitivityButtons: Map<Int, TextView>
     private var customWakeStatus: TextView? = null
     private lateinit var customWakeButtons: List<TextView>
+    private var wakeRouteButtons: Map<WakeSource, TextView> = emptyMap()
     private lateinit var callLimitButtons: Map<Int, TextView>
     private var userScrolledUp = false
     private var lastAutoScrollResetJob: Job? = null
@@ -659,12 +686,13 @@ class MainActivity : Activity() {
     }
 
     override fun attachBaseContext(newBase: Context) {
-        // Language is user-selectable in settings (persisted); Japanese is
-        // the default and forces ja-JP so Han-unified kanji use Japanese
-        // glyph forms instead of Chinese variants when the device locale
-        // is not Japanese (e.g. rook LineageOS defaulting to en-US).
-        val lang = newBase.getSharedPreferences("ui", Context.MODE_PRIVATE)
-            .getString("language", "ja")
+        // Language is user-selectable in settings and stored per account
+        // profile (A/B; legacy global value as fallback — see
+        // ProfileLanguage). Japanese is the default and forces ja-JP so
+        // Han-unified kanji use Japanese glyph forms instead of Chinese
+        // variants when the device locale is not Japanese (e.g. rook
+        // LineageOS defaulting to en-US).
+        val lang = ProfileLanguage.current(newBase)
         val locale = if (lang == "en") Locale.US else Locale.JAPAN
         Locale.setDefault(locale)
         val config = Configuration(newBase.resources.configuration)
@@ -695,10 +723,9 @@ class MainActivity : Activity() {
         uiScope.launch {
             SpaceSettings.changes.collect {
                 if (::rootFrame.isInitialized) {
-                    // A Space language change recreates like the local
-                    // language row does.
-                    val lang = getSharedPreferences("ui", Context.MODE_PRIVATE)
-                        .getString("language", "ja")
+                    // A Space language change (stored for the active
+                    // profile) recreates like the local language row does.
+                    val lang = ProfileLanguage.current(this@MainActivity)
                     if (lang != Locale.getDefault().language) {
                         recreate()
                         return@collect
@@ -720,6 +747,25 @@ class MainActivity : Activity() {
         clockJob = uiScope.launch {
             while (isActive) {
                 updateClockText()
+                if (nightClockConfig.scheduleEnabled) {
+                    val cal = java.util.Calendar.getInstance(
+                        java.util.TimeZone.getTimeZone("Asia/Tokyo"))
+                    val minute = cal.get(java.util.Calendar.HOUR_OF_DAY) * 60 +
+                        cal.get(java.util.Calendar.MINUTE)
+                    if (minute != lastNightScheduleMinute) {
+                        lastNightScheduleMinute = minute
+                        evaluateAutoDim(fromTimer = false)
+                        if (::rootFrame.isInitialized) {
+                            renderState(EchoMuseRuntime.state.value)
+                        }
+                    }
+                }
+                // Watchdog: TYPE_LIGHT is on-change and a sustain timer can
+                // be lost across pause/resume or a Space recreate. Re-run
+                // the policy once a second from the last reading so a
+                // constant 0-4 lux room always completes the sustain and
+                // a daytime override always expires on standby.
+                if (resumed && lastRawLux != null) evaluateAutoDim(fromTimer = true)
                 walk.tick(!isRound && standbyContainer.isShown && hasWindowFocus() && settingsOverlay.visibility != View.VISIBLE,
                     EchoMuseRuntime.state.value.nightDimEnabled)
                 delay(1000L)
@@ -980,7 +1026,16 @@ class MainActivity : Activity() {
         val text = when {
             lightSensor == null && smoothedLux == null -> getString(R.string.settings_light_none)
             smoothedLux == null -> getString(R.string.settings_light_waiting)
-            else -> getString(R.string.settings_light_lux, smoothedLux ?: 0f)
+            else -> getString(R.string.settings_light_lux, smoothedLux ?: 0f) +
+                " · " + getString(
+                    when {
+                        !nightClockConfig.enabled -> R.string.settings_light_dim_off
+                        autoDimSuppressed() -> R.string.settings_light_dim_suppressed
+                        autoDimEnabled -> R.string.settings_light_dim_on
+                        autoDimPendingSinceMs != null -> R.string.settings_light_dim_pending
+                        else -> R.string.settings_light_dim_ready
+                    },
+                )
         }
         if (label.text.toString() != text) label.text = text
     }
@@ -1729,7 +1784,10 @@ class MainActivity : Activity() {
                 // Side inset keeps rows inside the circle chord; the large
                 // bottom padding lets the last rows scroll up to mid-screen
                 // instead of sitting clipped at the bottom rim.
-                setPadding(36, 6, 36, 118)
+                setPadding(
+                    SettingsLayoutPolicy.ROUND_CONTENT_SIDE_PADDING_PX, 6,
+                    SettingsLayoutPolicy.ROUND_CONTENT_SIDE_PADDING_PX, 118,
+                )
             }
             val scroll = ScrollView(context).apply {
                 isVerticalScrollBarEnabled = false
@@ -1746,8 +1804,12 @@ class MainActivity : Activity() {
             }
             scroll.setOnScrollChangeListener { _, _, _, _, _ -> syncArc() }
             scroll.viewTreeObserver.addOnGlobalLayoutListener { syncArc() }
-            place(scroll, 36, 96, 408, 344)
-            place(arcBar, 0, 0, 480, 480)
+            place(
+                scroll, SettingsLayoutPolicy.ROUND_SCROLL_X_PX, 96,
+                SettingsLayoutPolicy.ROUND_SCROLL_WIDTH_PX, 344,
+            )
+            place(arcBar, 0, 0, SettingsLayoutPolicy.ROUND_PANEL_PX,
+                SettingsLayoutPolicy.ROUND_PANEL_PX)
             content
         } else null
 
@@ -1755,9 +1817,31 @@ class MainActivity : Activity() {
         // Views belonging to each settings row id, so the Space-authored
         // settingsOrder can reorder/hide rows after they are built.
         val settingsRowViews = linkedMapOf<String, List<View>>()
+        val settingsRowTitles = mutableMapOf<String, TextView>()
+
+        // Long labels: wrap first, then auto-shrink, and only ellipsize
+        // when even the minimum size cannot fit. (Native autosize, API 26+;
+        // minSdk is 28.)
+        fun TextView.autoShrink(minPx: Int, maxPx: Int): TextView = apply {
+            setAutoSizeTextTypeUniformWithConfiguration(
+                minPx, maxPx, 1, TypedValue.COMPLEX_UNIT_PX,
+            )
+        }
+        fun TextView.settingsStatus(): TextView = apply {
+            setTextColor(0xFFB4C1DF.toInt())
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            maxLines = if (isRound) 2 else 1
+            ellipsize = TextUtils.TruncateAt.END
+            autoShrink(r(14, 12), r(17, 15))
+        }
+
         // Returns the horizontal controls container for the row. On the
-        // round panel, `stacked` puts the title on its own line above the
-        // controls so long option sets never squeeze the title.
+        // round 480 panel every row is stacked: the title gets its own
+        // full-width line above the controls (336px chord-safe column,
+        // see SettingsLayoutPolicy), wraps to two lines and auto-shrinks,
+        // so a long title or long option labels can never squeeze each
+        // other or run past the circle. The wide panel keeps one line,
+        // with the title weighted and auto-shrinking instead.
         fun row(title: String, y: Int, stacked: Boolean = false, id: String = ""): LinearLayout {
             val controls = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
             if (isRound) {
@@ -1767,28 +1851,31 @@ class MainActivity : Activity() {
                     content.addView(View(context).apply { setBackgroundColor(0x21FFFFFF) },
                         LinearLayout.LayoutParams(MATCH_PARENT, 1))
                 }
-                if (stacked) {
-                    val outer = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-                    outer.addView(label(title, 19, true).apply {
-                        gravity = Gravity.CENTER_VERTICAL
-                        maxLines = 1; ellipsize = TextUtils.TruncateAt.END
-                    }, LinearLayout.LayoutParams(MATCH_PARENT, 34))
-                    outer.addView(controls, LinearLayout.LayoutParams(MATCH_PARENT, 52))
-                    content.addView(outer, LinearLayout.LayoutParams(MATCH_PARENT, 86))
-                } else {
-                    controls.addView(label(title, 19).apply {
-                        gravity = Gravity.CENTER_VERTICAL
-                        maxLines = 1; ellipsize = TextUtils.TruncateAt.END
-                    }, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
-                    content.addView(controls, LinearLayout.LayoutParams(MATCH_PARENT, 56))
+                val titleView = label(title, 19, true).apply {
+                    gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.END
+                    autoShrink(14, 19)
+                    minHeight = 34
                 }
+                if (id.isNotEmpty()) settingsRowTitles[id] = titleView
+                val outer = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+                outer.addView(titleView, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+                outer.addView(controls, LinearLayout.LayoutParams(MATCH_PARENT, 52))
+                content.addView(outer, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
                 if (id.isNotEmpty()) {
                     settingsRowViews[id] =
                         (before until content.childCount).map { content.getChildAt(it) }
                 }
             } else {
-                controls.addView(label(title, 22).apply { gravity = Gravity.CENTER_VERTICAL },
-                    LinearLayout.LayoutParams(0, 48, 1f))
+                val titleView = label(title, 22).apply {
+                    gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    autoShrink(15, 22)
+                }
+                if (id.isNotEmpty()) settingsRowTitles[id] = titleView
+                controls.addView(titleView, LinearLayout.LayoutParams(0, 48, 1f))
                 val ry = 60 + (y - 78) * 48 / 56
                 place(controls, 40, ry, 880, 48)
                 val views = mutableListOf<View>(controls)
@@ -1801,32 +1888,53 @@ class MainActivity : Activity() {
             }
             return controls
         }
-        fun LinearLayout.option(name: String, action: () -> Unit): TextView {
+
+        // Option button with an explicit maximum width. On the round
+        // panel the cap comes from SettingsLayoutPolicy (option count +
+        // whether a status label shares the line), so the whole controls
+        // line fits the 336px column; the label wraps to two lines and
+        // auto-shrinks before it ellipsizes. `fill` stretches a lone
+        // option (the chat destination) across the column.
+        fun LinearLayout.option(
+            name: String,
+            optionCount: Int = 1,
+            hasStatus: Boolean = false,
+            fill: Boolean = false,
+            action: () -> Unit,
+        ): TextView {
             val button = label(name, r(19, 17), true).apply {
-                setPadding(r(24, 16), 0, r(24, 16), 0)
+                setPadding(r(24, 12), 0, r(24, 12), 0)
                 background = roundedBg(0x12FFFFFF, 24f, 0x2BFFFFFF, 1)
-                maxLines = 1
+                maxLines = 2
                 ellipsize = TextUtils.TruncateAt.END
+                maxWidth = if (isRound) {
+                    SettingsLayoutPolicy.roundOptionMaxWidthPx(optionCount, hasStatus)
+                } else if (fill) 590 else 280
+                autoShrink(r(13, 12), r(19, 17))
                 setOnClickListener { action() }
             }
-            addView(button, LinearLayout.LayoutParams(WRAP_CONTENT, r(40, 44)).apply { marginStart = r(14, 8) })
+            val params = if (fill && isRound) {
+                LinearLayout.LayoutParams(0, 44, 1f)
+            } else {
+                LinearLayout.LayoutParams(WRAP_CONTENT, r(40, 44))
+            }
+            addView(button, params.apply {
+                marginStart = r(14, SettingsLayoutPolicy.ROUND_OPTION_GAP_PX)
+            })
             return button
         }
         val profile = row(getString(R.string.settings_row_profile), 78, id = "profile")
-        profileStatus = label("", r(17, 15)).apply { setTextColor(0xFFB4C1DF.toInt()); if (isRound) { maxWidth = 110; maxLines = 1; ellipsize = TextUtils.TruncateAt.END } }
-        profile.addView(profileStatus)
-        profileSwitchButton = profile.option("") {
+        profileStatus = label("", r(17, 15)).settingsStatus()
+        profile.addView(profileStatus, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
+        profileSwitchButton = profile.option("", hasStatus = true) {
             setSettingsVisible(false)
             EchoMuseRuntime.switchProfile()
         }
-        chatButton = row(getString(R.string.settings_row_chat), 134, id = "chat").option("") { showChatPicker() }.apply {
-            maxWidth = r(590, 170)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        }
+        chatButton = row(getString(R.string.settings_row_chat), 134, id = "chat")
+            .option("", fill = true) { showChatPicker() }
         val modes = row(getString(R.string.settings_row_call_mode), 190, id = "callMode")
         modeButtons = listOf(getString(R.string.settings_mode_voice), getString(R.string.settings_mode_video)).mapIndexed { index, name ->
-            modes.option(name) {
+            modes.option(name, optionCount = 2) {
                 if (EchoMuseRuntime.state.value.videoCallEnabled != (index == 1)) EchoMuseRuntime.toggleVideoCallMode()
             }
         }
@@ -1854,20 +1962,17 @@ class MainActivity : Activity() {
             jp.nuits.echomuse.service.WakeTest.DEFAULT to getString(R.string.settings_sensitivity_default),
             jp.nuits.echomuse.service.WakeTest.HIGH to getString(R.string.settings_sensitivity_high),
         ).mapValues { (level, name) ->
-            sensitivity.option(name) { EchoMuseRuntime.setStandardWakeThreshold(level) }
+            sensitivity.option(name, optionCount = 3) { EchoMuseRuntime.setStandardWakeThreshold(level) }
         }
         // Upstream custom wake word: choose Hey Muse / custom, or add a
         // voice (opens the upstream VoiceFlow, scaled on the round panel).
         val customWake = row(getString(R.string.settings_group_wake), 918, stacked = true, id = "customWake")
-        customWakeStatus = label("", r(17, 16)).apply {
-            setTextColor(0xFFB4C1DF.toInt())
-            if (isRound) { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
-        }
+        customWakeStatus = label("", r(17, 16)).settingsStatus()
         customWake.addView(customWakeStatus, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
         customWakeButtons = listOf(
-            customWake.option(getString(R.string.wake_default)) { EchoMuseRuntime.useCustomWake(false) },
-            customWake.option(getString(R.string.cw_custom_label)) { EchoMuseRuntime.useCustomWake(true) },
-            customWake.option(getString(R.string.settings_voices_add)) {
+            customWake.option(getString(R.string.wake_default), optionCount = 3, hasStatus = true) { EchoMuseRuntime.useCustomWake(false) },
+            customWake.option(getString(R.string.cw_custom_label), optionCount = 3, hasStatus = true) { EchoMuseRuntime.useCustomWake(true) },
+            customWake.option(getString(R.string.settings_voices_add), optionCount = 3, hasStatus = true) {
                 val st = EchoMuseRuntime.state.value
                 if (!st.canTalkWithMuse) {
                     Toast.makeText(this@MainActivity, getString(R.string.settings_offline_add), Toast.LENGTH_LONG).show()
@@ -1877,22 +1982,36 @@ class MainActivity : Activity() {
                 }
             },
         )
+        // Wake routing: where each phrase's calls go (profile A/B and/or
+        // chat). One row per phrase; tap opens the destination picker.
+        wakeRouteButtons = listOf(
+            WakeSource.STANDARD to R.string.settings_row_wake_route_standard,
+            WakeSource.CUSTOM to R.string.settings_row_wake_route_custom,
+        ).associate { (source, titleRes) ->
+            val routeRow = row(
+                getString(titleRes),
+                if (source == WakeSource.STANDARD) 1030 else 1086,
+                stacked = true,
+                id = if (source == WakeSource.STANDARD) "wakeRouteStandard" else "wakeRouteCustom",
+            )
+            source to routeRow.option("", fill = true) { showWakeRoutePicker(source) }
+        }
         // Upstream configurable overall call limit (fork default 10 min).
         val callLimit = row(getString(R.string.settings_row_call_limit), 974, stacked = true, id = "callLimit")
         callLimitButtons = listOf(5, 10, 15, 30).associateWith { minutes ->
-            callLimit.option(minutes.toString()) { EchoMuseRuntime.setCallLimitMinutes(minutes) }
+            callLimit.option(minutes.toString(), optionCount = 4) { EchoMuseRuntime.setCallLimitMinutes(minutes) }
         }
         val pairing = row(getString(R.string.settings_row_pairing), 358, stacked = true, id = "pairing")
-        pairStatus = label("", r(17, 16)).apply { setTextColor(0xFFB4C1DF.toInt()); if (isRound) { maxLines = 1; ellipsize = TextUtils.TruncateAt.END } }
+        pairStatus = label("", r(17, 16)).settingsStatus()
         pairing.addView(pairStatus, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
-        pairing.option(getString(R.string.settings_action_repair)) {
+        pairing.option(getString(R.string.settings_action_repair), hasStatus = true) {
             setSettingsVisible(false)
             EchoMuseRuntime.openSetupStep(2)
         }
         val token = row(getString(R.string.settings_row_token), 414, id = "token")
-        tokenStatus = label("", r(17, 15)).apply { setTextColor(0xFFB4C1DF.toInt()); if (isRound) { maxWidth = 84; maxLines = 1; ellipsize = TextUtils.TruncateAt.END } }
-        token.addView(tokenStatus)
-        token.option(getString(R.string.settings_action_change)) {
+        tokenStatus = label("", r(17, 15)).settingsStatus()
+        token.addView(tokenStatus, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
+        token.option(getString(R.string.settings_action_change), hasStatus = true) {
             setSettingsVisible(false)
             showTokenInputDialog()
         }
@@ -1901,28 +2020,44 @@ class MainActivity : Activity() {
             pendingRelease?.let { getString(R.string.update_status_available, it.versionName) }
                 ?: getString(R.string.update_status_current, jp.nuits.echomuse.BuildConfig.VERSION_NAME),
             r(17, 16),
-        ).apply {
-            setTextColor(0xFFB4C1DF.toInt())
-            if (isRound) { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
-        }
+        ).settingsStatus()
         update.addView(updateStatus, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
-        updateChannelButton = update.option(updateChannelLabel()) { toggleUpdateChannel() }
+        updateChannelButton = update.option(updateChannelLabel(), optionCount = 2, hasStatus = true) { toggleUpdateChannel() }
         updateButton = update.option(
             getString(
                 if (pendingRelease != null) R.string.settings_action_install_update
                 else R.string.settings_action_check_update,
             ),
+            optionCount = 2, hasStatus = true,
         ) { onUpdateButton() }
-        val language = row(getString(R.string.settings_row_language), 526, id = "language")
-        listOf("ja" to "日本語", "en" to "English").forEach { (code, name) ->
-            language.option(name) {
-                val prefs = getSharedPreferences("ui", Context.MODE_PRIVATE)
-                if (prefs.getString("language", "ja") != code) {
-                    prefs.edit().putString("language", code).apply()
-                    recreate()
+        // Language is per account profile: the title names the active
+        // profile, the selected button is highlighted like the other
+        // option rows (renderSettings), and a change is stored for this
+        // profile only before recreating to apply it.
+        val language = row(
+            getString(
+                R.string.settings_row_language_profile,
+                EchoMuseRuntime.state.value.activeProfile,
+            ),
+            526, id = "language",
+        )
+        languageTitle = settingsRowTitles["language"]
+        languageButtons = listOf("ja" to "日本語", "en" to "English")
+            .associate { (code, name) ->
+                code to language.option(name, optionCount = 2) {
+                    val slot = EchoMuseRuntime.state.value.activeProfile
+                    val before = ProfileLanguage.current(this@MainActivity, slot)
+                    ProfileLanguage.setForProfile(this@MainActivity, slot, code)
+                    if (before != code) {
+                        recreate()
+                    } else {
+                        // Same effective language (e.g. pinning the
+                        // fallback value to this profile): just refresh
+                        // the selected highlight.
+                        renderSettings(EchoMuseRuntime.state.value)
+                    }
                 }
             }
-        }
         // Separate media / alarm volume sliders. sound.play (alarms)
         // uses STREAM_ALARM, so raising alarm volume no longer leaves
         // media volume raised.
@@ -1930,7 +2065,11 @@ class MainActivity : Activity() {
             val controls = row(getString(titleRes), y, stacked = true, id = id)
             val audio = getSystemService(AudioManager::class.java)
             val max = audio?.getStreamMaxVolume(stream) ?: 0
-            val valueLabel = label("", r(17, 16)).apply { setTextColor(0xFFB4C1DF.toInt()) }
+            val valueLabel = label("", r(17, 16)).settingsStatus().apply {
+                gravity = Gravity.END or Gravity.CENTER_VERTICAL
+                minWidth = 52
+                maxLines = 1
+            }
             fun refresh() {
                 val cur = audio?.getStreamVolume(stream) ?: 0
                 valueLabel.text = if (max > 0) "${cur * 100 / max}%" else "-"
@@ -1960,15 +2099,14 @@ class MainActivity : Activity() {
         volumeRow(R.string.settings_row_alarm_volume, AudioManager.STREAM_ALARM, 638, "alarmVolume")
         if (isRound) {
             val weather = row(getString(R.string.settings_row_weather), 694, id = "weather")
-            weather.option(getString(R.string.settings_action_change)) { showWeatherSettingsDialog() }
+            weather.option(getString(R.string.settings_action_change), fill = true) { showWeatherSettingsDialog() }
             // Ambient-light readout as its own scroll row.
             val light = row(getString(R.string.settings_row_light), 750, id = "light")
-            luxLabel = label(getString(R.string.settings_light_waiting), 16).apply {
-                setTextColor(0xFFB4C1DF.toInt())
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
+            luxLabel = label(getString(R.string.settings_light_waiting), 16).settingsStatus()
+            light.addView(luxLabel, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
+            light.option(getString(R.string.settings_action_adjust), hasStatus = true) {
+                showNightClockDialog()
             }
-            light.addView(luxLabel)
             // Animated sky background on/off (sunset gradient + weather).
             skySwitch = android.widget.Switch(context).apply {
                 contentDescription = getString(R.string.cd_sky_background)
@@ -1988,28 +2126,24 @@ class MainActivity : Activity() {
         // opens solely from the explicit tap in its dialog, one frame is
         // discarded, nothing is saved or sent.
         val cameraRow = row(getString(R.string.settings_row_camera), 1030, stacked = true, id = "camera")
-        cameraStatusLabel = label("", r(17, 16)).apply {
-            setTextColor(0xFFB4C1DF.toInt())
-            if (isRound) { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
-        }
+        cameraStatusLabel = label("", r(17, 16)).settingsStatus()
         cameraRow.addView(cameraStatusLabel, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
-        cameraRow.option(getString(R.string.settings_action_check)) { showCameraCheckDialog() }
+        cameraRow.option(getString(R.string.settings_action_check), hasStatus = true) { showCameraCheckDialog() }
         updateCameraStatusLabel()
         // Space settings sync status + manual JSON import fallback.
         val space = row(getString(R.string.settings_row_space), 806, stacked = true, id = "space")
-        spaceStatusLabel = label("", r(17, 16)).apply {
-            setTextColor(0xFFB4C1DF.toInt())
-            if (isRound) { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
-        }
+        spaceStatusLabel = label("", r(17, 16)).settingsStatus()
         space.addView(spaceStatusLabel, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
-        space.option(getString(R.string.settings_action_import)) { showSpaceImportDialog() }
+        space.option(getString(R.string.settings_action_import), hasStatus = true) { showSpaceImportDialog() }
         spaceStatusLabel?.let { updateSpaceStatusLabel(it) }
         // Boot-to-standby setup: tappable status line (round: last scroll
         // row; wide: under the fixed rows).
         bootButton = label("", r(16, 16), true).apply {
             setTextColor(0xFFB4C1DF.toInt())
-            maxLines = 1
+            maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
+            autoShrink(12, 16)
+            minHeight = 52
             if (isRound) {
                 gravity = Gravity.CENTER
                 background = roundedBg(0x12FFFFFF, 24f, 0x2BFFFFFF, 1)
@@ -2021,7 +2155,7 @@ class MainActivity : Activity() {
             val content = scrollContent!!
             val divider = View(context).apply { setBackgroundColor(0x21FFFFFF) }
             content.addView(divider, LinearLayout.LayoutParams(MATCH_PARENT, 1))
-            content.addView(bootButton!!, LinearLayout.LayoutParams(MATCH_PARENT, 52).apply {
+            content.addView(bootButton!!, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
                 topMargin = 10
             })
             settingsRowViews["boot"] = listOf(divider, bootButton!!)
@@ -2081,13 +2215,39 @@ class MainActivity : Activity() {
         return this
     }
 
-    private fun AlertDialog.Builder.showChatDialog() {
-        chatDialog = show().fitRoundWindow().apply {
-            getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(mint)
-            getButton(AlertDialog.BUTTON_NEGATIVE).setTextColor(Color.WHITE)
-            getButton(AlertDialog.BUTTON_NEUTRAL).setTextColor(mint)
+    private fun AlertDialog.Builder.showChatDialog(): AlertDialog {
+        val dialog = show().fitRoundWindow().apply {
+            getButton(AlertDialog.BUTTON_POSITIVE)?.setTextColor(mint)
+            getButton(AlertDialog.BUTTON_NEGATIVE)?.setTextColor(Color.WHITE)
+            getButton(AlertDialog.BUTTON_NEUTRAL)?.setTextColor(mint)
             setOnDismissListener { if (chatDialog === it) chatDialog = null }
         }
+        chatDialog = dialog
+        return dialog
+    }
+
+    /** Full-width dialog action (register/create) that wraps instead of
+     *  truncating in the round dialog's button row. */
+    private fun chatDialogAction(text: String, action: () -> Unit): TextView =
+        label(text, 16, true).apply {
+            setTextColor(mint)
+            background = roundedBg(0x12FFFFFF, 24f, 0x2BFFFFFF, 1)
+            setPadding(16, 8, 16, 8)
+            minHeight = 48
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setAutoSizeTextTypeUniformWithConfiguration(
+                12, 16, 1, TypedValue.COMPLEX_UNIT_PX,
+            )
+            setOnClickListener { action() }
+        }
+
+    private fun validChatName(name: String): Boolean {
+        val key = name.trim()
+        return key.length in 1..32 && !ChatTargets.isMain(key) &&
+            !key.equals(getString(R.string.chat_main), ignoreCase = true) &&
+            !key.equals(getString(R.string.chat_main_full), ignoreCase = true) &&
+            key.none { it.isISOControl() }
     }
 
     private fun showChatPicker() {
@@ -2095,35 +2255,199 @@ class MainActivity : Activity() {
         val chats = state.chats ?: return
         val keys = listOf(ChatTargets.MAIN) + chats.threads.keys
         val mainLabel = getString(R.string.chat_main)
-        val labels = (listOf(mainLabel) + chats.threads.keys.map {
-            if (it == mainLabel) "$it (${getString(R.string.chat_side_label)})" else it
-        }).toTypedArray()
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle(getString(R.string.dialog_chat_picker_title))
-            .setSingleChoiceItems(labels, keys.indexOf(chats.selected)) { dialog, index ->
-                dialog.dismiss()
-                applyChat(state.pairedOwnerKey, keys[index])
+        val defaultLabel = getString(R.string.chat_default_label)
+        // The selected destination is the default for future calls: mark
+        // it with both the radio check and an explicit ✓ + default label,
+        // so "which one is in effect" never has to be guessed.
+        val labels = keys.map { key ->
+            SettingsLayoutPolicy.chatPickerLabel(
+                name = if (key == ChatTargets.MAIN) mainLabel else key,
+                selected = key == chats.selected,
+                defaultLabel = defaultLabel,
+                kindLabel = if (key != ChatTargets.MAIN && key == mainLabel) {
+                    getString(R.string.chat_side_label)
+                } else null,
+            )
+        }
+        var dialog: AlertDialog? = null
+        val list = ListView(this).apply {
+            choiceMode = ListView.CHOICE_MODE_SINGLE
+            adapter = object : ArrayAdapter<String>(
+                this@MainActivity,
+                android.R.layout.simple_list_item_single_choice,
+                labels,
+            ) {
+                override fun getView(
+                    position: Int,
+                    convertView: View?,
+                    parent: android.view.ViewGroup,
+                ): View = (super.getView(position, convertView, parent) as TextView).apply {
+                    setTextSize(TypedValue.COMPLEX_UNIT_PX, 16f)
+                    minHeight = 52
+                    gravity = Gravity.CENTER_VERTICAL
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.END
+                    setAutoSizeTextTypeUniformWithConfiguration(
+                        12, 16, 1, TypedValue.COMPLEX_UNIT_PX,
+                    )
+                }
             }
-            .setPositiveButton(getString(R.string.dialog_chat_register_button)) { _, _ -> showRegisterChat(state.pairedOwnerKey) }
-            .setNeutralButton(getString(R.string.dialog_chat_new_button)) { _, _ -> showNewChat(state.pairedOwnerKey) }
+            setItemChecked(keys.indexOf(chats.selected), true)
+            setOnItemClickListener { _, _, index, _ ->
+                dialog?.dismiss()
+                if (keys[index] != chats.selected) {
+                    applyChat(state.pairedOwnerKey, keys[index])
+                }
+            }
+        }
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(24, 8, 24, 4)
+            addView(label(getString(R.string.dialog_chat_picker_message), 15).apply {
+                gravity = Gravity.START
+                setTextColor(0xFFB4C1DF.toInt())
+            }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            addView(
+                list,
+                LinearLayout.LayoutParams(
+                    MATCH_PARENT,
+                    minOf(keys.size * 52, 156),
+                ).apply { topMargin = 8 },
+            )
+            // Register-existing first and full-width: an app/browser
+            // subchat only appears above after this step, and the long
+            // label must not truncate in a three-button dialog row.
+            addView(
+                chatDialogAction(getString(R.string.dialog_chat_register_button)) {
+                    dialog?.dismiss()
+                    showRegisterChat(state.pairedOwnerKey)
+                },
+                LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
+                    .apply { topMargin = 8 },
+            )
+            addView(
+                chatDialogAction(getString(R.string.dialog_chat_new_button)) {
+                    dialog?.dismiss()
+                    showNewChat(state.pairedOwnerKey)
+                },
+                LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
+                    .apply { topMargin = 8 },
+            )
+        }
+        dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(getString(R.string.dialog_chat_picker_title))
+            .setView(content)
+            .setNegativeButton(getString(R.string.dialog_cancel), null)
+            .showChatDialog()
+    }
+
+    // Wake routing picker: no routing, a profile (A/B) alone, or a profile
+    // plus one of its registered chats. Chat candidates come from each
+    // profile's own registrations, read without switching to it.
+    private fun showWakeRoutePicker(source: WakeSource) {
+        val state = EchoMuseRuntime.state.value
+        val current = state.wakeRoutes.routeFor(source)
+        val noneLabel = getString(R.string.settings_wake_route_none)
+        val mainLabel = getString(R.string.chat_main)
+        val options = mutableListOf(WakeRoute())
+        for (slot in listOf("A", "B")) {
+            options += WakeRoute(profileSlot = slot)
+            val names = EchoMuseRuntime.chatNamesForSlot(slot).orEmpty()
+            for (name in names) {
+                options += WakeRoute(profileSlot = slot, chatName = name)
+            }
+        }
+        val labels = options.map { it.summary(noneLabel, mainLabel) }
+        var dialog: AlertDialog? = null
+        val list = ListView(this).apply {
+            choiceMode = ListView.CHOICE_MODE_SINGLE
+            adapter = object : ArrayAdapter<String>(
+                this@MainActivity,
+                android.R.layout.simple_list_item_single_choice,
+                labels,
+            ) {
+                override fun getView(
+                    position: Int,
+                    convertView: View?,
+                    parent: android.view.ViewGroup,
+                ): View = (super.getView(position, convertView, parent) as TextView).apply {
+                    setTextSize(TypedValue.COMPLEX_UNIT_PX, 16f)
+                    minHeight = 52
+                    gravity = Gravity.CENTER_VERTICAL
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.END
+                    setAutoSizeTextTypeUniformWithConfiguration(
+                        12, 16, 1, TypedValue.COMPLEX_UNIT_PX,
+                    )
+                }
+            }
+            val selected = options.indexOf(current)
+            if (selected >= 0) setItemChecked(selected, true)
+            setOnItemClickListener { _, _, index, _ ->
+                dialog?.dismiss()
+                if (options[index] != current) {
+                    try {
+                        EchoMuseRuntime.setWakeRoute(source, options[index])
+                    } catch (e: CommandFailure) {
+                        Toast.makeText(
+                            this@MainActivity, e.message.orEmpty(), Toast.LENGTH_LONG,
+                        ).show()
+                    }
+                }
+            }
+        }
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(24, 8, 24, 4)
+            addView(label(getString(R.string.dialog_wake_route_message), 15).apply {
+                gravity = Gravity.START
+                setTextColor(0xFFB4C1DF.toInt())
+            }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            addView(
+                list,
+                LinearLayout.LayoutParams(
+                    MATCH_PARENT,
+                    minOf(options.size * 52, 208),
+                ).apply { topMargin = 8 },
+            )
+        }
+        val phrase = when (source) {
+            WakeSource.STANDARD -> getString(R.string.wake_default)
+            WakeSource.CUSTOM -> state.customWakeName
+                ?: EchoMuseRuntime.requireWakeEngine().store.library
+                    .primaryCustomProfile()?.name
+                ?: getString(R.string.cw_custom_label)
+        }
+        dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(getString(R.string.dialog_wake_route_title, phrase))
+            .setView(content)
             .setNegativeButton(getString(R.string.dialog_cancel), null)
             .showChatDialog()
     }
 
     // Existing side chats (created in the app/browser) cannot be listed by
     // the SDK; register one by ID here, or ask Muse to push
-    // chat.register_existing. Selection persists as the standard
-    // destination for future calls.
+    // chat.register_existing. Registering also selects it, so it becomes
+    // the ✓ default destination for future calls; no message is sent.
+    // Basic input errors keep the dialog open with the reason shown,
+    // instead of closing and leaving only a toast behind.
     private fun showRegisterChat(owner: String) {
         val nameInput = EditText(this).apply {
             hint = getString(R.string.dialog_register_chat_name_hint)
             setSingleLine()
+            imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI
         }
         val idInput = EditText(this).apply {
             hint = getString(R.string.dialog_register_chat_id_hint)
             setSingleLine()
+            imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI
         }
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        val errorLabel = label("", 14).apply {
+            gravity = Gravity.START
+            setTextColor(0xFFFF949A.toInt())
+            visibility = View.GONE
+        }
+        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle(getString(R.string.dialog_register_chat_title))
             .setMessage(getString(R.string.dialog_register_chat_message))
             .setView(LinearLayout(this).apply {
@@ -2131,29 +2455,72 @@ class MainActivity : Activity() {
                 setPadding(24, 8, 24, 0)
                 addView(nameInput, MATCH_PARENT, WRAP_CONTENT)
                 addView(idInput, MATCH_PARENT, WRAP_CONTENT)
+                addView(errorLabel, MATCH_PARENT, WRAP_CONTENT)
             })
-            .setPositiveButton(getString(R.string.dialog_register_chat_confirm)) { _, _ ->
-                applyChat(owner, nameInput.text.toString(), ChatAction.REGISTER_AND_SELECT, idInput.text.toString())
-            }
+            .setPositiveButton(getString(R.string.dialog_register_chat_confirm), null)
             .setNegativeButton(getString(R.string.dialog_cancel), null)
             .showChatDialog()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val name = nameInput.text.toString().trim()
+            val id = idInput.text.toString().trim().lowercase()
+            val canonicalId = try {
+                UUID.fromString(id).toString()
+            } catch (_: Exception) {
+                null
+            }
+            when {
+                !validChatName(name) -> {
+                    errorLabel.text = getString(R.string.dialog_register_chat_error_name)
+                    errorLabel.visibility = View.VISIBLE
+                    nameInput.requestFocus()
+                }
+                canonicalId == null || canonicalId != id -> {
+                    errorLabel.text = getString(R.string.dialog_register_chat_error_id)
+                    errorLabel.visibility = View.VISIBLE
+                    idInput.requestFocus()
+                }
+                else -> {
+                    dialog.dismiss()
+                    applyChat(owner, name, ChatAction.REGISTER_AND_SELECT, id)
+                }
+            }
+        }
     }
 
     private fun showNewChat(owner: String) {
         val input = EditText(this).apply {
             hint = getString(R.string.dialog_new_chat_hint)
             setSingleLine()
+            imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI
         }
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        val errorLabel = label("", 14).apply {
+            gravity = Gravity.START
+            setTextColor(0xFFFF949A.toInt())
+            visibility = View.GONE
+        }
+        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle(getString(R.string.dialog_new_chat_title))
             .setMessage(getString(R.string.dialog_new_chat_message, getString(R.string.chat_first_message)))
-            .setView(FrameLayout(this).apply {
+            .setView(LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
                 setPadding(24, 8, 24, 0)
                 addView(input, MATCH_PARENT, WRAP_CONTENT)
+                addView(errorLabel, MATCH_PARENT, WRAP_CONTENT)
             })
-            .setPositiveButton(getString(R.string.dialog_new_chat_confirm)) { _, _ -> applyChat(owner, input.text.toString(), ChatAction.CREATE_AND_SELECT) }
+            .setPositiveButton(getString(R.string.dialog_new_chat_confirm), null)
             .setNegativeButton(getString(R.string.dialog_cancel), null)
             .showChatDialog()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val name = input.text.toString().trim()
+            if (!validChatName(name)) {
+                errorLabel.text = getString(R.string.dialog_new_chat_error_name)
+                errorLabel.visibility = View.VISIBLE
+                input.requestFocus()
+            } else {
+                dialog.dismiss()
+                applyChat(owner, name, ChatAction.CREATE_AND_SELECT)
+            }
+        }
     }
 
     private fun applyChat(owner: String, name: String, action: ChatAction = ChatAction.SELECT, threadId: String = "") {
@@ -2419,6 +2786,8 @@ class MainActivity : Activity() {
     private fun applySpaceSettings() {
         val data = SpaceSettings.current(this)
         currentSpace = data
+        nightClockConfig = NightClockStore.effective(this, data?.nightClock)
+        lastAppliedDimLevel = null
         val revision = data?.revision ?: -1L
         val revisionChanged = revision != lastAppliedSpaceRevision
         lastAppliedSpaceRevision = revision
@@ -2682,6 +3051,57 @@ class MainActivity : Activity() {
         }
     }
 
+
+    /** Dark-room clock settings: tap a row to cycle its value; saved
+     *  immediately as an on-device override (Space push can replace). */
+    private fun showNightClockDialog() {
+        var cfg = nightClockConfig
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        fun fmtMinute(m: Int) = "%d:%02d".format(m / 60, m % 60)
+        fun addRow(labelRes: Int, value: () -> String, cycle: () -> Unit) {
+            val tv = TextView(this).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                setPadding(28, 18, 28, 18)
+                fun refresh() { text = getString(labelRes) + "  " + value() }
+                setOnClickListener {
+                    cycle(); cfg = cfg.sanitized()
+                    NightClockStore.save(this@MainActivity, cfg)
+                    refreshNightClockConfig(); refresh()
+                    if (::rootFrame.isInitialized) renderState(EchoMuseRuntime.state.value)
+                }
+                refresh()
+            }
+            list.addView(tv, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        }
+        fun <T> next(values: List<T>, cur: T): T =
+            values[(values.indexOf(cur).coerceAtLeast(0) + 1) % values.size]
+        addRow(R.string.night_clock_enabled, { if (cfg.enabled) "ON" else "OFF" }) {
+            cfg = cfg.copy(enabled = !cfg.enabled) }
+        addRow(R.string.night_clock_enter, { "%.0f lux".format(cfg.enterLux) }) {
+            cfg = cfg.copy(enterLux = next(listOf(0f,2f,5f,10f,20f,30f,50f), cfg.enterLux)) }
+        addRow(R.string.night_clock_exit, { "%.0f lux".format(cfg.exitLux) }) {
+            cfg = cfg.copy(exitLux = next(listOf(5f,10f,25f,50f,80f,120f), cfg.exitLux)) }
+        addRow(R.string.night_clock_delay, { "${cfg.delaySeconds}s" }) {
+            cfg = cfg.copy(delaySeconds = next(listOf(0,3,10,30,60), cfg.delaySeconds)) }
+        addRow(R.string.night_clock_brightness, { "${cfg.brightnessPercent}%" }) {
+            cfg = cfg.copy(brightnessPercent = next(listOf(2,5,10,15,25,40), cfg.brightnessPercent)) }
+        addRow(R.string.night_clock_override, { "${cfg.overrideMinutes} min" }) {
+            cfg = cfg.copy(overrideMinutes = next(listOf(1,5,15,30,60,120), cfg.overrideMinutes)) }
+        addRow(R.string.night_clock_schedule, {
+            if (cfg.scheduleEnabled) fmtMinute(cfg.scheduleStartMinute) + "-" + fmtMinute(cfg.scheduleEndMinute)
+            else "OFF" }) { cfg = cfg.copy(scheduleEnabled = !cfg.scheduleEnabled) }
+        addRow(R.string.night_clock_start, { fmtMinute(cfg.scheduleStartMinute) }) {
+            cfg = cfg.copy(scheduleStartMinute = (cfg.scheduleStartMinute + 60) % 1440) }
+        addRow(R.string.night_clock_end, { fmtMinute(cfg.scheduleEndMinute) }) {
+            cfg = cfg.copy(scheduleEndMinute = (cfg.scheduleEndMinute + 60) % 1440) }
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(getString(R.string.night_clock_title))
+            .setMessage(getString(R.string.night_clock_note))
+            .setView(ScrollView(this).apply { addView(list) })
+            .setPositiveButton(getString(R.string.dialog_close), null)
+            .show().fitRoundWindow()
+    }
+
     /** Manual fallback: paste a getsettings result on the device itself. */
     private fun showSpaceImportDialog() {
         val input = EditText(this).apply {
@@ -2746,6 +3166,19 @@ class MainActivity : Activity() {
     private var rendering = false
 
     private fun renderState(st: EchoMuseUiState) {
+        // Per-profile language: switching A/B applies that profile's
+        // language (legacy global fallback when unset). The runtime has
+        // already persisted the new active slot when this state arrives,
+        // so recreating re-reads the right value in attachBaseContext.
+        val previousProfile = lastRenderedProfile
+        lastRenderedProfile = st.activeProfile
+        if (previousProfile != null && previousProfile != st.activeProfile &&
+            ProfileLanguage.current(this, st.activeProfile) !=
+            Locale.getDefault().language
+        ) {
+            recreate()
+            return
+        }
         if (rendering) return
         rendering = true
         try {
@@ -2756,6 +3189,7 @@ class MainActivity : Activity() {
     }
 
     private var lastAppliedDimLevel: Int? = null
+    private var lastAppliedBrightness: Float? = null
     private var lastRenderedStage: ScreenStage? = null
 
     private fun renderStateLocked(st: EchoMuseUiState) {
@@ -2794,15 +3228,30 @@ class MainActivity : Activity() {
             autoSuppressed = autoDimSuppressed(),
         )
         val applyLowBrightness = dimLevel > 0
-        dimScrimView.visibility = if (dimLevel == 2) View.VISIBLE else View.GONE
-        if (lastAppliedDimLevel != dimLevel) {
+        // Window brightness alone was not reliably visible on rook
+        // (beta.15: 0-4 lux yet standby looked normal), so auto-dim
+        // also gets a black scrim scaled by the configured brightness.
+        // Manual night keeps its stronger scrim. The scrim sits above
+        // settings too, but dimLevel is 0 while settings are open
+        // unless manual night is explicitly on.
+        dimScrimView.visibility = if (dimLevel > 0) View.VISIBLE else View.GONE
+        if (dimLevel > 0) {
+            val alpha = if (dimLevel == 2) 0.40f
+                else ((1f - nightClockConfig.brightness) * 0.65f).coerceIn(0.15f, 0.65f)
+            dimScrimView.setBackgroundColor(
+                ((alpha * 255).toInt() shl 24) or 0x000000,
+            )
+        }
+        val targetBrightness = when (dimLevel) {
+            2 -> 0.02f
+            1 -> nightClockConfig.brightness
+            else -> WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        }
+        if (lastAppliedDimLevel != dimLevel || lastAppliedBrightness != targetBrightness) {
             lastAppliedDimLevel = dimLevel
+            lastAppliedBrightness = targetBrightness
             val lp = window.attributes
-            lp.screenBrightness = when (dimLevel) {
-                2 -> 0.02f
-                1 -> 0.15f
-                else -> WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
-            }
+            lp.screenBrightness = targetBrightness
             window.attributes = lp
         }
 
@@ -3278,8 +3727,12 @@ class MainActivity : Activity() {
         val selectedChat = st.chats?.selected
         chatButton.text = when (selectedChat) {
             null -> getString(R.string.settings_chat_load_error)
-            ChatTargets.MAIN -> getString(R.string.chat_main) + "  ▾"
-            else -> selectedChat + "  ▾"
+            else -> SettingsLayoutPolicy.chatButtonLabel(
+                name = if (selectedChat == ChatTargets.MAIN) {
+                    getString(R.string.chat_main)
+                } else selectedChat,
+                defaultLabel = getString(R.string.chat_default_label),
+            )
         }
         chatButton.isEnabled = st.isPaired && st.chats != null
         wakeSwitch.isChecked = st.wakeWordEnabled
@@ -3298,10 +3751,35 @@ class MainActivity : Activity() {
                 else -> getString(R.string.settings_voices_none)
             }
         }
+        for ((source, button) in wakeRouteButtons) {
+            button.text = st.wakeRoutes.routeFor(source).summary(
+                getString(R.string.settings_wake_route_none),
+                getString(R.string.chat_main),
+            ) + "  ▾"
+        }
         if (::callLimitButtons.isInitialized) {
             callLimitButtons.forEach { (minutes, button) -> button.selectOption(minutes == st.callLimitMinutes) }
         }
         modeButtons.forEachIndexed { i, button -> button.selectOption((i == 1) == st.videoCallEnabled) }
+        // Language: same selected highlight as mode/sensitivity, for the
+        // active profile's effective language; the row title names the
+        // profile so A/B choices are not confused after a switch that
+        // keeps the same language (no recreate in that case).
+        if (::languageButtons.isInitialized) {
+            val effective = ProfileLanguage.current(this, st.activeProfile)
+            languageTitle?.text = getString(
+                R.string.settings_row_language_profile, st.activeProfile,
+            )
+            languageButtons.forEach { (code, button) ->
+                val selected = code == effective
+                button.selectOption(selected)
+                button.contentDescription = getString(
+                    if (selected) R.string.cd_language_selected
+                    else R.string.cd_language_unselected,
+                    button.text, st.activeProfile,
+                )
+            }
+        }
         val otherSlot = if (st.activeProfile == "B") "A" else "B"
         profileStatus.text = st.activeProfile + " • " + if (st.isPaired) {
             st.pairedUsername.ifEmpty { st.museName }

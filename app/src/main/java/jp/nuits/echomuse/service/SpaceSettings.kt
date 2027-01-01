@@ -7,6 +7,7 @@ import android.util.Base64
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.math.BigDecimal
 import kotlin.math.roundToInt
 
@@ -74,6 +75,8 @@ internal data class SpaceSettingsData(
     val settingsHiddenRows: Set<String> = emptySet(),
     /** "ja" / "en" when the Space sets the UI language. */
     val language: String? = null,
+    /** Dark-room clock config when the Space authors display.nightClock. */
+    val nightClock: NightClockConfig? = null,
     val rawSettingsJson: String,
 ) {
     /** Enabled swipe pages in authored order, excluding the clock itself. */
@@ -116,6 +119,81 @@ internal data class SpaceSettingsData(
     }
 }
 
+/**
+ * UI language per account profile (A/B), with the legacy global value as
+ * fallback.
+ *
+ * Each Muse/profile can keep its own language: profile A may run in
+ * Japanese while profile B runs in English. Storage is the existing "ui"
+ * SharedPreferences:
+ *  - `language_a` / `language_b`: explicit per-profile choice ("ja"/"en")
+ *  - `language`: legacy global value, read only as a fallback for a
+ *    profile with no explicit choice (and never rewritten by a
+ *    per-profile change, so setting A's language cannot silently change
+ *    an unset B).
+ *
+ * The active slot is the same `active-profile.txt` the runtime writes on
+ * profile switch, so MainActivity attach, the language row, a Space
+ * language push and a profile switch all resolve the same value. When a
+ * switch (or a Space push for the active profile) changes the effective
+ * language, MainActivity recreates itself to apply it.
+ */
+internal object ProfileLanguage {
+    const val PREFS = "ui"
+    const val GLOBAL_KEY = "language"
+    const val DEFAULT_LANGUAGE = "ja"
+
+    fun normalizeSlot(slot: String?): String =
+        if (slot?.trim()?.uppercase() == "B") "B" else "A"
+
+    fun keyFor(slot: String?): String =
+        if (normalizeSlot(slot) == "B") "language_b" else "language_a"
+
+    /** Per-profile value wins, then the legacy global, then Japanese. */
+    fun resolve(perProfile: String?, global: String?): String =
+        SpaceSettings.normalizeLanguage(perProfile)
+            ?: SpaceSettings.normalizeLanguage(global)
+            ?: DEFAULT_LANGUAGE
+
+    /** Active A/B slot from the file the runtime maintains. */
+    fun activeSlot(context: Context): String = try {
+        normalizeSlot(File(context.filesDir, "active-profile.txt").readText())
+    } catch (_: Exception) {
+        "A"
+    }
+
+    fun current(context: Context, slot: String = activeSlot(context)): String {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        return resolve(
+            prefs.getString(keyFor(slot), null),
+            prefs.getString(GLOBAL_KEY, null),
+        )
+    }
+
+    /** Explicit per-profile value, or null when only the fallback applies. */
+    fun explicit(context: Context, slot: String): String? =
+        SpaceSettings.normalizeLanguage(
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getString(keyFor(slot), null),
+        )
+
+    /**
+     * Persist [language] for [slot] only. Returns the canonical value, or
+     * null for an unsupported language (nothing written). The legacy
+     * global fallback is deliberately left untouched.
+     */
+    fun setForProfile(context: Context, slot: String, language: String?): String? {
+        val canonical = SpaceSettings.normalizeLanguage(language) ?: return null
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString(keyFor(slot), canonical)
+            .apply()
+        return canonical
+    }
+
+    fun setForActiveProfile(context: Context, language: String?): String? =
+        setForProfile(context, activeSlot(context), language)
+}
+
 internal object SpaceSettings {
     private const val PREFS = "space_settings"
     private const val KEY_REVISION = "revision"
@@ -142,8 +220,9 @@ internal object SpaceSettings {
      */
     val DEFAULT_SETTINGS_ORDER = listOf(
         "profile", "chat", "callMode", "wake", "micMute", "sensitivity",
-        "pairing", "token", "update", "language", "mediaVolume",
-        "alarmVolume", "weather", "light", "sky", "camera", "space", "boot",
+        "customWake", "callLimit", "pairing", "token", "update", "language",
+        "mediaVolume", "alarmVolume", "weather", "light", "sky", "camera",
+        "space", "boot",
     )
     val KNOWN_SETTINGS_ROWS = DEFAULT_SETTINGS_ORDER.toSet()
 
@@ -196,7 +275,30 @@ internal object SpaceSettings {
             .put("elements", JSONArray(data?.elements?.keys?.toList() ?: emptyList<String>()))
             .put("pages", JSONArray(data?.swipePages ?: emptyList<String>()))
             .put("settings_order", JSONArray(effectiveSettingsOrder(data)))
-            .put("language", data?.language ?: JSONObject.NULL)
+            // `language` is the effective UI language of the active
+            // profile (what the screen actually shows); the Space-authored
+            // value and each profile's explicit choice are reported too,
+            // so a sync can tell A and B apart.
+            .put("language", ProfileLanguage.current(context))
+            .put("space_language", data?.language ?: JSONObject.NULL)
+            .put("active_profile", ProfileLanguage.activeSlot(context))
+            .put(
+                "language_a",
+                ProfileLanguage.explicit(context, "A") ?: JSONObject.NULL,
+            )
+            .put("night_clock", data?.nightClock?.let { c ->
+                JSONObject().put("enabled", c.enabled).put("enter_lux", c.enterLux.toDouble())
+                    .put("exit_lux", c.exitLux.toDouble()).put("delay_seconds", c.delaySeconds)
+                    .put("brightness_percent", c.brightnessPercent)
+                    .put("override_minutes", c.overrideMinutes)
+                    .put("schedule_enabled", c.scheduleEnabled)
+                    .put("schedule_start_minute", c.scheduleStartMinute)
+                    .put("schedule_end_minute", c.scheduleEndMinute)
+            } ?: JSONObject.NULL)
+            .put(
+                "language_b",
+                ProfileLanguage.explicit(context, "B") ?: JSONObject.NULL,
+            )
     }
 
     /**
@@ -236,14 +338,20 @@ internal object SpaceSettings {
         if (data.settingsOrder.isNotEmpty() || data.settingsHiddenRows.isNotEmpty()) {
             appliedFields += "settingsOrder"
         }
+        if (data.nightClock != null) {
+            // Space-authored dark-room clock wins over on-device edits
+            // until the user edits on the device again.
+            NightClockStore.clearLocal(context)
+            appliedFields += "display.nightClock"
+        }
         if (data.language != null) {
-            // Persisted to the same preference the on-device language row
-            // uses; MainActivity recreates itself when it differs from the
-            // running locale, exactly like a local language change.
-            val ui = context.getSharedPreferences("ui", Context.MODE_PRIVATE)
-            if (ui.getString("language", "ja") != data.language) {
-                ui.edit().putString("language", data.language).apply()
-            }
+            // The Space belongs to the paired Muse, so its language is
+            // stored for the currently active profile only (A/B), exactly
+            // like the on-device language row. The other profile keeps
+            // its own choice / the legacy global fallback. MainActivity
+            // recreates itself when the active profile's effective
+            // language differs from the running locale.
+            ProfileLanguage.setForActiveProfile(context, data.language)
             appliedFields += "language"
         }
 
@@ -330,6 +438,8 @@ internal object SpaceSettings {
             .put("previous_revision", previousRevision)
             .put("applied_fields", JSONArray(appliedFields))
             .put("skipped", JSONArray(skipped))
+            .put("active_profile", ProfileLanguage.activeSlot(context))
+            .put("language", ProfileLanguage.current(context))
     }
 
     private fun summary(applied: Boolean, reason: String, data: SpaceSettingsData?): JSONObject =
@@ -514,6 +624,57 @@ internal object SpaceSettings {
             obj?.optString(key, "")?.let { normalizeLanguage(it) }
         }
 
+        // Dark-room clock: display.nightClock {enabled, enterLux, exitLux,
+        // delaySeconds, brightnessPercent, overrideMinutes,
+        // scheduleEnabled, scheduleStart "22:00", scheduleEnd "07:00"}
+        // (snake_case and nightDim/autoDim section aliases accepted).
+        val nightObj = display?.optJSONObject("nightClock")
+            ?: display?.optJSONObject("night_clock")
+            ?: settings.optJSONObject("nightClock")
+            ?: settings.optJSONObject("nightDim")
+            ?: settings.optJSONObject("autoDim")
+        fun nightNum(vararg keys: String): Double? = keys.firstNotNullOfOrNull { k ->
+            when (val v = nightObj?.opt(k)) {
+                is Number -> v.toDouble()
+                is String -> v.trim().toDoubleOrNull()
+                else -> null
+            }
+        }
+        fun nightMinute(vararg keys: String): Int? = keys.firstNotNullOfOrNull { k ->
+            val v = nightObj?.opt(k) ?: return@firstNotNullOfOrNull null
+            when (v) {
+                is Number -> v.toInt()
+                is String -> {
+                    val m = Regex("""(\d{1,2}):(\d{2})""").matchEntire(v.trim())
+                    if (m != null) m.groupValues[1].toInt() * 60 + m.groupValues[2].toInt()
+                    else v.trim().toIntOrNull()
+                }
+                else -> null
+            }
+        }
+        val nightClock = nightObj?.let { obj ->
+            val d = NightClockConfig()
+            NightClockConfig(
+                enabled = boolAt(obj to "enabled", obj to "autoDimEnabled") ?: d.enabled,
+                enterLux = (nightNum("enterLux", "enter_lux", "thresholdLux", "lux")
+                    ?: d.enterLux.toDouble()).toFloat(),
+                exitLux = (nightNum("exitLux", "exit_lux", "restoreLux")
+                    ?: d.exitLux.toDouble()).toFloat(),
+                delaySeconds = (nightNum("delaySeconds", "delay_seconds", "sustainSeconds")
+                    ?: d.delaySeconds.toDouble()).roundToInt(),
+                brightnessPercent = (nightNum("brightnessPercent", "brightness_percent", "brightness")
+                    ?: d.brightnessPercent.toDouble()).roundToInt(),
+                overrideMinutes = (nightNum("overrideMinutes", "override_minutes", "suppressMinutes")
+                    ?: d.overrideMinutes.toDouble()).roundToInt(),
+                scheduleEnabled = boolAt(obj to "scheduleEnabled", obj to "schedule_enabled")
+                    ?: d.scheduleEnabled,
+                scheduleStartMinute = nightMinute("scheduleStart", "schedule_start", "startMinute")
+                    ?: d.scheduleStartMinute,
+                scheduleEndMinute = nightMinute("scheduleEnd", "schedule_end", "endMinute")
+                    ?: d.scheduleEndMinute,
+            ).sanitized()
+        }
+
         return SpaceSettingsData(
             revision = revision,
             updatedAt = updatedAt,
@@ -560,6 +721,7 @@ internal object SpaceSettings {
             settingsOrder = settingsOrder,
             settingsHiddenRows = settingsHidden,
             language = language,
+            nightClock = nightClock,
             rawSettingsJson = settings.toString(),
         )
     }
@@ -586,6 +748,8 @@ internal object SpaceSettings {
                 "mute" to "micMute", "mic" to "micMute",
                 "microphone" to "micMute", "micmute" to "micMute",
                 "wakesensitivity" to "sensitivity",
+                "customwakeword" to "customWake",
+                "calllimitminutes" to "callLimit", "longestcall" to "callLimit",
                 "pair" to "pairing", "repair" to "pairing",
                 "sdktoken" to "token",
                 "updates" to "update", "version" to "update",

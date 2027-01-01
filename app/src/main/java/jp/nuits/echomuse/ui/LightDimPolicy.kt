@@ -1,5 +1,7 @@
 package jp.nuits.echomuse.ui
 
+import jp.nuits.echomuse.service.NightClockConfig
+
 /**
  * Hysteresis policy for ambient-light auto-dim on the round panel.
  *
@@ -19,6 +21,7 @@ internal object LightDimPolicy {
     const val ENTER_LUX = 10f
     const val EXIT_LUX = 25f
     const val SUSTAIN_MS = 3_000L
+    val DEFAULT_CONFIG = NightClockConfig()
 
     /**
      * How long tapping the sun/daytime button suppresses auto-dim. After
@@ -35,15 +38,37 @@ internal object LightDimPolicy {
 
     data class Result(val dim: Boolean, val pendingSinceMs: Long?)
 
-    fun decide(currentDim: Boolean, lux: Float, nowMs: Long, pendingSinceMs: Long?): Result {
+    fun decide(currentDim: Boolean, lux: Float, nowMs: Long, pendingSinceMs: Long?): Result =
+        decide(currentDim, lux, nowMs, pendingSinceMs, DEFAULT_CONFIG)
+
+    fun decide(
+        currentDim: Boolean, lux: Float, nowMs: Long, pendingSinceMs: Long?,
+        config: NightClockConfig,
+    ): Result {
+        val c = config.sanitized()
+        if (!c.enabled) return Result(false, null)
         if (lux.isNaN() || lux < 0f) return Result(currentDim, pendingSinceMs)
-        val wantsChange = if (currentDim) lux >= EXIT_LUX else lux <= ENTER_LUX
+        val wantsChange = if (currentDim) lux >= c.exitLux else lux <= c.enterLux
         if (!wantsChange) return Result(currentDim, null)
         val since = pendingSinceMs ?: nowMs
-        return if (nowMs - since >= SUSTAIN_MS) {
+        return if (nowMs - since >= c.sustainMs) {
             Result(!currentDim, null)
         } else {
             Result(currentDim, since)
+        }
+    }
+
+    /** Schedule window test; wraps past midnight (22:00..07:00). Equal
+     *  start/end means all day. Disabled schedule means all day. */
+    fun scheduleActive(config: NightClockConfig, minuteOfDay: Int): Boolean {
+        val c = config.sanitized()
+        if (!c.scheduleEnabled) return true
+        val m = minuteOfDay.coerceIn(0, 1439)
+        return when {
+            c.scheduleStartMinute == c.scheduleEndMinute -> true
+            c.scheduleStartMinute < c.scheduleEndMinute ->
+                m in c.scheduleStartMinute until c.scheduleEndMinute
+            else -> m >= c.scheduleStartMinute || m < c.scheduleEndMinute
         }
     }
 
@@ -59,8 +84,15 @@ internal object LightDimPolicy {
      * [smooth] step per re-check, until the smoothed value crosses.
      */
     fun needsSmoothingRecheck(dim: Boolean, rawLux: Float, smoothedLux: Float): Boolean =
-        if (dim) rawLux >= EXIT_LUX && smoothedLux < EXIT_LUX
-        else rawLux <= ENTER_LUX && smoothedLux > ENTER_LUX
+        needsSmoothingRecheck(dim, rawLux, smoothedLux, DEFAULT_CONFIG)
+
+    fun needsSmoothingRecheck(
+        dim: Boolean, rawLux: Float, smoothedLux: Float, config: NightClockConfig,
+    ): Boolean {
+        val c = config.sanitized()
+        return if (dim) rawLux >= c.exitLux && smoothedLux < c.exitLux
+        else rawLux <= c.enterLux && smoothedLux > c.enterLux
+    }
 
     /**
      * Delay after which the caller must re-run [decide] even without a new
@@ -69,16 +101,21 @@ internal object LightDimPolicy {
      * up to a threshold-crossing raw reading re-checks sooner.
      */
     fun recheckDelayMs(
+        result: Result, rawLux: Float, smoothedLux: Float, nowMs: Long,
+    ): Long? = recheckDelayMs(result, rawLux, smoothedLux, nowMs, DEFAULT_CONFIG)
+
+    fun recheckDelayMs(
         result: Result,
         rawLux: Float,
         smoothedLux: Float,
         nowMs: Long,
+        config: NightClockConfig,
     ): Long? {
         result.pendingSinceMs?.let { since ->
             // +1ms so the re-check lands past the sustain boundary.
-            return (SUSTAIN_MS - (nowMs - since)).coerceAtLeast(0L) + 1L
+            return (config.sanitized().sustainMs - (nowMs - since)).coerceAtLeast(0L) + 1L
         }
-        if (needsSmoothingRecheck(result.dim, rawLux, smoothedLux)) {
+        if (needsSmoothingRecheck(result.dim, rawLux, smoothedLux, config)) {
             return SMOOTHING_RECHECK_MS
         }
         return null

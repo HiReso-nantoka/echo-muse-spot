@@ -23,7 +23,10 @@ MainActivity re-renders standby in place (no restart)
 Device commands (paired owner only, like `audio.set_volume`):
 
 - `settings.get_space_state` → `{applied, revision, updated_at,
-  applied_at_ms, elements, pages, settings_order, language}` (`revision: -1` when nothing applied yet)
+  applied_at_ms, elements, pages, settings_order, language, space_language,
+  active_profile, language_a, language_b}` (`revision: -1` when nothing
+  applied yet; `language` is the active profile's effective UI language,
+  `language_a`/`language_b` are each profile's explicit choice or `null`)
 - `settings.apply_space` with params
   `{revision: <int>, updatedAt: <string>, settings: <object>}` →
   `{applied, reason, revision, updated_at, previous_revision,
@@ -82,7 +85,8 @@ python3 scripts/space-settings-payload.py getsettings.json > payload.json
 | `layout.showSeconds` | Clock shows `HH:mm:ss`. |
 | `layout.pageIndicator` | Dot indicator for the swipe pages. |
 | `audio.mediaVolume/musicVolume`, `audio.alarmVolume` | Applied via `AudioManager` (media / alarm stream) once per accepted revision. Values may be 0–100 or a 0–1 ratio. Local slider changes afterwards are not fought until the next revision. |
-| `language` (also `ui.language` / `general.language` / `locale`) | UI language: `ja`/`ja-JP`/`日本語` or `en`/`en-US`/`English`. Written to the same preference as the on-device language row; the activity recreates itself, exactly like a local change. Unknown values are ignored. |
+| `language` (also `ui.language` / `general.language` / `locale`) | UI language: `ja`/`ja-JP`/`日本語` or `en`/`en-US`/`English`. Stored for the **currently active account profile only** (`language_a`/`language_b` in the `ui` preferences), exactly like the on-device language row; the other profile keeps its own choice, and a profile with no explicit choice falls back to the legacy global `language` value (then Japanese). The activity recreates itself when the active profile's effective language changes, and switching profiles A/B likewise recreates/applies that profile's language. Unknown values are ignored. |
+| `display.nightClock` | Dark-room clock (ambient auto-dim): `{enabled, enterLux, exitLux, delaySeconds, brightnessPercent, overrideMinutes, scheduleEnabled, scheduleStart, scheduleEnd}`. Defaults: enabled, dim at ≤10 lux after 3 s, restore at ≥25 lux, 15% brightness, sun-button override 15 min, schedule off (22:00–07:00 when enabled; window may wrap midnight, Asia/Tokyo). Values are clamped and `exitLux` is kept above `enterLux`. Also editable on device (Settings → light sensor → Adjust); a Space push carrying `nightClock` replaces on-device edits, later on-device edits win until the next such push. Manual night (moon) and call brightening are unchanged. |
 | `settingsOrder` | Order of the device settings-screen (gear) rows; see "Settings screen mirror" below. |
 | `display.brightness` | Applied as manual system brightness (clamped to ≥5% so the panel never goes fully dark) when the app may write system settings; otherwise reported in `skipped`. Night dim still overrides while active. |
 
@@ -100,8 +104,9 @@ Row ids, in built-in default order (the Space should present the same
 list, with drag-to-reorder):
 
 `profile`, `chat`, `callMode`, `wake`, `micMute`, `sensitivity`,
-`pairing`, `token`, `update`, `language`, `mediaVolume`, `alarmVolume`,
-`weather`, `light`, `sky`, `space`, `boot`
+`customWake`, `callLimit`, `pairing`, `token`, `update`, `language`,
+`mediaVolume`, `alarmVolume`, `weather`, `light`, `sky`, `camera`,
+`space`, `boot`
 
 Common aliases are accepted (`account`→`profile`, `subchat`→`chat`,
 `wakeword`→`wake`, `mute`→`micMute`, `volume`→`mediaVolume`,
@@ -123,11 +128,27 @@ Example:
 
 On a new revision the gear screen is rebuilt in place (visibility
 preserved), so order, language and volume sliders reflect the Space
-without an app restart. `settings.get_space_state` also reports the
-effective `settings_order` and `language`, so the Space side can read
-back what the device actually shows. Volume values keep the existing
-semantics: applied once per accepted revision, local slider changes
-afterwards are not fought until the next revision.
+without an app restart (a language change for the active profile
+recreates the activity, as a local language change does).
+`settings.get_space_state` also reports the effective `settings_order`,
+the active profile and its effective `language` (plus `language_a` /
+`language_b`), so the Space side can read back what the device actually
+shows. Volume values keep the existing semantics: applied once per
+accepted revision, local slider changes afterwards are not fought until
+the next revision.
+
+On the round 480×480 panel the gear screen is a scrolling stacked list:
+each row title gets its own full-width line in the 336px chord-safe
+column (wraps to two lines, auto-shrinks, then ellipsizes), and option
+buttons have explicit maximum widths by count/status so long labels wrap
+and auto-shrink instead of squeezing the title or leaving the circle
+(`SettingsLayoutPolicy`). The chat row and picker mark the current
+default destination with ✓ + 「既定」/“Default”; an existing app/browser
+subchat is added from the picker's full-width “register existing” action
+(name + UUID, no message sent, becomes the default), or by Muse pushing
+`chat.register_existing`. The language row names the active profile
+(e.g. 「言語・アカウントA」) and highlights the selected language like the
+other option rows.
 
 Unknown element/page ids and unimplemented fields are stored with the
 settings but reported in the result's `skipped` list; they never crash the

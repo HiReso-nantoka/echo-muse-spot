@@ -64,6 +64,7 @@ class DeviceControlsTest {
         assertTrue(guide.contains("wakeword.rename"))
         assertTrue(guide.contains("wakeword.select"))
         assertTrue(guide.contains("wakeword.remove_member"))
+        assertTrue(guide.contains("wakeword.set_route"))
 
         val names = dummyCommands().map { it.name }.toSet()
         assertEquals(
@@ -71,7 +72,7 @@ class DeviceControlsTest {
                 "chat.create", "chat.list", "chat.switch", "chat.current",
                 "chat.register_existing",
                 "wakeword.status", "wakeword.start_enrollment",
-                "wakeword.select", "wakeword.set_sensitivity", "wakeword.rename", "wakeword.remove_member",
+                "wakeword.select", "wakeword.set_sensitivity", "wakeword.rename", "wakeword.remove_member", "wakeword.set_route",
                 "name.set",
                 "sound.play",
                 "echomuse.health",
@@ -119,6 +120,7 @@ class DeviceControlsTest {
             "wakeword.set_sensitivity",
             "wakeword.rename",
             "wakeword.remove_member",
+            "wakeword.set_route",
         )) {
             val failure = expectFailure { EchoMuseRuntime.executeDeviceCommand(name, JSONObject()) }
             assertEquals("unpaired", failure.code)
