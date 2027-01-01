@@ -16,7 +16,7 @@ The Muse Gadget protocol (BLE Community Pairing v5, the `Noise_XX_25519_AESGCM_S
 | --- | --- |
 | `app/src/main/java/jp/nuits/echomuse/audio/` | Synthesized 24 kHz PCM chimes (`EarconPlayer`: wake detected, connected, ended; `WakeCuePlayer`: hands-free enrollment cues synchronized with `PlaybackEchoGuard`) |
 | `app/src/main/java/jp/nuits/echomuse/service/` | Resident ForegroundService (`EchoMuseService`), continuous 24 kHz input via the SDK’s `AndroidMic24kCapture` in `AudioCaptureLoop` (switching between `WakeWordDetector` and `CustomWakeAudioSession`), voice and video events in `CallCoordinator`, end-of-call retries in `PendingEndCalls`, cached targets and prewarmed sessions in `LinkCoordinator`, chat settings in `ChatController`, custom wake-word Muse commands in `WakeCommandController`, and `DeviceCommandHandler` for command integration for volume, brightness, media playback, display cards, device status (`echomuse.health`), chat destinations (`chat.*`), custom wake-word commands (`wakeword.*`), and `sound.play`; `CommandPermissions`; `MediaControls`; and `AdminCommandReceiver` for control over ADB (protected by `android.permission.DUMP`) |
-| `app/src/main/java/jp/nuits/echomuse/ui/` | UI and navigation for the Echo Show 5's 960×480 landscape touchscreen (signal rings around Muse, a two-column layout, burn-in prevention motion, night dimming mode, `WakeScoreChartView`, `ProgressRingView`, `CustomWakeView`, and `WakeDialogView`) |
+| `app/src/main/java/jp/nuits/echomuse/ui/` | UI and navigation for the Echo Show 5's 960×480 landscape touchscreen (signal rings around Muse, a two-column layout, burn-in prevention motion, night dimming mode, `SettingsView` for the settings, `VoiceFlow` for naming and recording, `CallView`, `TurnOrb` for whose turn it is to speak, and `WakeScoreChartView`) |
 | `scripts/set-sdk-token.ps1` | Helper script that registers an SDK token (`mgst_...`) and opens BLE pairing from a PC over ADB |
 | `scripts/set-sdk-token.sh` | macOS version of the same helper; reads the token from the clipboard so it does not end up in the shell history |
 | `scripts/gpio-privacy-button.kl` | Key layout definition (`/system/usr/keylayout/gpio-privacy-button.kl`) that maps the microphone mute button on top of the device (`gpio-privacy-button` / `key 116`) to `WAKEUP`, preventing `Generic.kl` from assigning it to `POWER` (screen off and lock) |
@@ -119,21 +119,24 @@ If "Saved pairing data cannot be read" appears after an update, tap "Start re-pa
 
 ## Use a custom wake word
 
-“Hey Muse” is the default. In **Settings → Wake word**, tap the current name next to **Wake by voice**. You can register one custom wake phrase for your family and switch freely between it and **Hey Muse**. Everything from voice-guided setup to neural ensemble training and live sensitivity testing runs directly on the Echo Show 5—no PC, keyboard input, local HTTP server, or external training service is needed. See the [Japanese guide](docs/custom-wake-word.md) for recording tips and data handling.
+“Hey Muse” is the default. Under **Settings → Wake word** you can register one custom wake phrase for your family and switch freely between it and **Hey Muse**. Recording, training and testing run directly on the Echo Show 5, without a PC or an external training service. Only the name of each person is decided by talking with Muse. See the [Japanese guide](docs/custom-wake-word.md) for recording tips and data handling.
 
-1. Tap **Talk with Muse to create** (or tell Muse during any call that you want to set up a custom wake phrase). Muse speaks a short one-question-at-a-time wizard to confirm your chosen wake phrase and the first speaker's name, updating the Echo Show 5 screen live as each item is confirmed.
-2. Once confirmed, the call ends automatically and hands-free local enrollment begins (if Muse is disconnected, enrollment starts directly on the device):
-   - **Room ambient sound (first time only, 3 × 4 s)**: wait quietly while the device captures background room noise.
-   - **Close-range voice (5 clips)**: say your wake phrase once per prompt in front of the screen.
-   - **Far-field voice (3 clips)**: after a 5-second step-back countdown (1.5–2.5 m), say your wake phrase 3 times.
-   - **Everyday speech (2 × 4 s)**: speak normal everyday words that are not your wake phrase.
-   Raw audio is kept only in memory while extracting multi-condition ONNX features (room reverb, far-field attenuation, speaking-rate variations) and zeroed immediately without touching disk.
-3. Tap **Finish setup with this voice (~30 s)** (or **Add another person** to record more family members first). The device runs multi-core C++17 ARM NEON 4-head ensemble training against bundled speech and household noise features (`negatives.bin`), your room ambient clips, everyday speech clips, and synthetic temporal negatives.
-4. On the **Test & adjust response** screen, speak your wake phrase and everyday words freely (no call is started) and adjust the **5-step sensitivity** slider if needed, then tap **Start using this**.
+On every voice screen, speak when you hear the two-note chime and see the cyan microphone mark with "Go ahead, speak now".
 
-You can switch between **Hey Muse** and your custom phrase from the wake-word top screen or by asking Muse (`wakeword.select`). From **Edit / Delete**, you can edit names with Muse, remove individual family members, recreate the wake phrase, or delete all custom wake-word data. During regular calls, Muse can also adjust sensitivity (`wakeword.set_sensitivity`), add a family member or record a false-trigger phrase (`wakeword.start_enrollment`), rename the phrase or speakers (`wakeword.rename`), remove a speaker (`wakeword.remove_member`), or inspect current status (`wakeword.status`).
+1. Tap **Add a voice**, decide how you will call Muse, and continue.
+2. Muse asks whose voice is being added. Answer in your own words, such as "It's my sister Anna". Muse picks out the name and sets it. The question and the answer stay in the currently selected chat. This step needs a connection to Muse.
+3. That person speaks 10 times, which takes about a minute:
+   - **Room sound (first time only, 12 seconds)**: wait quietly.
+   - **Close by (5 times)**: say your wake phrase once each time.
+   - **One step back (3 times)**: say it again from a little farther away.
+   - **Two sentences**: read the sentences on the screen aloud.
+   Raw audio is kept only in memory while the features are extracted and never touches the disk.
+4. Training starts by itself and takes about 30 seconds. It continues if you close the screen.
+5. Tap **Try it out** to call Muse without starting a call, and choose **Low**, **Normal** or **High**, or adjust the threshold in small steps.
 
-If saved wake-word data cannot be read, voice activation pauses. Tap **Cannot load wake words** in Settings. Cancel to keep the data, or confirm **Reset wake words** to delete all custom data and resume listening for **Hey Muse**. A wake word can also trigger for unregistered voices and should never be used to verify identity.
+Tap **Add** to register another person, or **Edit** to rename or delete a voice, start over, or delete all voices. Deleting a voice starts the training again by itself. Renaming also takes place by talking with Muse. During regular calls, Muse can also switch the phrase (`wakeword.select`), adjust the sensitivity (`wakeword.set_sensitivity`), add a person or record a false-trigger phrase (`wakeword.start_enrollment`), rename or remove a person (`wakeword.rename`, `wakeword.remove_member`), and report the status (`wakeword.status`).
+
+If saved wake-word data cannot be read, voice activation pauses. Tap **Reset** under **Settings → Wake word**. Cancel to keep the data, or confirm to delete all custom data and resume listening for **Hey Muse**. A wake word can also trigger for unregistered voices and should never be used to verify identity.
 
 ## Calling in a specific side chat
 
@@ -141,7 +144,7 @@ Conversations initially take place in the main chat. When you want to keep a top
 
 1. Tell Muse the name you want and that you want to switch. When you approve sending the first message, "This chat will be used for Echo Muse conversations." is sent to the new chat. If creation cannot be confirmed, the selection stays unchanged and the message is not resent automatically.
 2. The current call continues as is. End it, then start the next call with your wake word or by tapping the screen to connect to the selected chat destination. This applies to both voice and video calls. Earlier conversations are not copied.
-3. You can ask "Which chat are we using now, and which is next?", "List the chat destinations", or "Go back to Main from the next call". You can also switch from **Chat destination** in Settings. To create a chat on the screen, tap **+ New**, enter a local name, and tap **Create & Switch**.
+3. You can ask "Which chat are we using now, and which is next?", "List the chat destinations", or "Go back to Main from the next call". You can also switch under **Settings → Conversation**. To create a chat there, tap **New chat**, tell Muse the name you want, and tap **Create and switch**.
 
 The local name is used only on this device and is separate from the title in Muse. Choose a unique name of 1–32 characters. The list shows "Main" and the chat destinations created on this device during the current pairing. Your selection is kept when the app restarts, but is not carried over to a different pairing.
 
@@ -149,7 +152,7 @@ The local name is used only on this device and is separate from the title in Mus
 
 Voice and tap activation use the same silence timer. To pick up quiet speech after the wake word as well, the app does not use the SDK's separate 5-second false-wake check. If there is no speech or response, the call ends about 7 seconds after connecting.
 
-In **Settings → Wake word → Adjust sensitivity**, start a three-second test and say the active phrase once. The device keeps the audio local and pauses wake calls while this screen is open. “Hey Muse” uses the highest eligible five-inference average. A custom phrase requires two consecutive scores above the threshold. Lowering the threshold makes detection easier and may cause accidental calls. Changing the threshold for a custom model clears both test results. Pass both tests again to save, or go back to discard the change.
+In **Settings → Wake word → Try it out**, say the active phrase as often as you like. The device keeps the audio local and does not start a call while this screen is open. “Hey Muse” uses the highest eligible five-inference average. A custom phrase requires two consecutive scores above the threshold. Lowering the threshold makes detection easier and may cause accidental calls. A change takes effect right away.
 
 You can view the 48 most recent diagnostic entries from a PC connected over USB. They are held in the app's memory and disappear when the process ends. Times are in UTC.
 

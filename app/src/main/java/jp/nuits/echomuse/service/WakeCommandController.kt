@@ -13,23 +13,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicLong
 
-enum class WakeDialogMode(val wireName: String) {
-    NEW("new"),
-    ADD_MEMBER("add_member"),
-    EDIT("edit"),
-    TROUBLESHOOT("troubleshoot");
-
-    companion object {
-        fun parse(raw: String?): WakeDialogMode? = when (raw?.trim()?.lowercase()) {
-            "new" -> NEW
-            "add_member" -> ADD_MEMBER
-            "edit" -> EDIT
-            "troubleshoot" -> TROUBLESHOOT
-            else -> null
-        }
-    }
-}
-
 enum class WakeEnrollmentMode(val wireName: String) {
     NEW("new"),
     ADD_MEMBER("add_member"),
@@ -45,52 +28,34 @@ enum class WakeEnrollmentMode(val wireName: String) {
     }
 }
 
-/** Where to return when leaving a Muse setup wizard or local enrollment screen. */
-sealed class WakeReturnTarget {
-    data object Standby : WakeReturnTarget()
-    data object Settings : WakeReturnTarget()
-    data object WakeHome : WakeReturnTarget()
-    data class WakeManage(val modelNumber: Int) : WakeReturnTarget()
-}
-
-/** Live confirmation state shown on Echo Muse while Muse guides wake-word setup one question at a time. */
-data class WakeDialogDraft(
-    val mode: WakeDialogMode,
-    val wakeName: String = "",
-    val memberName: String = "",
-    val detail: String = "",
-)
-
-/** Handoff payload emitted when Muse confirms setup and asks Echo Muse to open local recording. */
+/** Handoff payload emitted when Muse asks Echo Muse to open local on-device recording after a call. */
 data class WakeEnrollmentRequest(
     val id: Long,
     val mode: WakeEnrollmentMode,
-    val wakeName: String = "",
     val memberName: String = "",
     val phrase: String = "",
-    val returnTarget: WakeReturnTarget = WakeReturnTarget.Standby,
 )
 
+/** The app keeps one custom wake word, whether or not it is the one in use. */
+internal fun WakeLibrary.primaryCustomProfile(): WakeProfile? = active ?: profiles.firstOrNull()
+
 /**
- * Echo Muse application-layer controller for Muse conversational `wakeword.*` device commands,
- * Echo Show 5 device guide text, one-question-at-a-time setup drafts, and automatic background
- * retraining after voice member deletion.
+ * Echo Muse application-layer controller for Muse `wakeword.*` device commands during regular
+ * voice conversations (status, mode switching, sensitivity, member rename/removal, and
+ * voice-triggered local recording).
  */
 internal class WakeCommandController(
     private val engineProvider: () -> WakeEngine?,
     private val standardWakeLabel: () -> String,
     private val defaultMemberLabel: (Int) -> String,
-    private val currentDraft: () -> WakeDialogDraft?,
-    private val currentReturnTarget: () -> WakeReturnTarget?,
-    private val onDraftChanged: (WakeDialogDraft?) -> Unit,
     private val onEnrollmentRequested: (WakeEnrollmentRequest) -> Unit,
     private val onMemberRemovedRetrain: (modelNumber: Int) -> Unit,
+    private val onAllMembersRemoved: () -> Unit = {},
 ) {
     private val nextEnrollmentId = AtomicLong(0L)
 
     fun execute(name: String, params: JSONObject): JSONObject = when (name) {
         "wakeword.status" -> executeStatus()
-        "wakeword.set_draft" -> executeSetDraft(params)
         "wakeword.start_enrollment" -> executeStartEnrollment(params)
         "wakeword.select" -> executeSelect(params)
         "wakeword.set_sensitivity" -> executeSetSensitivity(params)
@@ -108,8 +73,6 @@ internal class WakeCommandController(
         }
         return engine.store.library
     }
-
-    private fun WakeLibrary.primaryCustomProfile(): WakeProfile? = active ?: profiles.firstOrNull()
 
     private fun strictIntParam(params: JSONObject, key: String): Int? {
         if (!params.has(key) || params.isNull(key)) return null
@@ -141,7 +104,6 @@ internal class WakeCommandController(
         val std = standardWakeLabel()
         val custom = lib.primaryCustomProfile()
         val active = lib.active
-        val draft = currentDraft()
         val out = JSONObject()
             .put("standard_name", std)
             .put("active_mode", if (active != null) "custom" else "standard")
@@ -153,15 +115,16 @@ internal class WakeCommandController(
                 JSONObject()
                     .put("name", custom.name)
                     .put("trained", custom.model != null)
+                    .put("threshold", custom.threshold)
                     .put("sensitivity_level", custom.sensitivityLevel)
                     .put("similar_phrases", custom.similarPhrases.size)
                     .put(
                         "members",
                         JSONArray(
-                            custom.speakers.map { sp ->
+                            custom.speakers.mapIndexed { idx, sp ->
                                 JSONObject()
-                                    .put("member_number", sp.number)
-                                    .put("name", sp.alias.ifBlank { defaultMemberLabel(sp.number) })
+                                    .put("member_number", idx + 1)
+                                    .put("name", sp.alias.ifBlank { defaultMemberLabel(idx + 1) })
                                     .put("clips", sp.clips.size)
                             },
                         ),
@@ -169,16 +132,6 @@ internal class WakeCommandController(
             )
         } else {
             out.put("custom", JSONObject.NULL)
-        }
-        if (draft != null) {
-            out.put(
-                "dialog_draft",
-                JSONObject()
-                    .put("mode", draft.mode.wireName)
-                    .put("wake_name", draft.wakeName)
-                    .put("member_name", draft.memberName)
-                    .put("detail", draft.detail),
-            )
         }
         return out
     }
@@ -188,48 +141,13 @@ internal class WakeCommandController(
         return statusPayload(requireReadableLibrary(engine))
     }
 
-    private fun executeSetDraft(params: JSONObject): JSONObject {
-        requireEngine()
-        val prev = currentDraft()
-        val mode = if (params.has("mode") && !params.isNull("mode")) {
-            WakeDialogMode.parse(params.opt("mode") as? String)
-                ?: throw CommandFailure("invalid_params", "mode must be new, add_member, edit, or troubleshoot")
-        } else {
-            prev?.mode ?: WakeDialogMode.NEW
-        }
-        val wakeName = optionalLabel(params, "wake_name") ?: prev?.wakeName ?: ""
-        val memberName = optionalLabel(params, "member_name") ?: prev?.memberName ?: ""
-        val detail = optionalLabel(params, "detail") ?: prev?.detail ?: ""
-        val next = WakeDialogDraft(
-            mode = mode,
-            wakeName = wakeName,
-            memberName = memberName,
-            detail = detail,
-        )
-        onDraftChanged(next)
-        return JSONObject()
-            .put("ok", true)
-            .put("mode", next.mode.wireName)
-            .put("wake_name", next.wakeName)
-            .put("member_name", next.memberName)
-            .put("detail", next.detail)
-    }
-
     private fun executeStartEnrollment(params: JSONObject): JSONObject {
         val engine = requireEngine()
         val lib = requireReadableLibrary(engine)
         val mode = WakeEnrollmentMode.parse(params.opt("mode") as? String)
             ?: throw CommandFailure("invalid_params", "mode must be new, add_member, or similar_phrase")
-        val draft = currentDraft()
-        val wakeName = optionalLabel(params, "wake_name").orEmpty().ifBlank {
-            draft?.wakeName.orEmpty().ifBlank { lib.primaryCustomProfile()?.name.orEmpty() }
-        }
-        val memberName = optionalLabel(params, "member_name").orEmpty().ifBlank {
-            draft?.memberName.orEmpty()
-        }
-        val phrase = optionalLabel(params, "phrase").orEmpty().ifBlank {
-            draft?.detail.orEmpty()
-        }
+        val memberName = optionalLabel(params, "member_name").orEmpty()
+        val phrase = optionalLabel(params, "phrase").orEmpty()
         if ((mode == WakeEnrollmentMode.ADD_MEMBER || mode == WakeEnrollmentMode.SIMILAR_PHRASE) &&
             lib.primaryCustomProfile() == null
         ) {
@@ -238,16 +156,13 @@ internal class WakeCommandController(
         val request = WakeEnrollmentRequest(
             id = nextEnrollmentId.incrementAndGet(),
             mode = mode,
-            wakeName = wakeName,
             memberName = memberName,
             phrase = phrase,
-            returnTarget = currentReturnTarget() ?: WakeReturnTarget.Standby,
         )
         onEnrollmentRequested(request)
         return JSONObject()
             .put("ok", true)
             .put("mode", request.mode.wireName)
-            .put("wake_name", request.wakeName)
             .put("member_name", request.memberName)
             .put("phrase", request.phrase)
             .put("next_step", "Say one short closing sentence that local recording is starting, then stop speaking.")
@@ -309,6 +224,10 @@ internal class WakeCommandController(
             }
             val currentProfile = updated.profile(target.number)
             val speaker = currentProfile.speakerByLabelOrNull(oldMember)
+                ?: currentProfile.speakers.withIndex().firstOrNull { (idx, sp) ->
+                    defaultMemberLabel(idx + 1).equals(oldMember, ignoreCase = true) ||
+                        defaultMemberLabel(sp.number).equals(oldMember, ignoreCase = true)
+                }?.value
                 ?: throw CommandFailure("not_found", "unknown member: $oldMember")
             updated = engine.renameSpeaker(target.number, speaker.number, newMember)
         }
@@ -325,11 +244,17 @@ internal class WakeCommandController(
             throw CommandFailure("invalid_params", "member_name must not be blank")
         }
         val speaker = target.speakerByLabelOrNull(memberName)
+            ?: target.speakers.withIndex().firstOrNull { (idx, sp) ->
+                defaultMemberLabel(idx + 1).equals(memberName, ignoreCase = true) ||
+                    defaultMemberLabel(sp.number).equals(memberName, ignoreCase = true)
+            }?.value
             ?: throw CommandFailure("not_found", "unknown member: $memberName")
         val updated = engine.removeSpeaker(target.number, speaker.number, removeEmptyProfile = true)
         val remaining = updated.profileOrNull(target.number)
         val retraining = remaining != null && updated.canTrain(remaining)
-        if (retraining) {
+        if (remaining == null) {
+            onAllMembersRemoved()
+        } else if (retraining) {
             onMemberRemovedRetrain(target.number)
         }
         return statusPayload(updated)
@@ -340,7 +265,6 @@ internal class WakeCommandController(
     companion object {
         private val COMMAND_NAMES = setOf(
             "wakeword.status",
-            "wakeword.set_draft",
             "wakeword.start_enrollment",
             "wakeword.select",
             "wakeword.set_sensitivity",
@@ -351,39 +275,23 @@ internal class WakeCommandController(
         fun isWakeCommandName(name: String): Boolean = name in COMMAND_NAMES
 
         fun deviceGuideSection(standardLabel: String = "Hey Muse"): String =
-            "- Custom on-device wake word alongside \"$standardLabel\": use `wakeword.status`, `wakeword.set_draft`, `wakeword.start_enrollment`, `wakeword.select`, `wakeword.set_sensitivity` (1=fewest false triggers to 5=most responsive), `wakeword.rename`, and `wakeword.remove_member`.\n" +
-                "- Wake-word setup rule: ask strictly ONE question per turn (never ask two items at once). " +
-                "For a new wake word: (1) if unknown, ask only for the desired wake word (recommend 4-7 characters); " +
-                "(2) once answered, immediately call `wakeword.set_draft` with `mode=new` and `wake_name` so it appears on screen, then ask only for the first speaker's name (in Japanese: 「最初に声を登録する人のお名前を教えてください」); " +
-                "(3) once answered, call `wakeword.set_draft` with both `wake_name` and `member_name`, confirm briefly, and on agreement call `wakeword.start_enrollment(mode=new)`.\n" +
-                "- For adding a family member: ask only for the person's name (「声を登録する人のお名前を教えてください」), call `wakeword.set_draft(mode=add_member)`, then `wakeword.start_enrollment(mode=add_member)`. " +
-                "For false triggers or misses: offer sensitivity 1-5 (`wakeword.set_sensitivity`) or recording the confusing word for 4s (`wakeword.start_enrollment(mode=similar_phrase, phrase=...)`). " +
+            "- Custom on-device wake word alongside \"$standardLabel\": use `wakeword.status`, `wakeword.start_enrollment`, `wakeword.select`, `wakeword.set_sensitivity` (1=fewest false triggers to 5=most responsive), `wakeword.rename`, and `wakeword.remove_member`.\n" +
+                "- For false triggers or misses, offer sensitivity adjustment (`wakeword.set_sensitivity`) or recording a confusing phrase (`wakeword.start_enrollment(mode=similar_phrase, phrase=...)`). " +
                 "After `wakeword.start_enrollment`, say one brief closing sentence that local recording is starting, then stop speaking."
 
         fun buildCommands(invokeGuarded: suspend (String, JSONObject) -> JSONObject): List<Command> = listOf(
             Command(
                 name = "wakeword.status",
-                description = "Inspect active wake word, custom wake word name, 1-5 sensitivity level, enrolled family members, and any active setup draft.",
+                description = "Inspect active wake word mode (standard or custom), sensitivity, and enrolled members.",
             ) { params -> invokeGuarded("wakeword.status", params) },
             Command(
-                name = "wakeword.set_draft",
-                description = "Display confirmed wake word and/or speaker name on the Echo Show 5 screen immediately during setup dialogue.",
-                optional = mapOf(
-                    "mode" to Parameter(JsonType.STRING, "One of: new, add_member, edit, troubleshoot."),
-                    "wake_name" to Parameter(JsonType.STRING, "Confirmed custom wake word label (up to 40 chars)."),
-                    "member_name" to Parameter(JsonType.STRING, "Confirmed person's name whose voice will be enrolled."),
-                    "detail" to Parameter(JsonType.STRING, "Optional short note (e.g. confusing word for troubleshoot)."),
-                ),
-            ) { params -> invokeGuarded("wakeword.set_draft", params) },
-            Command(
                 name = "wakeword.start_enrollment",
-                description = "End the voice call cleanly after one closing sentence and open local on-device hands-free recording.",
+                description = "End the voice call cleanly after one closing sentence and open local on-device recording.",
                 required = mapOf(
                     "mode" to Parameter(JsonType.STRING, "One of: new, add_member, similar_phrase."),
                 ),
                 optional = mapOf(
-                    "wake_name" to Parameter(JsonType.STRING, "Custom wake word name (for mode=new)."),
-                    "member_name" to Parameter(JsonType.STRING, "Speaker name (for mode=new or add_member)."),
+                    "member_name" to Parameter(JsonType.STRING, "Optional speaker label."),
                     "phrase" to Parameter(JsonType.STRING, "Confusing phrase to reject (for mode=similar_phrase)."),
                 ),
             ) { params -> invokeGuarded("wakeword.start_enrollment", params) },
@@ -403,18 +311,18 @@ internal class WakeCommandController(
             ) { params -> invokeGuarded("wakeword.set_sensitivity", params) },
             Command(
                 name = "wakeword.rename",
-                description = "Rename the custom wake word label and/or a family member's name.",
+                description = "Rename a family member's display label.",
                 optional = mapOf(
-                    "wake_name" to Parameter(JsonType.STRING, "New custom wake word display label."),
-                    "member_name" to Parameter(JsonType.STRING, "Existing family member name to rename."),
-                    "new_member_name" to Parameter(JsonType.STRING, "New name for member_name."),
+                    "wake_name" to Parameter(JsonType.STRING, "Optional custom wake word label."),
+                    "member_name" to Parameter(JsonType.STRING, "Existing member label from wakeword.status."),
+                    "new_member_name" to Parameter(JsonType.STRING, "New display label for member_name."),
                 ),
             ) { params -> invokeGuarded("wakeword.rename", params) },
             Command(
                 name = "wakeword.remove_member",
-                description = "Remove an enrolled family member by name and retrain automatically in the background.",
+                description = "Remove an enrolled member by label and retrain automatically in the background.",
                 required = mapOf(
-                    "member_name" to Parameter(JsonType.STRING, "Family member name from wakeword.status."),
+                    "member_name" to Parameter(JsonType.STRING, "Member label from wakeword.status."),
                 ),
             ) { params -> invokeGuarded("wakeword.remove_member", params) },
         )
